@@ -653,3 +653,11 @@ Applied in response to founder review of PR #54:
   stays on the request path.
 - Tests: `ip_rate_limit_fires_before_account_buckets_are_created` (integration),
   `the_per_identity_cap_range_is_exact` (unit).
+
+## Phase 6: command-line client (in progress)
+
+- Added studge CLI with clap subcommands: init, unlock, lock, status, list, get, totp, generate, health, and stubs for the remaining commands.
+- init creates an account, certifies the first device, creates a default vault, stores the bundle and vault key in SQLite, writes a recovery kit, and stores the password and Secret Key in the OS credential store.
+- get copies a field to the clipboard and clears it after 30 s; printing requires --print.
+- Tests: cargo test --all, clippy -D warnings, fmt, deny, wasm build all pass.
+- Known gaps: add/edit/rm/sync/import/export/devices/config not yet fully implemented; recorded as follow-ups.
