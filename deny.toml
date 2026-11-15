@@ -32,9 +32,6 @@ ignore = [
     # curve25519-dalek 4.x). Exit condition: upgrade opaque-ke when it moves to
     # curve25519-dalek >= 5.1.0.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled in our build (no simd feature on curve25519-dalek 4.1.3); exit when opaque-ke uses curve25519-dalek >= 5.1.0" },
-    { id = "RUSTSEC-2026-0370", reason = "transitive via keyring 4.2.0 -> zvariant; no safe upgrade; OS credential store only" },
-    { id = "RUSTSEC-2026-0371", reason = "transitive via keyring 4.2.0 -> zbus_names; no safe upgrade; OS credential store only" },
-    { id = "RUSTSEC-2026-0372", reason = "transitive via keyring 4.2.0 -> zvariant_derive; no safe upgrade; OS credential store only" },
 ]
 
 [licenses]
