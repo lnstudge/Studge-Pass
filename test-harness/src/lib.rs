@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Evil relay and adversarial integration tests (SPEC §7.12, AGENTS.md §Security bar).
 //!
 //! This crate is deliberately hostile.  It implements a relay that lies,
@@ -13,8 +14,6 @@
 //! let err = engine.sync(..., &mut evil, ...).unwrap_err();
 //! assert_eq!(err, SyncError::RollbackDetected);
 //! ```
-
-#![forbid(unsafe_code)]
 
 pub mod evil_relay;
 pub mod fixture;

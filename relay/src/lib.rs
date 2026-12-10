@@ -112,9 +112,11 @@ pub mod test_helpers {
     use std::net::SocketAddr;
     use studge_core::crypto::opaque::ServerSetupKey;
 
-    /// Opens an in-memory SQLite database and runs migrations.
-    pub async fn in_memory_store() -> RelayStore {
-        RelayStore::open_in_memory().await.expect("in-memory store")
+    /// Opens an in-memory SQLite database and runs migrations. Returns the
+    /// error instead of panicking so the production policy (no `expect`
+    /// outside tests) holds; test callers may `expect` freely.
+    pub async fn in_memory_store() -> Result<RelayStore, ApiError> {
+        RelayStore::open_in_memory().await
     }
 
     /// Builds the full axum `Router` for the given address, store and OPAQUE

@@ -34,7 +34,9 @@ impl Relay {
         let addr: SocketAddr = listener.local_addr().expect("addr");
 
         // Build an in-memory relay, keeping a handle to the store for tests.
-        let store = studge_relay::test_helpers::in_memory_store().await;
+        let store = studge_relay::test_helpers::in_memory_store()
+            .await
+            .expect("in-memory store");
         let store_for_test = store.clone();
         let handle = tokio::spawn(async move {
             let setup = opaque::ServerSetupKey::generate().expect("setup");

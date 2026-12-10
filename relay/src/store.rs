@@ -1159,9 +1159,13 @@ impl RelayStore {
         // last one incremented (':' -> ';'). Prefixes are ASCII, so this is
         // always valid UTF-8 and sorts strictly after every key with the prefix.
         let mut upper_bytes = key_prefix.clone().into_bytes();
-        let last = upper_bytes.last_mut().expect("prefix is never empty");
-        *last += 1;
-        let upper = String::from_utf8(upper_bytes).expect("prefix is ASCII");
+        if let Some(last) = upper_bytes.last_mut() {
+            *last += 1;
+        }
+        // Prefixes are built internally from an operation name and a hex
+        // hash, so this is always ASCII; on the impossible fallback the range
+        // matches nothing and no rows are ever dropped.
+        let upper = String::from_utf8(upper_bytes).unwrap_or_else(|_| key_prefix.clone());
         let cutoff = cutoff.to_string();
         self.with_conn(move |conn| {
             let count: i64 = conn.query_row(
