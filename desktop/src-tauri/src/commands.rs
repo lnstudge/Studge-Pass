@@ -42,7 +42,10 @@ pub async fn list_items(state: State<'_, AppState>) -> Result<Vec<ItemSummary>, 
 }
 
 /// Returns one decrypted field. The frontend must clear its copy on lock and
-/// after the clipboard countdown.
+/// after the clipboard countdown. The Zeroizing copy from `api::reveal` is
+/// dropped here; Tauri IPC serializes the result into a plain JS string, so
+/// the webview holds a residual plaintext copy until the frontend clears it
+/// (R-0702/R-0704 in THREAT_MODEL.md).
 #[tauri::command]
 pub async fn reveal_item(
     state: State<'_, AppState>,
@@ -55,6 +58,7 @@ pub async fn reveal_item(
 }
 
 /// Same as reveal; the frontend owns the clipboard and its 30 s auto-clear.
+/// Same residual JS copy as `reveal_item`.
 #[tauri::command]
 pub async fn copy_item(
     state: State<'_, AppState>,

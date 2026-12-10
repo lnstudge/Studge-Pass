@@ -64,6 +64,30 @@ fn unlock_twice_is_refused() {
 }
 
 #[test]
+fn second_unlock_is_refused_without_reading_the_store() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    api::init(&state, "pw-pw-pw-pw-pw-pw").expect("init");
+    api::unlock(&state, "pw-pw-pw-pw-pw-pw").expect("unlock");
+
+    // Remove every persisted file: a second unlock that tried to read the
+    // keyring, config or store would fail with an internal error instead of
+    // the clean AlreadyUnlocked refusal.
+    let home = dir.path().join("home");
+    for entry in std::fs::read_dir(&home).expect("read home") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            std::fs::remove_file(&path).expect("remove file");
+        }
+    }
+
+    let err = api::unlock(&state, "pw-pw-pw-pw-pw-pw").expect_err("second unlock");
+    assert_eq!(err, ApiError::AlreadyUnlocked);
+    // The first session is still intact.
+    assert!(api::status(&state).unlocked);
+}
+
+#[test]
 fn reveal_without_session_is_locked() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let (_dir, state) = fresh_state();
