@@ -1,0 +1,9 @@
+<!-- Studge Pass logo mark: a deep-teal rounded square (trust, depth) with a
+     cream keyhole and a warm amber dot — calm and warm, Indian roots without
+     pastiche. Do not use purple gradients. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="2" y="2" width="60" height="60" rx="17" fill="#144B47"/>
+  <circle cx="32" cy="25" r="8.5" fill="#F6F5F3"/>
+  <path d="M27.6 29.5h8.8l3.4 17.5a2.2 2.2 0 0 1-2.2 2.5H26.4a2.2 2.2 0 0 1-2.2-2.5z" fill="#F6F5F3"/>
+  <circle cx="46.5" cy="17.5" r="4" fill="#D9A441"/>
+</svg>

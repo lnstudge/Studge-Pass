@@ -1,0 +1,22 @@
+{
+  "$name": "Studge Pass dark theme (designed separately, not an inversion)",
+  "color": {
+    "$type": "color",
+    "bg": { "$value": "#161412" },
+    "bgRaised": { "$value": "#211E1B" },
+    "fg": { "$value": "#F2EFEA" },
+    "fgMuted": { "$value": "#B3ABA0" },
+    "border": { "$value": "{brand.neutral.600}" },
+    "accent": { "$value": "{brand.teal.300}" },
+    "accentHover": { "$value": "{brand.teal.200}" },
+    "accentSubtle": { "$value": "#1E2A29" },
+    "accentFg": { "$value": "{brand.teal.900}" },
+    "good": { "$value": "#6FCF97" },
+    "goodFg": { "$value": "#10241A" },
+    "warning": { "$value": "#E3AC45" },
+    "warningFg": { "$value": "#241A05" },
+    "critical": { "$value": "#F0857D" },
+    "criticalFg": { "$value": "#2E0B09" },
+    "focusRing": { "$value": "{brand.teal.300}" }
+  }
+}

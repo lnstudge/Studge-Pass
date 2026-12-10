@@ -1,0 +1,141 @@
+/* Generated from tokens/base.json + tokens/light.json + tokens/dark.json by
+   tokens/build.mjs (Style Dictionary). Do not edit by hand. */
+
+:root {
+  --brand-teal-50: #e6f4f3;
+  --brand-teal-100: #c2e5e2;
+  --brand-teal-200: #96cbc7;
+  --brand-teal-300: #63aba5;
+  --brand-teal-400: #3d8b84;
+  --brand-teal-500: #25706a;
+  --brand-teal-600: #1a5d58;
+  --brand-teal-700: #144b47;
+  --brand-teal-800: #123b38;
+  --brand-teal-900: #0f2e2c;
+  --brand-neutral-0: #fcfbfa;
+  --brand-neutral-50: #f6f5f3;
+  --brand-neutral-100: #edebe8;
+  --brand-neutral-200: #dcd9d4;
+  --brand-neutral-300: #c4bfb8;
+  --brand-neutral-400: #a39c93;
+  --brand-neutral-500: #857e76;
+  --brand-neutral-600: #6b655d;
+  --brand-neutral-700: #54504a;
+  --brand-neutral-800: #3a3733;
+  --brand-neutral-900: #26241f;
+  --brand-neutral-950: #1b1917;
+  --dataviz-teal: #2f7b74;
+  --dataviz-blue: #4e7fb8;
+  --dataviz-amber: #d9a441;
+  --dataviz-coral: #d96c5f;
+  --dataviz-green: #5fa37a;
+  --dataviz-slate: #8a94a6;
+  --font-family-ui: Figtree;
+  --font-family-devanagari: Noto Sans Devanagari;
+  --font-family-bengali: Noto Sans Bengali;
+  --font-family-tamil: Noto Sans Tamil;
+  --font-family-telugu: Noto Sans Telugu;
+  --font-size-xs: 12px;
+  --font-size-sm: 14px;
+  --font-size-md: 16px;
+  --font-size-lg: 20px;
+  --font-size-xl: 25px;
+  --font-size-2xl: 31px;
+  --font-size-3xl: 39px;
+  --font-size-4xl: 49px;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  --font-line-height-tight: 1.2;
+  --font-line-height-normal: 1.5;
+  --font-line-height-relaxed: 1.6;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --radius-s: 6px;
+  --radius-m: 10px;
+  --radius-l: 16px;
+  --radius-pill: 999px;
+  --elevation-sm: 0px 1px 2px 0px #1B1917;
+  --elevation-md: 0px 4px 12px 0px #1B1917;
+  --elevation-lg: 0px 12px 32px 0px #1B1917;
+  --motion-duration-fast: 0.15s;
+  --motion-duration-med: 0.22s;
+  --motion-duration-slow: 0.3s;
+  --motion-easing-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --z-base: 0;
+  --z-dropdown: 100;
+  --z-overlay: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+  --z-tooltip: 500;
+  --breakpoint-popup: 360px;
+  --breakpoint-sm: 600px;
+  --breakpoint-md: 900px;
+  --breakpoint-lg: 1200px;
+  --color-bg: #f6f5f3;
+  --color-bg-raised: #fcfbfa;
+  --color-fg: #1b1917;
+  --color-fg-muted: #6b655d;
+  --color-border: #857e76;
+  --color-accent: #144b47;
+  --color-accent-hover: #1a5d58;
+  --color-accent-subtle: #e6f4f3;
+  --color-accent-fg: #ffffff;
+  --color-good: #1b6e40;
+  --color-good-fg: #ffffff;
+  --color-warning: #9a6200;
+  --color-warning-fg: #ffffff;
+  --color-critical: #b3261e;
+  --color-critical-fg: #ffffff;
+  --color-focus-ring: #25706a;
+}
+
+/* Dark theme: designed separately in tokens/dark.json, not an inversion. */
+[data-theme="dark"] {
+  --color-bg: #161412;
+  --color-bg-raised: #211e1b;
+  --color-fg: #f2efea;
+  --color-fg-muted: #b3aba0;
+  --color-border: #6b655d;
+  --color-accent: #63aba5;
+  --color-accent-hover: #96cbc7;
+  --color-accent-subtle: #1e2a29;
+  --color-accent-fg: #0f2e2c;
+  --color-good: #6fcf97;
+  --color-good-fg: #10241a;
+  --color-warning: #e3ac45;
+  --color-warning-fg: #241a05;
+  --color-critical: #f0857d;
+  --color-critical-fg: #2e0b09;
+  --color-focus-ring: #63aba5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+      --color-bg: #161412;
+      --color-bg-raised: #211e1b;
+      --color-fg: #f2efea;
+      --color-fg-muted: #b3aba0;
+      --color-border: #6b655d;
+      --color-accent: #63aba5;
+      --color-accent-hover: #96cbc7;
+      --color-accent-subtle: #1e2a29;
+      --color-accent-fg: #0f2e2c;
+      --color-good: #6fcf97;
+      --color-good-fg: #10241a;
+      --color-warning: #e3ac45;
+      --color-warning-fg: #241a05;
+      --color-critical: #f0857d;
+      --color-critical-fg: #2e0b09;
+      --color-focus-ring: #63aba5;
+  }
+}
