@@ -17,6 +17,7 @@ use studge_core::oplog::op::{Op, OpKind};
 pub struct Relay {
     base: String,
     client: Client,
+    store: studge_relay::RelayStore,
     // Keep the task alive for the duration of the test.
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -32,9 +33,10 @@ impl Relay {
             .expect("bind");
         let addr: SocketAddr = listener.local_addr().expect("addr");
 
+        // Build an in-memory relay, keeping a handle to the store for tests.
+        let store = studge_relay::test_helpers::in_memory_store().await;
+        let store_for_test = store.clone();
         let handle = tokio::spawn(async move {
-            // Build an in-memory relay.
-            let store = studge_relay::test_helpers::in_memory_store().await;
             let setup = opaque::ServerSetupKey::generate().expect("setup");
             let app = studge_relay::test_helpers::build_app(addr, store, setup);
             axum::serve(
@@ -51,6 +53,7 @@ impl Relay {
         Self {
             base: format!("http://{addr}"),
             client: Client::builder().no_proxy().build().expect("client"),
+            store: store_for_test,
             _handle: handle,
         }
     }
@@ -61,6 +64,11 @@ impl Relay {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// The relay's database handle, for tests that inspect stored rows.
+    pub fn store(&self) -> &studge_relay::RelayStore {
+        &self.store
     }
 }
 
@@ -95,6 +103,11 @@ impl TestAccount {
             device,
             auth_secret,
         }
+    }
+
+    /// The auth secret, for tests that drive login/start with raw ids.
+    pub fn auth_secret(&self) -> &[u8; 32] {
+        &self.auth_secret
     }
 
     /// Full OPAQUE register; panics on errors.

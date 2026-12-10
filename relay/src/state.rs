@@ -10,6 +10,13 @@ use studge_core::crypto::opaque::ServerSetupKey;
 use studge_core::crypto::signing::Timestamp;
 use zeroize::Zeroizing;
 
+/// Hard cap on the `audit` table. Over the cap, only expired windows are
+/// evicted; active limits are never dropped (R-0603).
+pub const AUDIT_TABLE_CAP: i64 = 10_000;
+/// Max buckets one identity may hold per operation. Bounds table growth from a
+/// single flooder; only that identity's own oldest buckets are ever dropped.
+pub const MAX_BUCKETS_PER_IDENTITY: i64 = 8;
+
 /// Everything a handler needs: configuration, the database and the OPAQUE
 /// server-setup key (which lives in a file, never in the database).
 #[derive(Clone)]
@@ -52,7 +59,10 @@ impl RelayState {
     /// Bumps a fixed-window counter and refuses when it passes `limit`.
     ///
     /// The counter key never carries request content: only the operation, the
-    /// identity (account id or IP) and the window.
+    /// identity (account id or IP) and the window. Callers that take the
+    /// identity from client input must pass it in one canonical form (hex ids
+    /// as lowercase hex) so case or spelling variants cannot mint fresh
+    /// buckets (R-0608).
     pub async fn check_rate(
         &self,
         operation: &str,
@@ -61,6 +71,9 @@ impl RelayState {
         limit: u32,
     ) -> Result<(), ApiError> {
         let now = self.now()?;
+        // Windows are clamped to 24 h so the expiry cutoff below is always
+        // past the end of any active window.
+        let window_seconds = window_seconds.clamp(1, 86_400);
         let bucket = now.unix_seconds() / window_seconds;
         // Client-chosen identities (IPs, free-form strings) are never placed in
         // the counter key verbatim: hash them so a caller cannot inject delimiters
@@ -71,12 +84,20 @@ impl RelayState {
         let digest = hasher.finalize();
         let identity_hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         let key = format!("{operation}:{identity_hash}:{bucket}");
-        // Sweep expired buckets and cap the table so audit cannot grow without
-        // bound (R-0603).
+        // Only the per-identity cap runs on the request path (it is a cheap
+        // indexed range once keyed properly). The table-wide purge and cap
+        // moved to the 10-minute sweeper in `main.rs` so no request pays a
+        // full COUNT(*) (R-0603).
         let cutoff = Timestamp::from_unix_seconds(now.unix_seconds() - 86_400)
             .map_err(|_| ApiError::Unavailable)?;
-        let _ = self.store().purge_expired_counters(cutoff.as_str()).await;
-        let _ = self.store().cap_audit_table(10_000).await;
+        let _ = self
+            .store()
+            .cap_identity_counters(
+                &format!("{operation}:{identity_hash}:"),
+                MAX_BUCKETS_PER_IDENTITY,
+                cutoff.as_str(),
+            )
+            .await;
         let count = self
             .store()
             .bump_counter(&key, now.as_str(), i64::from(limit))

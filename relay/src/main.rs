@@ -70,6 +70,14 @@ async fn main() -> std::process::ExitCode {
                 Ok(cutoff) => cutoff,
                 Err(_) => continue,
             };
+            // Half-finished OPAQUE logins expire after the configured TTL (R-0609).
+            let login_cutoff = match Timestamp::from_unix_seconds(
+                now.unix_seconds()
+                    - i64::try_from(sweeper_state.config().login_state_ttl_seconds).unwrap_or(900),
+            ) {
+                Ok(cutoff) => cutoff,
+                Err(_) => continue,
+            };
             let _ = sweeper_state
                 .store()
                 .delete_expired_sessions(now.as_str())
@@ -77,6 +85,25 @@ async fn main() -> std::process::ExitCode {
             let _ = sweeper_state
                 .store()
                 .purge_tombstones_before(cutoff.as_str())
+                .await;
+            let _ = sweeper_state
+                .store()
+                .purge_login_states_before(login_cutoff.as_str())
+                .await;
+            // Table-wide audit housekeeping (R-0603): sweep expired windows
+            // and cap the table — off the request path. The cap only ever
+            // deletes expired windows, so it cannot reset active limits.
+            let audit_cutoff = match Timestamp::from_unix_seconds(now.unix_seconds() - 86_400) {
+                Ok(cutoff) => cutoff,
+                Err(_) => continue,
+            };
+            let _ = sweeper_state
+                .store()
+                .purge_expired_counters(audit_cutoff.as_str())
+                .await;
+            let _ = sweeper_state
+                .store()
+                .cap_audit_table(studge_relay::AUDIT_TABLE_CAP, audit_cutoff.as_str())
                 .await;
         }
     });

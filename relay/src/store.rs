@@ -985,30 +985,57 @@ impl RelayStore {
 
     /// Takes (reads and deletes) the login state for one login exchange. A
     /// state can be used exactly once: a replayed finalization finds nothing.
+    ///
+    /// A state older than `not_before` (RFC 3339, the TTL cutoff) is expired:
+    /// it is deleted and reported as absent, so a half-finished login cannot
+    /// be finished days later even if the sweeper has not run yet.
     pub async fn take_login_state(
         &self,
         account_id: &[u8],
         device_id: &[u8],
+        not_before: &str,
     ) -> Result<Option<Vec<u8>>, ApiError> {
         let account_id = account_id.to_vec();
         let device_id = device_id.to_vec();
+        let not_before = not_before.to_string();
         self.with_conn(move |conn| {
             // Read first, then delete (rusqlite doesn't support RETURNING on DELETE).
-            let state: Option<Vec<u8>> = {
+            let row: Option<(Vec<u8>, String)> = {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT state FROM login_states
+                    "SELECT state, created_at FROM login_states
                      WHERE account_id = ?1 AND device_id = ?2",
                 )?;
                 let mut rows = stmt.query(rusqlite::params![account_id, device_id])?;
-                rows.next()?.map(|row| row.get(0)).transpose()?
+                rows.next()?
+                    .map(|row| -> Result<(Vec<u8>, String), rusqlite::Error> {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .transpose()?
             };
-            if state.is_some() {
+            let state = match &row {
+                // Expired half-finished attempts are removed, never honoured.
+                Some((_, created_at)) if created_at.as_str() <= not_before.as_str() => None,
+                Some((state, _)) => Some(state.clone()),
+                None => None,
+            };
+            if row.is_some() {
                 conn.execute(
                     "DELETE FROM login_states WHERE account_id = ?1 AND device_id = ?2",
                     rusqlite::params![account_id, device_id],
                 )?;
             }
             Ok(state)
+        })
+        .await
+    }
+
+    /// Deletes half-finished login states created at or before `before`
+    /// (the sweeper in `main` calls this with now − TTL).
+    pub async fn purge_login_states_before(&self, before: &str) -> Result<u64, ApiError> {
+        let before = before.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute("DELETE FROM login_states WHERE created_at <= ?1", [&before])?;
+            Ok(n as u64)
         })
         .await
     }
@@ -1073,8 +1100,16 @@ impl RelayStore {
         self.purge_expired_counters(before).await
     }
 
-    /// Caps the audit table at `cap` rows by deleting the oldest buckets.
-    pub async fn cap_audit_table(&self, cap: i64) -> Result<u64, ApiError> {
+    /// Caps the audit table at `cap` rows — but only by deleting buckets whose
+    /// window has already closed (`window_start < cutoff`).
+    ///
+    /// A bucket still inside its window is an *active* limit: deleting it would
+    /// reset that user's count, which is exactly what a flooder wants. So when
+    /// the table is over the cap and nothing has expired, the cap deletes
+    /// nothing and the table is allowed to exceed `cap` until windows close
+    /// (R-0603). Growth is bounded separately by [`cap_identity_counters`].
+    pub async fn cap_audit_table(&self, cap: i64, cutoff: &str) -> Result<u64, ApiError> {
+        let cutoff = cutoff.to_string();
         self.with_conn(move |conn| {
             let count: i64 = conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))?;
             if count <= cap {
@@ -1083,13 +1118,93 @@ impl RelayStore {
             let excess = count - cap;
             let n = conn.execute(
                 "DELETE FROM audit WHERE counter_key IN (
-                     SELECT counter_key FROM audit ORDER BY window_start ASC, counter_key ASC LIMIT ?1
+                     SELECT counter_key FROM audit
+                     WHERE window_start < ?2
+                     ORDER BY window_start ASC, counter_key ASC LIMIT ?1
                  )",
-                [excess],
-            )?;
+                rusqlite::params![excess, cutoff],
+            )? as i64;
+            if n < excess {
+                tracing::warn!(
+                    kept = excess - n,
+                    "audit table over cap but remaining rows are active limits; keeping them"
+                );
+            }
             Ok(n as u64)
         })
         .await
+    }
+
+    /// Caps the number of buckets one identity holds under `key_prefix`
+    /// (`"<operation>:<identity_hash>:"`) at `max`.
+    ///
+    /// The prefix is matched as an exact range on the primary key
+    /// (`counter_key >= prefix AND counter_key < upper`, where `upper` is the
+    /// prefix with its last byte incremented), so SQLite serves it from the
+    /// index instead of scanning — and so `login:eve2:…` / `login:evf:…` can
+    /// never match a `login:eve:` prefix (R-0603).
+    ///
+    /// Expired buckets (`window_start < cutoff`) go first; if the identity is
+    /// still over `max`, its own oldest buckets are dropped. Only this
+    /// identity's rows are ever touched, so one client can never reset another
+    /// user's limits.
+    pub async fn cap_identity_counters(
+        &self,
+        key_prefix: &str,
+        max: i64,
+        cutoff: &str,
+    ) -> Result<u64, ApiError> {
+        let key_prefix = key_prefix.to_string();
+        // Exclusive upper bound for the prefix range: same bytes with the
+        // last one incremented (':' -> ';'). Prefixes are ASCII, so this is
+        // always valid UTF-8 and sorts strictly after every key with the prefix.
+        let mut upper_bytes = key_prefix.clone().into_bytes();
+        let last = upper_bytes.last_mut().expect("prefix is never empty");
+        *last += 1;
+        let upper = String::from_utf8(upper_bytes).expect("prefix is ASCII");
+        let cutoff = cutoff.to_string();
+        self.with_conn(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM audit
+                 WHERE counter_key >= ?1 AND counter_key < ?2",
+                rusqlite::params![key_prefix, upper],
+                |row| row.get(0),
+            )?;
+            if count <= max {
+                return Ok(0);
+            }
+            let excess = count - max;
+            // Expired buckets first.
+            let mut n = conn.execute(
+                "DELETE FROM audit WHERE counter_key IN (
+                     SELECT counter_key FROM audit
+                     WHERE counter_key >= ?2 AND counter_key < ?3 AND window_start < ?4
+                     ORDER BY window_start ASC, counter_key ASC LIMIT ?1
+                 )",
+                rusqlite::params![excess, key_prefix, upper, cutoff],
+            )? as i64;
+            if n < excess {
+                // Still over the per-identity cap: drop this identity's own
+                // oldest active buckets. Other identities are untouched.
+                n += conn.execute(
+                    "DELETE FROM audit WHERE counter_key IN (
+                         SELECT counter_key FROM audit
+                         WHERE counter_key >= ?2 AND counter_key < ?3
+                         ORDER BY window_start ASC, counter_key ASC LIMIT ?1
+                     )",
+                    rusqlite::params![excess - n, key_prefix, upper],
+                )? as i64;
+            }
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    /// Number of rows in the `audit` table. Test helper: integration tests use
+    /// it to prove a flood cannot grow the table.
+    pub async fn audit_row_count(&self) -> Result<i64, ApiError> {
+        self.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)))
+            .await
     }
 }
 
@@ -1414,5 +1529,167 @@ mod tests {
             .await
             .expect("bump");
         assert_eq!(count, 2);
+    }
+
+    /// R-0603 regression: flooding the audit table must never evict another
+    /// user's *active* limit. The cap only deletes buckets whose window has
+    /// already closed.
+    #[tokio::test]
+    async fn the_table_cap_never_evicts_active_limits() {
+        let store = store().await;
+        let now = "2026-11-27T12:00:00Z";
+        let cutoff = "2026-11-26T12:00:00Z"; // windows started before this are closed
+                                             // The victim is at its limit inside the current (active) window.
+        for _ in 0..5 {
+            store
+                .bump_counter("login:victim:27", now, 5)
+                .await
+                .expect("bump victim");
+        }
+        // A flood of active buckets from other identities, past the cap.
+        for i in 0..10_100 {
+            let key = format!("login:flood{i}:27");
+            store.bump_counter(&key, now, 10).await.expect("bump flood");
+        }
+        let deleted = store.cap_audit_table(10_000, cutoff).await.expect("cap");
+        assert_eq!(
+            deleted, 0,
+            "no active window may be evicted, even over the cap"
+        );
+        // The victim's limit still holds.
+        let count = store
+            .bump_counter("login:victim:27", now, 5)
+            .await
+            .expect("bump victim");
+        assert_eq!(count, 6, "victim count was not reset by the flood");
+        // Expired buckets are evicted first when the table is over the cap.
+        for i in 0..50 {
+            let key = format!("login:old{i}:01");
+            store
+                .bump_counter(&key, "2026-11-20T00:00:00Z", 10)
+                .await
+                .expect("bump old");
+        }
+        let deleted = store.cap_audit_table(10_000, cutoff).await.expect("cap");
+        assert_eq!(deleted, 50, "only the expired flood rows are removed");
+        let count = store
+            .bump_counter("login:victim:27", now, 5)
+            .await
+            .expect("bump victim");
+        assert_eq!(count, 7, "victim count still intact");
+    }
+
+    /// R-0603 regression: one identity can hold at most `max` buckets, and the
+    /// per-identity cap only ever drops that identity's own rows.
+    #[tokio::test]
+    async fn per_identity_cap_bounds_one_identity_only() {
+        let store = store().await;
+        let now = "2026-11-27T12:00:00Z";
+        let cutoff = "2026-11-26T12:00:00Z";
+        for bucket in 0..12 {
+            let key = format!("login:eve:{bucket}");
+            store.bump_counter(&key, now, 10).await.expect("bump eve");
+        }
+        // Another identity's active bucket.
+        store
+            .bump_counter("login:bob:0", now, 10)
+            .await
+            .expect("bump bob");
+        let deleted = store
+            .cap_identity_counters("login:eve:", 8, cutoff)
+            .await
+            .expect("cap eve");
+        assert_eq!(deleted, 4, "eve's oldest active buckets are dropped");
+        // A surviving bucket keeps its count (lexically-last keys survive here).
+        let eve = store
+            .bump_counter("login:eve:9", now, 10)
+            .await
+            .expect("bump eve");
+        assert_eq!(eve, 2, "eve's surviving bucket is untouched");
+        let bob = store
+            .bump_counter("login:bob:0", now, 10)
+            .await
+            .expect("bump bob");
+        assert_eq!(bob, 2, "bob's bucket was not reset by eve's cap");
+    }
+
+    /// The per-identity cap matches its prefix as an exact range: `login:eve:`
+    /// must never touch `login:eve2:…` or `login:evf:…` (R-0603).
+    #[tokio::test]
+    async fn the_per_identity_cap_range_is_exact() {
+        let store = store().await;
+        let now = "2026-11-27T12:00:00Z";
+        let cutoff = "2026-11-26T12:00:00Z";
+        for bucket in 0..12 {
+            store
+                .bump_counter(&format!("login:eve:{bucket}"), now, 10)
+                .await
+                .expect("bump eve");
+        }
+        store
+            .bump_counter("login:eve2:0", now, 10)
+            .await
+            .expect("bump eve2");
+        store
+            .bump_counter("login:evf:0", now, 10)
+            .await
+            .expect("bump evf");
+        let deleted = store
+            .cap_identity_counters("login:eve:", 8, cutoff)
+            .await
+            .expect("cap eve");
+        assert_eq!(deleted, 4);
+        // Neighbouring prefixes are untouched.
+        let eve2 = store
+            .bump_counter("login:eve2:0", now, 10)
+            .await
+            .expect("bump eve2");
+        assert_eq!(eve2, 2, "login:eve2: must not match login:eve:");
+        let evf = store
+            .bump_counter("login:evf:0", now, 10)
+            .await
+            .expect("bump evf");
+        assert_eq!(evf, 2, "login:evf: must not match login:eve:");
+    }
+
+    /// R-0609 regression: half-finished login states expire and are purged.
+    #[tokio::test]
+    async fn expired_login_states_are_rejected_and_purged() {
+        let store = store().await;
+        store
+            .put_login_state(&ACCOUNT, &[1u8; 16], b"state-old", "2026-11-20T00:00:00Z")
+            .await
+            .expect("put old");
+        store
+            .put_login_state(&ACCOUNT, &[2u8; 16], b"state-new", "2026-11-27T12:00:00Z")
+            .await
+            .expect("put new");
+        // A finalization after the TTL cutoff finds nothing.
+        let taken = store
+            .take_login_state(&ACCOUNT, &[1u8; 16], "2026-11-27T11:00:00Z")
+            .await
+            .expect("take old");
+        assert!(taken.is_none(), "an expired half-finished login is refused");
+        // The fresh state is still usable.
+        let taken = store
+            .take_login_state(&ACCOUNT, &[2u8; 16], "2026-11-27T11:00:00Z")
+            .await
+            .expect("take new");
+        assert_eq!(taken.as_deref(), Some(b"state-new".as_slice()));
+        // The sweeper's purge removes only the expired rows.
+        store
+            .put_login_state(&ACCOUNT, &[3u8; 16], b"state-old2", "2026-11-20T00:00:00Z")
+            .await
+            .expect("put old2");
+        let purged = store
+            .purge_login_states_before("2026-11-27T11:00:00Z")
+            .await
+            .expect("purge");
+        assert_eq!(purged, 1);
+        assert!(store
+            .take_login_state(&ACCOUNT, &[3u8; 16], "2026-11-26T00:00:00Z")
+            .await
+            .expect("take old2")
+            .is_none());
     }
 }

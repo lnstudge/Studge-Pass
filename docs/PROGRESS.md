@@ -623,3 +623,33 @@ Applied in response to founder review of PR #54:
   the AVX-512 backend is not compiled in our build (no simd feature enabled).
 - cargo deny check: all ok. pnpm audit --audit-level high: exit 0 (2 moderate
   remain, below the CI gate). cargo test --workspace: 351 passed.
+
+## Relay rate-limit fixes (branch fix/relay-rate-limits)
+
+- R-0603 hardening: the audit-table cap now only evicts buckets whose window has
+  closed (`cap_audit_table(cap, cutoff)`), so a flood can no longer reset other
+  users' active login limits; a per-identity cap (`cap_identity_counters`, 8
+  buckets) bounds growth from a single client. Windows clamped to 24 h.
+- R-0608: `login/start` parses the account id and keys the per-account limit on
+  canonical lowercase hex, so case variants share one bucket.
+- R-0609: half-finished OPAQUE login states get a TTL
+  (`login_state_ttl_seconds`, default 900 s, TOML `[rates]` /
+  `STUDGE_RELAY_LOGIN_STATE_TTL_SECONDS`), enforced on read and by the sweeper.
+- Regression tests: `the_table_cap_never_evicts_active_limits`,
+  `per_identity_cap_bounds_one_identity_only`,
+  `expired_login_states_are_rejected_and_purged` (relay unit),
+  `login_rate_limit_ignores_account_id_case` (HTTP integration).
+
+## PR #68 review fixes (branch fix/relay-rate-limits)
+
+- `login/start` now checks the per-IP limit before the per-account limit, so a
+  rate-limited IP gets 429 before any account bucket is inserted (audit table
+  can no longer grow one row per request from a rotating flood).
+- `cap_identity_counters` matches its prefix as an exact primary-key range
+  (`>= prefix AND < prefix+1 byte`) instead of `LIKE`, so SQLite uses the index
+  and `login:eve:` can never match `login:eve2:`/`login:evf:`.
+- Table-wide audit housekeeping (`purge_expired_counters`, `cap_audit_table`)
+  moved from the request path into the 10-minute sweeper; the per-identity cap
+  stays on the request path.
+- Tests: `ip_rate_limit_fires_before_account_buckets_are_created` (integration),
+  `the_per_identity_cap_range_is_exact` (unit).

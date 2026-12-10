@@ -520,6 +520,106 @@ async fn cross_account_op_id_squatting_is_impossible() {
     assert_eq!(body["accepted"], 1);
 }
 
+/// R-0608 regression: the per-account login limit must be shared across
+/// upper/lowercase spellings of the same account id. Ten attempts in mixed
+/// case hit the limit; an eleventh in any case is 429.
+#[tokio::test]
+async fn login_rate_limit_ignores_account_id_case() {
+    let relay = Relay::start().await;
+    let account = TestAccount::new();
+    account.register(&relay).await;
+    let lower = hex_id(&account.account_id);
+    let upper = lower.to_uppercase();
+    assert_ne!(lower, upper, "test needs an id with hex letters");
+
+    async fn start(relay: &Relay, account: &TestAccount, id_hex: &str) -> u16 {
+        let (credential_request, _client_state) =
+            studge_core::crypto::opaque::client_login_start(account.auth_secret())
+                .expect("login start");
+        relay
+            .client()
+            .post(relay.url("/v1/login/start"))
+            .json(&json!({
+                "account_id": id_hex,
+                "device_id": hex_id(&account.device_id),
+                "credential_request": helpers::b64(&credential_request),
+            }))
+            .send()
+            .await
+            .expect("login/start req")
+            .status()
+            .as_u16()
+    }
+
+    for i in 0..10 {
+        let id_hex = if i % 2 == 0 { &lower } else { &upper };
+        let status = start(&relay, &account, id_hex).await;
+        assert_eq!(status, 200, "attempt {i} within the shared limit");
+    }
+    // The eleventh attempt — in either case — must be refused.
+    assert_eq!(
+        start(&relay, &account, &lower).await,
+        429,
+        "lowercase is limited"
+    );
+    assert_eq!(
+        start(&relay, &account, &upper).await,
+        429,
+        "uppercase shares the same limit"
+    );
+}
+
+/// R-0603 regression: one IP rotating a fresh random account id per request
+/// must hit the per-IP limit, and rate-limited requests must not insert new
+/// audit rows — the audit table stays at per-IP-limit + 1 rows.
+#[tokio::test]
+async fn ip_rate_limit_fires_before_account_buckets_are_created() {
+    let relay = Relay::start().await;
+    let per_ip = studge_relay::RelayConfig::default().login_per_ip_hour;
+
+    async fn start(relay: &Relay, account_id: [u8; 16]) -> u16 {
+        let (credential_request, _client_state) =
+            studge_core::crypto::opaque::client_login_start(&[7u8; 32]).expect("login start");
+        relay
+            .client()
+            .post(relay.url("/v1/login/start"))
+            .json(&json!({
+                "account_id": hex_id(&account_id),
+                "device_id": hex_id(&helpers::random_id()),
+                "credential_request": helpers::b64(&credential_request),
+            }))
+            .send()
+            .await
+            .expect("login/start req")
+            .status()
+            .as_u16()
+    }
+
+    let mut limited = 0u32;
+    for _ in 0..100 {
+        let status = start(&relay, helpers::random_id()).await;
+        if status == 429 {
+            limited += 1;
+        } else {
+            assert_eq!(status, 200);
+        }
+    }
+    assert_eq!(
+        limited,
+        100 - per_ip,
+        "every request past the per-IP limit is 429"
+    );
+    let rows = relay
+        .store()
+        .audit_row_count()
+        .await
+        .expect("audit row count");
+    assert!(
+        rows <= i64::from(per_ip) + 1,
+        "audit table must hold at most per-IP-limit + 1 rows, got {rows}"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_path_returns_404() {
     let relay = Relay::start().await;
