@@ -6,7 +6,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{client_ip, hex_id16, Session};
-use crate::routes::shared::{b64_decode, b64_encode};
+use crate::routes::shared::{b64_decode, b64_encode, hex};
 use crate::state::RelayState;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -43,6 +43,12 @@ pub async fn start(
     headers: HeaderMap,
     Json(body): Json<LoginStartIn>,
 ) -> ApiResult<Json<LoginStartOut>> {
+    // Validate and canonicalise the account id *before* rate-limiting: the
+    // per-account bucket is keyed by the parsed id in lowercase hex, so
+    // upper/lowercase variants of the same id share one limit (R-0608), and
+    // arbitrary non-hex strings cannot mint unlimited buckets (R-0603).
+    let account_id = hex_id16(&body.account_id)?;
+    let account_key = hex(&account_id);
     // SPEC §7.7: 10 login attempts per hour per account, 60 per IP. Counting
     // every attempt (not only failures) is stricter and cannot be probed.
     // Uses the real client IP, taking X-Forwarded-For into account only when
@@ -51,7 +57,7 @@ pub async fn start(
     state
         .check_rate(
             "login-account",
-            &body.account_id,
+            &account_key,
             3600,
             state.config().login_per_account_hour,
         )
@@ -65,7 +71,6 @@ pub async fn start(
         )
         .await?;
 
-    let account_id = hex_id16(&body.account_id)?;
     let device_id = hex_id16(&body.device_id)?;
     let request = b64_decode(&body.credential_request, 4096)?;
 
@@ -123,9 +128,18 @@ pub async fn finish(
     let device_id = hex_id16(&body.device_id)?;
     let finalization = b64_decode(&body.credential_finalization, 4096)?;
 
+    // A half-finished login older than the configured TTL is expired: the
+    // state is dropped and the finalization finds nothing (R-0609).
+    let now = state.now()?;
+    let ttl_cutoff = studge_core::crypto::signing::Timestamp::from_unix_seconds(
+        now.unix_seconds()
+            - i64::try_from(state.config().login_state_ttl_seconds)
+                .map_err(|_| ApiError::Unavailable)?,
+    )
+    .map_err(|_| ApiError::Unavailable)?;
     let server_state = state
         .store()
-        .take_login_state(&account_id, &device_id)
+        .take_login_state(&account_id, &device_id, ttl_cutoff.as_str())
         .await?
         .ok_or(ApiError::Unauthorized)?;
     // A wrong password, an unknown account and a replayed finalization all
@@ -146,7 +160,6 @@ pub async fn finish(
     let token_bytes: [u8; 32] = random::array().map_err(|_| ApiError::Unavailable)?;
     let mut token_hash = [0u8; 32];
     token_hash.copy_from_slice(&sha2::Sha256::digest(token_bytes));
-    let now = state.now()?;
     let expires = studge_core::crypto::signing::Timestamp::from_unix_seconds(
         now.unix_seconds() + SESSION_SECONDS,
     )

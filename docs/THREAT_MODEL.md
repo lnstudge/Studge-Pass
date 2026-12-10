@@ -400,9 +400,11 @@ The following bugs were found in the PR review and fixed before merge:
 | --- | --- | --- | --- | --- |
 | R-0601 | Cross-account vault access: a vault id must be globally owned; otherwise account B can push one op to account A's vault and then read/inject into its stream | high | Fixed | Vault ids globally unique; push refuses foreign owner with 404; every op query scoped to (account_id, vault_id); migration 0003; tests cross_account_* |
 | R-0602 | Vaults-per-account quota not enforced (SPEC §7.7): an attacker can create unbounded vaults | medium | Fixed | 100-vault cap with 413/quota_exceeded; checked before claim_vault |
-| R-0603 | Rate-limit audit rows never expire and keys include client-chosen identities, allowing table growth and key injection | medium | Fixed | Old buckets purged; table capped; identities hashed in keys |
+| R-0603 | Rate-limit audit rows never expire and keys include client-chosen identities, allowing table growth and key injection | medium | Fixed | Old buckets purged; identities hashed in keys; table cap only evicts expired windows (never active limits); per-identity bucket cap (8) bounds a single flooder — `the_table_cap_never_evicts_active_limits`, `per_identity_cap_bounds_one_identity_only` |
 | R-0604 | HttpRelayTransport treats a missing "accepted" field as full success, dropping pending ops | medium | Fixed | Require "accepted"; error when accepted != ops sent |
 | R-0605 | Hand-rolled base64, lenient hex_to_bytes, Null on corrupt account record, and a log_ip_addresses setting that implies IP logging | low | Fixed | Use studge_core codec; strict hex; error on corrupt record; setting removed |
 | R-0606 | Unbounded device enrolment per account exhausts storage and sessions | medium | Proposed | D-0601: 100-device cap with 413 (status Proposed) |
+| R-0608 | Per-account login limit bypassable by upper/lowercasing the hex account id (separate rate-limit buckets) | high | Fixed | Account id parsed and canonicalised to lowercase hex before the rate-limit lookup in `login/start`; `login_rate_limit_ignores_account_id_case` |
+| R-0609 | Half-finished OPAQUE login states never expire: unbounded `login_states` growth and stale states finishable much later | medium | Fixed | TTL (`login_state_ttl_seconds`, default 900 s) enforced on read in `take_login_state` and by the 10-minute sweeper; `expired_login_states_are_rejected_and_purged` |
 
 <!-- THREAT-END -->

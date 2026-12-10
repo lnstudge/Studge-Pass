@@ -32,6 +32,8 @@ pub const DEFAULT_PUSH_PER_ACCOUNT_MINUTE: u32 = 60;
 pub const DEFAULT_READ_PER_ACCOUNT_MINUTE: u32 = 300;
 /// SPEC §7.1: a stalled request is dropped rather than held open.
 pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
+/// Half-finished OPAQUE login states expire after 15 minutes (R-0609).
+pub const DEFAULT_LOGIN_STATE_TTL_SECONDS: u64 = 900;
 
 /// A trusted reverse-proxy: an exact IP address or a CIDR prefix.
 ///
@@ -126,6 +128,8 @@ pub struct RelayConfig {
     pub log_json: bool,
     /// Request timeout.
     pub request_timeout_seconds: u64,
+    /// How long a half-finished OPAQUE login state lives before it expires.
+    pub login_state_ttl_seconds: u64,
 }
 
 impl Default for RelayConfig {
@@ -150,6 +154,7 @@ impl Default for RelayConfig {
             trusted_proxies: Vec::new(),
             log_json: false,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+            login_state_ttl_seconds: DEFAULT_LOGIN_STATE_TTL_SECONDS,
         }
     }
 }
@@ -232,6 +237,11 @@ impl RelayConfig {
                 "read_per_account_minute",
                 self.read_per_account_minute as usize,
             )? as u32;
+            self.login_state_ttl_seconds = unsigned(
+                rates,
+                "login_state_ttl_seconds",
+                self.login_state_ttl_seconds as usize,
+            )? as u64;
         }
         if let Some(cors) = section(&table, "cors")? {
             if let Some(origins) = cors.get("allowed_origins") {
@@ -326,6 +336,10 @@ impl RelayConfig {
                     self.request_timeout_seconds =
                         value.parse().map_err(|_| ConfigError::Invalid)?
                 }
+                "LOGIN_STATE_TTL_SECONDS" => {
+                    self.login_state_ttl_seconds =
+                        value.parse().map_err(|_| ConfigError::Invalid)?
+                }
                 _ => return Err(ConfigError::UnknownVariable),
             }
         }
@@ -341,6 +355,8 @@ impl RelayConfig {
             || self.storage_quota_bytes < 1024
             || self.request_timeout_seconds == 0
             || self.request_timeout_seconds > 600
+            || self.login_state_ttl_seconds < 60
+            || self.login_state_ttl_seconds > 86_400
         {
             return Err(ConfigError::OutOfRange);
         }

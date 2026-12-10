@@ -97,6 +97,11 @@ impl TestAccount {
         }
     }
 
+    /// The auth secret, for tests that drive login/start with raw ids.
+    pub fn auth_secret(&self) -> &[u8; 32] {
+        &self.auth_secret
+    }
+
     /// Full OPAQUE register; panics on errors.
     pub async fn register(&self, relay: &Relay) {
         let status = self.register_raw(relay).await;

@@ -520,6 +520,55 @@ async fn cross_account_op_id_squatting_is_impossible() {
     assert_eq!(body["accepted"], 1);
 }
 
+/// R-0608 regression: the per-account login limit must be shared across
+/// upper/lowercase spellings of the same account id. Ten attempts in mixed
+/// case hit the limit; an eleventh in any case is 429.
+#[tokio::test]
+async fn login_rate_limit_ignores_account_id_case() {
+    let relay = Relay::start().await;
+    let account = TestAccount::new();
+    account.register(&relay).await;
+    let lower = hex_id(&account.account_id);
+    let upper = lower.to_uppercase();
+    assert_ne!(lower, upper, "test needs an id with hex letters");
+
+    async fn start(relay: &Relay, account: &TestAccount, id_hex: &str) -> u16 {
+        let (credential_request, _client_state) =
+            studge_core::crypto::opaque::client_login_start(account.auth_secret())
+                .expect("login start");
+        relay
+            .client()
+            .post(relay.url("/v1/login/start"))
+            .json(&json!({
+                "account_id": id_hex,
+                "device_id": hex_id(&account.device_id),
+                "credential_request": helpers::b64(&credential_request),
+            }))
+            .send()
+            .await
+            .expect("login/start req")
+            .status()
+            .as_u16()
+    }
+
+    for i in 0..10 {
+        let id_hex = if i % 2 == 0 { &lower } else { &upper };
+        let status = start(&relay, &account, id_hex).await;
+        assert_eq!(status, 200, "attempt {i} within the shared limit");
+    }
+    // The eleventh attempt — in either case — must be refused.
+    assert_eq!(
+        start(&relay, &account, &lower).await,
+        429,
+        "lowercase is limited"
+    );
+    assert_eq!(
+        start(&relay, &account, &upper).await,
+        429,
+        "uppercase shares the same limit"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_path_returns_404() {
     let relay = Relay::start().await;
