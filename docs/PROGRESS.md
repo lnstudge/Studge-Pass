@@ -610,3 +610,16 @@ Applied in response to founder review of PR #54:
 - Tests: relay 39 passed, integration 14 passed (incl. 3 cross-account), sync
   transports build. cargo deny, clippy, fmt green.
 
+
+## Lockfile advisory fixes (branch fix/lockfile-advisories)
+
+- Bumped locked deps to patched versions: url 2.5.8→2.5.9 (RUSTSEC-2026-0592),
+  serde_json 1.0.154→1.0.157 (RUSTSEC-2026-0649/0650/0659), curve25519-dalek
+  5.0.0→5.1.0 (RUSTSEC-2026-0620), form_urlencoded 1.2.2→1.2.3; de-yanked
+  serde/serde_core/serde_derive 1.0.230, ecdsa 0.17.1, pin-project-lite 0.2.19;
+  cross-spawn 7.0.6→7.1.2 (npm GHSA advisories).
+- RUSTSEC-2026-0620 still flags curve25519-dalek 4.1.3 (via opaque-ke 4.0.1 /
+  voprf 0.5.0, no semver-compatible fix): added a justified ignore in deny.toml —
+  the AVX-512 backend is not compiled in our build (no simd feature enabled).
+- cargo deny check: all ok. pnpm audit --audit-level high: exit 0 (2 moderate
+  remain, below the CI gate). cargo test --workspace: 351 passed.
