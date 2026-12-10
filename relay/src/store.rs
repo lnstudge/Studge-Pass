@@ -1138,10 +1138,16 @@ impl RelayStore {
     /// Caps the number of buckets one identity holds under `key_prefix`
     /// (`"<operation>:<identity_hash>:"`) at `max`.
     ///
+    /// The prefix is matched as an exact range on the primary key
+    /// (`counter_key >= prefix AND counter_key < upper`, where `upper` is the
+    /// prefix with its last byte incremented), so SQLite serves it from the
+    /// index instead of scanning — and so `login:eve2:…` / `login:evf:…` can
+    /// never match a `login:eve:` prefix (R-0603).
+    ///
     /// Expired buckets (`window_start < cutoff`) go first; if the identity is
     /// still over `max`, its own oldest buckets are dropped. Only this
     /// identity's rows are ever touched, so one client can never reset another
-    /// user's limits (R-0603).
+    /// user's limits.
     pub async fn cap_identity_counters(
         &self,
         key_prefix: &str,
@@ -1149,11 +1155,19 @@ impl RelayStore {
         cutoff: &str,
     ) -> Result<u64, ApiError> {
         let key_prefix = key_prefix.to_string();
+        // Exclusive upper bound for the prefix range: same bytes with the
+        // last one incremented (':' -> ';'). Prefixes are ASCII, so this is
+        // always valid UTF-8 and sorts strictly after every key with the prefix.
+        let mut upper_bytes = key_prefix.clone().into_bytes();
+        let last = upper_bytes.last_mut().expect("prefix is never empty");
+        *last += 1;
+        let upper = String::from_utf8(upper_bytes).expect("prefix is ASCII");
         let cutoff = cutoff.to_string();
         self.with_conn(move |conn| {
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM audit WHERE counter_key LIKE ?1 || '%'",
-                [&key_prefix],
+                "SELECT COUNT(*) FROM audit
+                 WHERE counter_key >= ?1 AND counter_key < ?2",
+                rusqlite::params![key_prefix, upper],
                 |row| row.get(0),
             )?;
             if count <= max {
@@ -1164,10 +1178,10 @@ impl RelayStore {
             let mut n = conn.execute(
                 "DELETE FROM audit WHERE counter_key IN (
                      SELECT counter_key FROM audit
-                     WHERE counter_key LIKE ?2 || '%' AND window_start < ?3
+                     WHERE counter_key >= ?2 AND counter_key < ?3 AND window_start < ?4
                      ORDER BY window_start ASC, counter_key ASC LIMIT ?1
                  )",
-                rusqlite::params![excess, key_prefix, cutoff],
+                rusqlite::params![excess, key_prefix, upper, cutoff],
             )? as i64;
             if n < excess {
                 // Still over the per-identity cap: drop this identity's own
@@ -1175,15 +1189,22 @@ impl RelayStore {
                 n += conn.execute(
                     "DELETE FROM audit WHERE counter_key IN (
                          SELECT counter_key FROM audit
-                         WHERE counter_key LIKE ?2 || '%'
+                         WHERE counter_key >= ?2 AND counter_key < ?3
                          ORDER BY window_start ASC, counter_key ASC LIMIT ?1
                      )",
-                    rusqlite::params![excess - n, key_prefix],
+                    rusqlite::params![excess - n, key_prefix, upper],
                 )? as i64;
             }
             Ok(n as u64)
         })
         .await
+    }
+
+    /// Number of rows in the `audit` table. Test helper: integration tests use
+    /// it to prove a flood cannot grow the table.
+    pub async fn audit_row_count(&self) -> Result<i64, ApiError> {
+        self.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)))
+            .await
     }
 }
 
@@ -1590,6 +1611,45 @@ mod tests {
             .await
             .expect("bump bob");
         assert_eq!(bob, 2, "bob's bucket was not reset by eve's cap");
+    }
+
+    /// The per-identity cap matches its prefix as an exact range: `login:eve:`
+    /// must never touch `login:eve2:…` or `login:evf:…` (R-0603).
+    #[tokio::test]
+    async fn the_per_identity_cap_range_is_exact() {
+        let store = store().await;
+        let now = "2026-11-27T12:00:00Z";
+        let cutoff = "2026-11-26T12:00:00Z";
+        for bucket in 0..12 {
+            store
+                .bump_counter(&format!("login:eve:{bucket}"), now, 10)
+                .await
+                .expect("bump eve");
+        }
+        store
+            .bump_counter("login:eve2:0", now, 10)
+            .await
+            .expect("bump eve2");
+        store
+            .bump_counter("login:evf:0", now, 10)
+            .await
+            .expect("bump evf");
+        let deleted = store
+            .cap_identity_counters("login:eve:", 8, cutoff)
+            .await
+            .expect("cap eve");
+        assert_eq!(deleted, 4);
+        // Neighbouring prefixes are untouched.
+        let eve2 = store
+            .bump_counter("login:eve2:0", now, 10)
+            .await
+            .expect("bump eve2");
+        assert_eq!(eve2, 2, "login:eve2: must not match login:eve:");
+        let evf = store
+            .bump_counter("login:evf:0", now, 10)
+            .await
+            .expect("bump evf");
+        assert_eq!(evf, 2, "login:evf: must not match login:eve:");
     }
 
     /// R-0609 regression: half-finished login states expire and are purged.

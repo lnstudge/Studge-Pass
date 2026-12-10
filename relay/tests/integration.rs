@@ -569,6 +569,57 @@ async fn login_rate_limit_ignores_account_id_case() {
     );
 }
 
+/// R-0603 regression: one IP rotating a fresh random account id per request
+/// must hit the per-IP limit, and rate-limited requests must not insert new
+/// audit rows — the audit table stays at per-IP-limit + 1 rows.
+#[tokio::test]
+async fn ip_rate_limit_fires_before_account_buckets_are_created() {
+    let relay = Relay::start().await;
+    let per_ip = studge_relay::RelayConfig::default().login_per_ip_hour;
+
+    async fn start(relay: &Relay, account_id: [u8; 16]) -> u16 {
+        let (credential_request, _client_state) =
+            studge_core::crypto::opaque::client_login_start(&[7u8; 32]).expect("login start");
+        relay
+            .client()
+            .post(relay.url("/v1/login/start"))
+            .json(&json!({
+                "account_id": hex_id(&account_id),
+                "device_id": hex_id(&helpers::random_id()),
+                "credential_request": helpers::b64(&credential_request),
+            }))
+            .send()
+            .await
+            .expect("login/start req")
+            .status()
+            .as_u16()
+    }
+
+    let mut limited = 0u32;
+    for _ in 0..100 {
+        let status = start(&relay, helpers::random_id()).await;
+        if status == 429 {
+            limited += 1;
+        } else {
+            assert_eq!(status, 200);
+        }
+    }
+    assert_eq!(
+        limited,
+        100 - per_ip,
+        "every request past the per-IP limit is 429"
+    );
+    let rows = relay
+        .store()
+        .audit_row_count()
+        .await
+        .expect("audit row count");
+    assert!(
+        rows <= i64::from(per_ip) + 1,
+        "audit table must hold at most per-IP-limit + 1 rows, got {rows}"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_path_returns_404() {
     let relay = Relay::start().await;

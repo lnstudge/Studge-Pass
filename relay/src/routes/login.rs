@@ -53,21 +53,25 @@ pub async fn start(
     // every attempt (not only failures) is stricter and cannot be probed.
     // Uses the real client IP, taking X-Forwarded-For into account only when
     // the TCP peer is a configured trusted proxy.
+    //
+    // The IP limit is checked FIRST: a rate-limited IP then gets 429 before
+    // any per-account bucket is inserted, so one IP rotating random account
+    // ids cannot grow the audit table with a new row per request (R-0603).
     let ip = client_ip(peer.ip(), &headers, &state.config().trusted_proxies);
-    state
-        .check_rate(
-            "login-account",
-            &account_key,
-            3600,
-            state.config().login_per_account_hour,
-        )
-        .await?;
     state
         .check_rate(
             "login-ip",
             &ip.to_string(),
             3600,
             state.config().login_per_ip_hour,
+        )
+        .await?;
+    state
+        .check_rate(
+            "login-account",
+            &account_key,
+            3600,
+            state.config().login_per_account_hour,
         )
         .await?;
 

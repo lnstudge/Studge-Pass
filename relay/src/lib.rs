@@ -19,7 +19,7 @@ pub(crate) mod store;
 pub use config::RelayConfig;
 pub use error::ApiError;
 pub use routes::router;
-pub use state::RelayState;
+pub use state::{RelayState, AUDIT_TABLE_CAP};
 pub use store::RelayStore;
 
 use axum::Router;

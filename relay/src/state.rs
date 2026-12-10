@@ -84,12 +84,12 @@ impl RelayState {
         let digest = hasher.finalize();
         let identity_hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         let key = format!("{operation}:{identity_hash}:{bucket}");
-        // Sweep expired buckets, cap this identity's buckets, and cap the whole
-        // table — but the table cap only ever deletes expired windows, so a
-        // flood cannot evict another user's active limit (R-0603).
+        // Only the per-identity cap runs on the request path (it is a cheap
+        // indexed range once keyed properly). The table-wide purge and cap
+        // moved to the 10-minute sweeper in `main.rs` so no request pays a
+        // full COUNT(*) (R-0603).
         let cutoff = Timestamp::from_unix_seconds(now.unix_seconds() - 86_400)
             .map_err(|_| ApiError::Unavailable)?;
-        let _ = self.store().purge_expired_counters(cutoff.as_str()).await;
         let _ = self
             .store()
             .cap_identity_counters(
@@ -97,10 +97,6 @@ impl RelayState {
                 MAX_BUCKETS_PER_IDENTITY,
                 cutoff.as_str(),
             )
-            .await;
-        let _ = self
-            .store()
-            .cap_audit_table(AUDIT_TABLE_CAP, cutoff.as_str())
             .await;
         let count = self
             .store()

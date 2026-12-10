@@ -639,3 +639,17 @@ Applied in response to founder review of PR #54:
   `per_identity_cap_bounds_one_identity_only`,
   `expired_login_states_are_rejected_and_purged` (relay unit),
   `login_rate_limit_ignores_account_id_case` (HTTP integration).
+
+## PR #68 review fixes (branch fix/relay-rate-limits)
+
+- `login/start` now checks the per-IP limit before the per-account limit, so a
+  rate-limited IP gets 429 before any account bucket is inserted (audit table
+  can no longer grow one row per request from a rotating flood).
+- `cap_identity_counters` matches its prefix as an exact primary-key range
+  (`>= prefix AND < prefix+1 byte`) instead of `LIKE`, so SQLite uses the index
+  and `login:eve:` can never match `login:eve2:`/`login:evf:`.
+- Table-wide audit housekeeping (`purge_expired_counters`, `cap_audit_table`)
+  moved from the request path into the 10-minute sweeper; the per-identity cap
+  stays on the request path.
+- Tests: `ip_rate_limit_fires_before_account_buckets_are_created` (integration),
+  `the_per_identity_cap_range_is_exact` (unit).
