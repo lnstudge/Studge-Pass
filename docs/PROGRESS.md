@@ -714,3 +714,36 @@ Applied in response to founder review of PR #54:
   `desktop/src/styles/tokens.css`); no live `tauri dev` on machines without
   WSL/GUI — verified via `vite build` + vitest here, GUI smoke deferred;
   sync/import/export/devices screens not wired yet.
+
+## R-0704 zeroize fix + desktop hardening (branch fix/r0704-zeroize-desktop-hardening)
+
+- Core: `cbor::parse_map` now moves entries out of the parsed map (no clone);
+  new `cbor::wipe_value`/`wipe_entries` zeroize every Text/Bytes in a parsed
+  tree, and `cbor::WipedEntries` wipes them on drop on every exit path.
+  `Item::from_payload_bytes` parses into `WipedEntries`. `Item.tags` is now
+  `Vec<Zeroizing<String>>` (`tags()` returns `Vec<&str>`), and
+  `Item::to_payload_bytes` returns `Zeroizing<Vec<u8>>`. Strict-CBOR checks
+  (duplicate keys, non-text keys, size limits) unchanged.
+- Tests: `cbor::tests::wipe_value_zeroizes_nested_text_and_bytes` (nested tree
+  fully wiped), item CBOR round-trip still byte-identical, desktop
+  `second_unlock_is_refused_without_reading_the_store` (second `unlock`
+  returns `AlreadyUnlocked` before touching keyring/config/store —
+  `api::unlock` now checks the session first; race re-check kept before
+  insert).
+- Desktop hardening: Tauri 2 isolation pattern (`app.security.pattern` +
+  `desktop/isolation/{index.html,isolation.js}`, `tauri`/`tauri-build`
+  `isolation` feature) — the sandboxed frontend can only invoke the 7 app
+  commands via `__TAURI_ISOLATION_HOOK__`; CSP `connect-src 'self'`
+  (relay origin removed, the shell never fetched it), `frame-ancestors
+  'self'` (isolation iframe), capability description updated, devtools note
+  in `desktop/README.md`.
+- THREAT_MODEL: R-0704 Open -> Mitigated (residual copies documented),
+  R-0701/R-0702 updated, new R-0705 (isolation allowlist), R-0706 (CSP),
+  R-0707 (devtools).
+- Checks: cargo fmt --check, clippy --workspace --all-targets -D warnings,
+  cargo test --workspace, cargo test -p studge-desktop --features
+  test-keystore, cargo deny check, pnpm -r lint, pnpm -r test, pnpm audit.
+- Known gaps: no live `tauri dev` smoke on this machine (no GUI run here);
+  isolation hook verified by build-time validation + command inventory, not
+  by a running window. Residual plaintext copies: AEAD-open payload buffer,
+  JS strings after reveal/copy (R-0702/R-0704).

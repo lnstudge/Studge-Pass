@@ -253,6 +253,7 @@ mod tests {
     use crate::crypto::signing::SigningKeyPair;
     use crate::oplog::op::{Op, OpKind};
     use crate::vault::items::{Item, ItemKind};
+    use zeroize::Zeroizing;
 
     const VAULT: [u8; 16] = [0x22; 16];
     const ITEM: [u8; 16] = [0x33; 16];
@@ -262,7 +263,7 @@ mod tests {
         Timestamp::parse(text).expect("timestamp")
     }
 
-    fn item_payload() -> Vec<u8> {
+    fn item_payload() -> Zeroizing<Vec<u8>> {
         let mut item =
             Item::new(ITEM, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
         item.set_field("title", "Demo Only Bank", &at("2026-11-05T09:00:00Z"))

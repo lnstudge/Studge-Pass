@@ -11,7 +11,7 @@
 
 use crate::cbor::{
     as_array, as_bool, as_bytes, as_text, as_u64, bytes as cbor_bytes, map_pairs, parse_map,
-    text as cbor_text,
+    text as cbor_text, WipedEntries,
 };
 use crate::codec::{base64url_decode, base64url_encode};
 use crate::crypto::aad::{canonical_bytes, canonical_map};
@@ -263,7 +263,7 @@ pub struct Item {
     vault_id: VaultId,
     kind: ItemKind,
     favourite: bool,
-    tags: Vec<String>,
+    tags: Vec<Zeroizing<String>>,
     created_at: Timestamp,
     updated_at: Timestamp,
     fields: BTreeMap<String, Zeroizing<String>>,
@@ -346,8 +346,8 @@ impl Item {
     }
 
     /// The tags.
-    pub fn tags(&self) -> &[String] {
-        &self.tags
+    pub fn tags(&self) -> Vec<&str> {
+        self.tags.iter().map(|tag| tag.as_str()).collect()
     }
 
     /// A field value, if set.
@@ -507,15 +507,18 @@ impl Item {
         if tags.len() > MAX_TAGS {
             return Err(CoreError::TooManyEntries);
         }
-        let mut sorted: Vec<String> = Vec::with_capacity(tags.len());
+        let mut sorted: Vec<Zeroizing<String>> = Vec::with_capacity(tags.len());
         for tag in tags {
             validate_text("tag", &tag, MAX_TAG_CHARS)?;
-            if sorted.iter().any(|existing| existing == &tag) {
+            if sorted
+                .iter()
+                .any(|existing| existing.as_str() == tag.as_str())
+            {
                 return Err(CoreError::InvalidText);
             }
-            sorted.push(tag);
+            sorted.push(Zeroizing::new(tag));
         }
-        sorted.sort();
+        sorted.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         self.tags = sorted;
         self.updated_at = now.clone();
         Ok(())
@@ -537,8 +540,9 @@ impl Item {
         list.truncate(MAX_HISTORY);
     }
 
-    /// Canonical CBOR of the payload (SPEC §6.2), capped at 1 MiB.
-    pub fn to_payload_bytes(&self) -> CoreResult<Vec<u8>> {
+    /// Canonical CBOR of the payload (SPEC §6.2), capped at 1 MiB. The bytes
+    /// hold plaintext, so the buffer is zeroized on drop.
+    pub fn to_payload_bytes(&self) -> CoreResult<Zeroizing<Vec<u8>>> {
         let fields = Value::Map(
             self.fields
                 .iter()
@@ -600,7 +604,12 @@ impl Item {
             ("favourite", Value::Bool(self.favourite)),
             (
                 "tags",
-                Value::Array(self.tags.iter().map(|tag| cbor_text(tag)).collect()),
+                Value::Array(
+                    self.tags
+                        .iter()
+                        .map(|tag| cbor_text(tag.as_str()))
+                        .collect(),
+                ),
             ),
             ("fields", fields),
             ("history", history),
@@ -612,7 +621,7 @@ impl Item {
         if encoded.len() > MAX_PAYLOAD_BYTES {
             return Err(CoreError::PayloadTooLarge);
         }
-        Ok(encoded)
+        Ok(Zeroizing::new(encoded))
     }
 
     /// Parses a payload produced by [`Item::to_payload_bytes`], binding it to
@@ -621,7 +630,9 @@ impl Item {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(CoreError::PayloadTooLarge);
         }
-        let entries = parse_map(payload)?;
+        // WipedEntries zeroizes the parsed tree (it holds decrypted field
+        // values) on drop, whichever exit path is taken.
+        let entries = WipedEntries::new(parse_map(payload)?);
         let expected = [
             "v",
             "kind",
@@ -645,7 +656,7 @@ impl Item {
                 .map(|(_, value)| value)
                 .ok_or(CoreError::MalformedPayload)
         };
-        for (key, _) in &entries {
+        for (key, _) in entries.iter() {
             if !expected.contains(&key.as_str()) {
                 return Err(CoreError::MalformedPayload);
             }
@@ -664,7 +675,7 @@ impl Item {
 
         let mut tags = Vec::new();
         for tag in as_array(find("tags")?)? {
-            tags.push(as_text(tag)?.to_string());
+            tags.push(Zeroizing::new(as_text(tag)?.to_string()));
         }
 
         let mut fields: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
@@ -914,13 +925,17 @@ mod tests {
 
         let bytes = item.to_payload_bytes().expect("encode");
         let parsed = Item::from_payload_bytes(VAULT, ITEM, &bytes).expect("parse");
-        assert_eq!(parsed.to_payload_bytes().expect("re-encode"), bytes);
+        assert_eq!(
+            *parsed.to_payload_bytes().expect("re-encode"),
+            *bytes,
+            "re-encoding must be byte-identical"
+        );
         assert_eq!(parsed.field("password"), Some("first-password"));
         assert_eq!(parsed.urls().len(), 1);
         assert_eq!(parsed.urls()[0].match_rule(), UrlMatch::ExactHost);
         assert_eq!(parsed.custom()[0].label(), "Customer ID");
         assert_eq!(parsed.passkeys()[0], vec![1u8, 2, 3, 4]);
-        assert_eq!(parsed.tags(), &["bank".to_string(), "india".to_string()]);
+        assert_eq!(parsed.tags(), vec!["bank", "india"]);
     }
 
     #[test]

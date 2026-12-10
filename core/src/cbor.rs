@@ -7,20 +7,93 @@
 use crate::crypto::aad::parse_strict;
 use crate::error::{CoreError, CoreResult};
 use ciborium::value::Value;
+use zeroize::Zeroize;
 
 /// Parses canonical CBOR and returns the map entries in encoded order.
 ///
 /// Rejects a non-map, a non-text key and a duplicate key. Duplicates would
 /// otherwise survive `parse_strict` (re-encoding a map with two equal keys can
 /// reproduce the input) and let a parser read one value while a signer signed
-/// another.
+/// another. The entries are moved out of the parsed map (not cloned) so callers
+/// can zeroize them on drop — see [`WipedEntries`].
 pub fn parse_map(bytes: &[u8]) -> CoreResult<Vec<(String, Value)>> {
-    let value = parse_strict(bytes)?;
-    let pairs = map_pairs(&value)?;
-    Ok(pairs
-        .into_iter()
-        .map(|(name, value)| (name, value.clone()))
-        .collect())
+    map_pairs_owned(parse_strict(bytes)?)
+}
+
+/// Owned variant of [`map_pairs`]: moves entries out of the map instead of
+/// cloning each value.
+fn map_pairs_owned(value: Value) -> CoreResult<Vec<(String, Value)>> {
+    let Value::Map(entries) = value else {
+        return Err(CoreError::MalformedPayload);
+    };
+    let mut out: Vec<(String, Value)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        let Value::Text(name) = key else {
+            return Err(CoreError::MalformedPayload);
+        };
+        if out.iter().any(|(existing, _)| *existing == name) {
+            return Err(CoreError::MalformedPayload);
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+/// Zeroizes every text and byte string in a parsed CBOR tree, in place.
+/// Parsed payload trees hold decrypted material, so wipe them before drop.
+pub fn wipe_value(value: &mut Value) {
+    match value {
+        Value::Text(text) => text.zeroize(),
+        Value::Bytes(bytes) => bytes.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                wipe_value(item);
+            }
+        }
+        Value::Map(entries) => {
+            for (key, item) in entries {
+                if let Value::Text(text) = key {
+                    text.zeroize();
+                }
+                wipe_value(item);
+            }
+        }
+        Value::Tag(_, item) => wipe_value(item),
+        _ => {}
+    }
+}
+
+/// Zeroizes the values of owned map entries (keys are fixed schema field
+/// names, not secret).
+pub fn wipe_entries(entries: &mut [(String, Value)]) {
+    for (_, value) in entries {
+        wipe_value(value);
+    }
+}
+
+/// Owned map entries from [`parse_map`] that are zeroized on drop, on every
+/// exit path (success and error). Parsed item payloads contain decrypted
+/// field values, so parse them into this instead of a plain `Vec`.
+pub struct WipedEntries(Vec<(String, Value)>);
+
+impl WipedEntries {
+    pub fn new(entries: Vec<(String, Value)>) -> Self {
+        Self(entries)
+    }
+}
+
+impl std::ops::Deref for WipedEntries {
+    type Target = Vec<(String, Value)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for WipedEntries {
+    fn drop(&mut self) {
+        wipe_entries(&mut self.0);
+    }
 }
 
 /// Returns the entries of an already-parsed CBOR map, rejecting a non-map, a
@@ -176,5 +249,57 @@ mod tests {
         let entries = parse_map(&bytes).expect("parse");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, "a");
+    }
+
+    #[test]
+    fn wipe_value_zeroizes_nested_text_and_bytes() {
+        let mut value = canonical_map(vec![
+            ("a", text("secret-one")),
+            ("b", bytes(&[1, 2, 3, 4])),
+            (
+                "c",
+                Value::Array(vec![
+                    text("secret-two"),
+                    Value::Map(vec![(text("k"), text("secret-three"))]),
+                ]),
+            ),
+        ]);
+        wipe_value(&mut value);
+
+        fn collect(value: &Value, texts: &mut Vec<String>, bytes: &mut Vec<Vec<u8>>) {
+            match value {
+                Value::Text(text) => texts.push(text.clone()),
+                Value::Bytes(raw) => bytes.push(raw.clone()),
+                Value::Array(items) => {
+                    for item in items {
+                        collect(item, texts, bytes);
+                    }
+                }
+                Value::Map(entries) => {
+                    for (key, item) in entries {
+                        if let Value::Text(text) = key {
+                            texts.push(text.clone());
+                        }
+                        collect(item, texts, bytes);
+                    }
+                }
+                Value::Tag(_, inner) => collect(inner, texts, bytes),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        let mut byte_strings = Vec::new();
+        collect(&value, &mut texts, &mut byte_strings);
+        assert_eq!(texts.len(), 7, "3 values + 4 keys");
+        assert!(
+            texts.iter().all(|text| text.is_empty()),
+            "every text wiped: {texts:?}"
+        );
+        assert_eq!(byte_strings.len(), 1);
+        assert!(
+            byte_strings[0].iter().all(|byte| *byte == 0),
+            "every byte zeroized: {:?}",
+            byte_strings[0]
+        );
     }
 }

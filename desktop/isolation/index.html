@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Studge Pass</title>
+    <!--
+      Tauri 2 isolation pattern: this document is the only one in the webview
+      with access to the Tauri internals. The app frontend is loaded in a
+      sandboxed iframe by Tauri's injected script and can only reach Rust
+      through the hook in ./isolation.js, which allowlists the app's seven
+      commands. The hook is in an external file because the CSP
+      (script-src 'self', no unsafe-inline) blocks inline scripts.
+    -->
+    <script src="./isolation.js"></script>
+  </head>
+  <body></body>
+</html>

@@ -74,9 +74,12 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Zeroizing<AccountKey> zeroizes the account key on drop. Item field
-        // strings are freed here but not zeroized — core has no Zeroize on
-        // Item yet (tracked as R-0704 in THREAT_MODEL.md).
+        // The account key and every item field/url/custom/history/tag string
+        // are Zeroizing, so they are zeroized here (R-0704). Parsed CBOR
+        // trees in core are wiped by cbor::WipedEntries on drop. Residual
+        // copies, documented in THREAT_MODEL.md: the decrypted payload buffer
+        // in the AEAD open path, and the plain JS strings the webview holds
+        // after reveal/copy until the frontend clears them.
         self.items.clear();
     }
 }
@@ -197,6 +200,15 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
 /// `unlock`: verify the master password against the stored bundle and load
 /// decrypted items into memory.
 pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
+    // Refuse before touching the keyring, config or store: a second unlock
+    // must not decrypt anything (regression test:
+    // second_unlock_is_refused_without_reading_the_store).
+    {
+        let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+        if guard.is_some() {
+            return Err(ApiError::AlreadyUnlocked);
+        }
+    }
     let cfg = read_config(&state.home)?;
     let account_id_hex = cfg
         .get("account_id")
@@ -251,6 +263,8 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     };
     let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     if guard.is_some() {
+        // A concurrent unlock won the race; the items loaded above are
+        // dropped here and their Zeroizing fields are wiped with them.
         return Err(ApiError::AlreadyUnlocked);
     }
     *guard = Some(Session {

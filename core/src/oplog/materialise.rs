@@ -163,6 +163,7 @@ mod tests {
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, StoredOp};
     use crate::vault::items::{ItemKind, UrlMatch};
+    use zeroize::Zeroizing;
 
     const ACCOUNT: [u8; 16] = [0xA1; 16];
     const VAULT: [u8; 16] = [0x22; 16];
@@ -172,7 +173,7 @@ mod tests {
         Timestamp::parse(text).expect("timestamp")
     }
 
-    fn item_bytes(title: &str, password: &str) -> Vec<u8> {
+    fn item_bytes(title: &str, password: &str) -> Zeroizing<Vec<u8>> {
         let mut item =
             Item::new(ITEM, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
         item.set_field("title", title, &at("2026-11-05T09:00:00Z"))

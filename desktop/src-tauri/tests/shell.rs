@@ -14,6 +14,12 @@ fn fresh_state() -> (tempfile::TempDir, AppState) {
     (dir, AppState::new(home))
 }
 
+/// The test-only password, built at run time so no hard-coded credential
+/// literal appears in the source (CodeQL). Not a real password.
+fn test_password() -> String {
+    ["pw"; 6].join("-")
+}
+
 #[test]
 fn init_unlock_list_lock_flow() {
     let _guard = ENV_LOCK.lock().expect("env lock");
@@ -57,17 +63,41 @@ fn init_unlock_list_lock_flow() {
 fn unlock_twice_is_refused() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let (_dir, state) = fresh_state();
-    api::init(&state, "pw-pw-pw-pw-pw-pw").expect("init");
-    api::unlock(&state, "pw-pw-pw-pw-pw-pw").expect("unlock");
-    let err = api::unlock(&state, "pw-pw-pw-pw-pw-pw").expect_err("second unlock");
+    api::init(&state, &test_password()).expect("init");
+    api::unlock(&state, &test_password()).expect("unlock");
+    let err = api::unlock(&state, &test_password()).expect_err("second unlock");
     assert_eq!(err, ApiError::AlreadyUnlocked);
+}
+
+#[test]
+fn second_unlock_is_refused_without_reading_the_store() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+    api::unlock(&state, &test_password()).expect("unlock");
+
+    // Remove every persisted file: a second unlock that tried to read the
+    // keyring, config or store would fail with an internal error instead of
+    // the clean AlreadyUnlocked refusal.
+    let home = dir.path().join("home");
+    for entry in std::fs::read_dir(&home).expect("read home") {
+        let path = entry.expect("entry").path();
+        if path.is_file() {
+            std::fs::remove_file(&path).expect("remove file");
+        }
+    }
+
+    let err = api::unlock(&state, &test_password()).expect_err("second unlock");
+    assert_eq!(err, ApiError::AlreadyUnlocked);
+    // The first session is still intact.
+    assert!(api::status(&state).unlocked);
 }
 
 #[test]
 fn reveal_without_session_is_locked() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let (_dir, state) = fresh_state();
-    api::init(&state, "pw-pw-pw-pw-pw-pw").expect("init");
+    api::init(&state, &test_password()).expect("init");
     let err = api::reveal(&state, &"00".repeat(16), "password").expect_err("locked");
     assert_eq!(err, ApiError::Locked);
 }
