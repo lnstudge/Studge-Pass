@@ -30,6 +30,10 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The desktop crate (tauri) needs GTK/WebKit system libs on Linux.
+      - name: System libs for tauri (Linux only)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -38,6 +42,8 @@ jobs:
         run: cargo test --all
       - name: Test (cli, test-keystore)
         run: cargo test -p studge --features test-keystore
+      - name: Test (desktop shell, test-keystore)
+        run: cargo test -p studge-desktop --features test-keystore
       - name: Test (known-answer vectors)
         run: cargo test -p studge-core --features test-vectors
       - name: Build wasm

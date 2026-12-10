@@ -1,0 +1,37 @@
+[package]
+name = "studge-desktop"
+description = "Studge Pass desktop app (Tauri 2 shell)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+studge-core = { path = "../../core" }
+tauri = { version = "2", features = [] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { workspace = true }
+zeroize = { version = "1.9.1", features = ["derive"] }
+thiserror = "2.0.21"
+keyring-core = { version = "1.0.1", features = ["sample"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils-keyring-store = "1.0.0"
+
+[features]
+# Test-only file keystore under $STUDGE_HOME; never allowed in release builds.
+test-keystore = []
+
+[dev-dependencies]
+tempfile = "3.23.0"

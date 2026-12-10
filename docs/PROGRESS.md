@@ -692,3 +692,25 @@ Applied in response to founder review of PR #54:
 - add login now prompts or reads password via --password-stdin.
 - Empty password returns "empty password".
 - .gitignore final newline.
+
+## Phase 7 shell — desktop app foundation (branch phase-07-desktop-shell)
+
+- `desktop/src-tauri`: Tauri 2 crate (`studge-desktop`) with a testable
+  `api.rs` (init/unlock/lock/status/list/reveal/copy) over studge-core, OS
+  keyring for Secret Key + password (test-keystore feature for tests),
+  strict CSP in `tauri.conf.json`, capability limited to core defaults.
+- `desktop/`: React + TS + Vite shell — onboarding (Secret Key shown once),
+  unlock, vault list, item detail; clipboard copy with a 30 s auto-clear
+  countdown; secrets wiped from React state on lock.
+- Tests: `cargo test -p studge-desktop --features test-keystore` (3 tests:
+  full init→unlock→list→lock flow, wrong-password rejection, double-unlock
+  refusal, locked reveal); vitest state-machine tests; `pnpm -r lint/test`.
+- CI: `desktop-installer.yml` builds the Windows installer on tags (actions
+  pinned to SHAs); ci.yml gained the desktop test-keystore step.
+- Also fixed on this branch: `deny.toml` license allowlist lost MPL-2.0 /
+  Unicode-DFS-2016 during the Phase 6 rebase — restored (tauri's cssparser
+  needs MPL-2.0).
+- Known gaps: Phase 6b design system still owed (interim tokens in
+  `desktop/src/styles/tokens.css`); no live `tauri dev` on machines without
+  WSL/GUI — verified via `vite build` + vitest here, GUI smoke deferred;
+  sync/import/export/devices screens not wired yet.
