@@ -52,7 +52,13 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
-    "BSL-1.0",    "CC0-1.0",
+    # MPL-2.0 (cssparser/selectors via tauri) and Unicode-DFS-2016: permissive,
+    # GPL-3.0-compatible. Accidentally dropped from this list in the Phase 6
+    # rebase; restored here.
+    "MPL-2.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "CC0-1.0",
     # CDLA-Permissive-2.0: Community Data License Agreement — Permissive.
     # Used by webpki-roots (Mozilla trust store, transitive via reqwest → hyper-rustls).
     # This is a permissive, GPL-3.0-compatible licence.

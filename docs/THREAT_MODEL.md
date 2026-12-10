@@ -407,6 +407,11 @@ The following bugs were found in the PR review and fixed before merge:
 | R-0608 | Per-account login limit bypassable by upper/lowercasing the hex account id (separate rate-limit buckets) | high | Fixed | Account id parsed and canonicalised to lowercase hex before the rate-limit lookup in `login/start`; `login_rate_limit_ignores_account_id_case` |
 | R-0609 | Half-finished OPAQUE login states never expire: unbounded `login_states` growth and stale states finishable much later | medium | Fixed | TTL (`login_state_ttl_seconds`, default 900 s) enforced on read in `take_login_state` and by the 10-minute sweeper; `expired_login_states_are_rejected_and_purged` |
 
+| R-0701 | Tauri webview renders app UI; XSS in the frontend could reach `invoke` and read secrets | high | Mitigated | Strict CSP (`default-src 'self'`, no unsafe-inline/eval, frame-ancestors 'none'), no remote content, assetProtocol disabled, capability allowlist limited to core defaults; commands are the only bridge |
+| R-0702 | Secrets held in JS/React state after reveal/copy | high | Mitigated | `reveal_item`/`copy_item` are the only commands returning plaintext; React state cleared on lock and on the 30 s clipboard countdown (vitest: `state.test.ts`); Rust session zeroizes the account key on drop |
+| R-0703 | OS keyring compromise yields the stored Secret Key + password | medium | Accepted | Keyring is the OS-trust boundary (same as CLI); no plaintext on disk; recorded as accepted risk |
+| R-0704 | Decrypted item field strings are freed but not zeroized on lock (core `Item` has no `Zeroize` yet) | low | Open | `Session::drop` clears the vec; adding `Zeroize` to `Item` fields is a core follow-up |
+
 <!-- THREAT-END -->
 
 ## Phase 6 self-attack review

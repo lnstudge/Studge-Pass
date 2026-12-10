@@ -1,0 +1,117 @@
+//! OS credential-store access for the master password and Secret Key.
+//!
+//! With the `test-keystore` feature (tests only, never in release builds) the
+//! "keystore" is a JSON file under `$STUDGE_HOME/test-keystore.json`, exactly
+//! like the CLI's test harness, so tests never touch the real OS keyring.
+
+#[cfg(all(feature = "test-keystore", not(debug_assertions)))]
+compile_error!("test-keystore feature is not allowed in release builds");
+
+#[cfg(feature = "test-keystore")]
+use std::collections::BTreeMap;
+#[cfg(feature = "test-keystore")]
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+#[cfg(not(feature = "test-keystore"))]
+const SERVICE: &str = "studge-pass-desktop";
+
+#[cfg(feature = "test-keystore")]
+fn keystore_path() -> PathBuf {
+    let home = std::env::var("STUDGE_HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join("test-keystore.json")
+}
+
+#[cfg(feature = "test-keystore")]
+fn ks_load() -> BTreeMap<String, String> {
+    let path = keystore_path();
+    if let Ok(data) = std::fs::read(&path) {
+        serde_json::from_slice(&data).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    }
+}
+
+#[cfg(feature = "test-keystore")]
+fn ks_save(map: &BTreeMap<String, String>) -> Result<(), String> {
+    let path = keystore_path();
+    let data = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "test-keystore")]
+fn store_set(key: &str, value: &str) -> Result<(), String> {
+    let mut map = ks_load();
+    map.insert(key.to_string(), value.to_string());
+    ks_save(&map)
+}
+
+#[cfg(feature = "test-keystore")]
+fn store_get(key: &str) -> Result<Option<String>, String> {
+    Ok(ks_load().get(key).cloned())
+}
+
+#[cfg(not(feature = "test-keystore"))]
+fn store_set(key: &str, value: &str) -> Result<(), String> {
+    use keyring_core::{Entry, Error};
+    let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
+    entry.set_password(value).map_err(|e: Error| e.to_string())
+}
+
+#[cfg(not(feature = "test-keystore"))]
+fn store_get(key: &str) -> Result<Option<String>, String> {
+    use keyring_core::{Entry, Error};
+    let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
+    match entry.get_password() {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Stores the Secret Key (hex) for an account in the OS keyring.
+pub fn store_secret_key(account_id_hex: &str, sk_hex: &str) -> Result<(), String> {
+    store_set(&format!("sk:{account_id_hex}"), sk_hex)
+}
+
+/// Loads the Secret Key (hex) for an account, if present.
+pub fn load_secret_key(account_id_hex: &str) -> Result<Option<Zeroizing<String>>, String> {
+    Ok(store_get(&format!("sk:{account_id_hex}"))?.map(Zeroizing::new))
+}
+
+/// Stores the master password hash-equivalent verifier? No: the desktop app
+/// keeps the master password only in memory. The keyring stores the Secret
+/// Key; the password is re-derived per unlock.
+pub fn store_password(account_id_hex: &str, password: &str) -> Result<(), String> {
+    store_set(&format!("pw:{account_id_hex}"), password)
+}
+
+/// Loads the stored master password, if the OS keyring has one.
+pub fn load_password(account_id_hex: &str) -> Result<Option<Zeroizing<String>>, String> {
+    Ok(store_get(&format!("pw:{account_id_hex}"))?.map(Zeroizing::new))
+}
+
+#[cfg(feature = "test-keystore")]
+fn store_delete(key: &str) -> Result<(), String> {
+    let mut map = ks_load();
+    map.remove(key);
+    ks_save(&map)
+}
+
+#[cfg(not(feature = "test-keystore"))]
+fn store_delete(key: &str) -> Result<(), String> {
+    use keyring_core::{Entry, Error};
+    let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
+    match entry.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Removes both entries (account deletion path).
+pub fn delete_entries(account_id_hex: &str) -> Result<(), String> {
+    store_delete(&format!("sk:{account_id_hex}"))?;
+    store_delete(&format!("pw:{account_id_hex}"))?;
+    Ok(())
+}

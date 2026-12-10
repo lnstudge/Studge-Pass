@@ -38,6 +38,8 @@ jobs:
         run: cargo test --all
       - name: Test (cli, test-keystore)
         run: cargo test -p studge --features test-keystore
+      - name: Test (desktop shell, test-keystore)
+        run: cargo test -p studge-desktop --features test-keystore
       - name: Test (known-answer vectors)
         run: cargo test -p studge-core --features test-vectors
       - name: Build wasm

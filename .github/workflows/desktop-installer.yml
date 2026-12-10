@@ -1,0 +1,33 @@
+name: Desktop installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@0c17529a66aca453f9227af23103ed11469b1e47 # v4.0.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - name: Install frontend deps (frozen lockfile, no scripts)
+        run: pnpm install --frozen-lockfile
+      - name: Build frontend
+        run: pnpm --filter studge-desktop build
+      - name: Build Windows installer
+        run: pnpm --filter studge-desktop exec tauri build
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: studge-pass-windows-installer
+          path: desktop/src-tauri/target/release/bundle/**/*
