@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Entry point for the `studge-relay` binary.
 //!
 //! All application code lives in the library target (`src/lib.rs`). This file

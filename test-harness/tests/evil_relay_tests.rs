@@ -48,24 +48,26 @@ fn two_op_setup_with_evil(
     OpHash,
     OpHash,
 ) {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut evil = EvilRelay::new(MemoryTransport::new());
     let engine = fix.engine();
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
-    let op2 = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"v2",
-    );
+    let op2 = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"v2",
+        )
+        .unwrap();
     let hash2 = op2.hash().unwrap();
     state1.enqueue(op2);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
@@ -123,23 +125,25 @@ fn evil_relay_ghost_head_entry_is_detected() {
 /// Reordering ops so children arrive before parents MUST cause MissingParent.
 #[test]
 fn evil_relay_reordered_ops_cause_missing_parent() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut evil = EvilRelay::new(MemoryTransport::new());
     let engine = fix.engine();
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
-    let op2 = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"v2",
-    );
+    let op2 = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"v2",
+        )
+        .unwrap();
     state1.enqueue(op2);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
@@ -161,12 +165,12 @@ fn evil_relay_reordered_ops_cause_missing_parent() {
 /// A zeroed signature MUST be detected.
 #[test]
 fn evil_relay_stripped_signature_is_detected() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1.clone());
     sync(
@@ -201,12 +205,12 @@ fn evil_relay_stripped_signature_is_detected() {
 /// A flipped bit in a CBOR op MUST be detected.
 #[test]
 fn evil_relay_flipped_bit_is_detected() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1.clone());
     sync(
@@ -318,23 +322,25 @@ fn evil_relay_honest_passthrough_succeeds() {
 /// Swapping the raw bytes of two ops MUST be detected.
 #[test]
 fn evil_relay_swapped_ciphertext_is_detected() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut evil = EvilRelay::new(MemoryTransport::new());
     let engine = fix.engine();
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
-    let op2 = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"v2",
-    );
+    let op2 = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"v2",
+        )
+        .unwrap();
     state1.enqueue(op2);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
@@ -412,25 +418,27 @@ fn evil_relay_wrong_vault_id_is_detected() {
 #[test]
 fn evil_relay_withheld_head_is_detected() {
     use studge_test_harness::evil_relay::Attack;
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut evil = EvilRelay::new(MemoryTransport::new());
     let engine = fix.engine();
 
     // Build two-op history.
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
-    let op2 = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"v2",
-    );
+    let op2 = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"v2",
+        )
+        .unwrap();
     state1.enqueue(op2);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
@@ -458,12 +466,12 @@ fn evil_relay_withheld_head_is_detected() {
 /// after each syncs.
 #[test]
 fn two_device_concurrent_edits_converge() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(
@@ -476,15 +484,17 @@ fn two_device_concurrent_edits_converge() {
     )
     .unwrap();
 
-    let op_a = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"dev1-edit",
-    );
+    let op_a = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"dev1-edit",
+        )
+        .unwrap();
     state1.enqueue(op_a);
 
     let mut state2 = Fixture::state2();
@@ -499,15 +509,17 @@ fn two_device_concurrent_edits_converge() {
     .unwrap();
     assert_eq!(state2.dag().len(), 1, "device2 should see genesis");
 
-    let op_b = fix.make_op(
-        3,
-        DEV2,
-        &fix.dev2_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"dev2-edit",
-    );
+    let op_b = fix
+        .make_op(
+            3,
+            DEV2,
+            &fix.dev2_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"dev2-edit",
+        )
+        .unwrap();
     state2.enqueue(op_b);
 
     sync(
@@ -554,7 +566,7 @@ fn three_device_concurrent_edits_converge() {
     use studge_test_harness::fixture::at;
 
     const DEV3: [u8; 16] = [0xD3; 16];
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let dev3_key = SigningKeyPair::from_seed([4u8; 32]);
     let mut registry = fix.registry.clone();
     let cert3 = DeviceCertificate::create(
@@ -562,18 +574,18 @@ fn three_device_concurrent_edits_converge() {
         studge_test_harness::fixture::ACCOUNT,
         DEV3,
         dev3_key.public_bytes(),
-        at("2026-11-05T09:00:00Z"),
+        at("2026-11-05T09:00:00Z").unwrap(),
     )
     .unwrap();
     registry
-        .certify(&cert3, &at("2026-11-05T09:30:00Z"))
+        .certify(&cert3, &at("2026-11-05T09:30:00Z").unwrap())
         .unwrap();
     let engine = studge_core::sync::engine::SyncEngine::new(registry);
 
     let mut transport = MemoryTransport::new();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(
@@ -599,11 +611,17 @@ fn three_device_concurrent_edits_converge() {
     .unwrap();
     sync(&engine, VAULT, &mut state3, &mut transport, &dev3_key, DEV3).unwrap();
 
-    let op_a = fix.make_op(2, DEV1, &fix.dev1_key, vec![hash1], 2, OpKind::Update, b"A");
+    let op_a = fix
+        .make_op(2, DEV1, &fix.dev1_key, vec![hash1], 2, OpKind::Update, b"A")
+        .unwrap();
     state1.enqueue(op_a);
-    let op_b = fix.make_op(3, DEV2, &fix.dev2_key, vec![hash1], 2, OpKind::Update, b"B");
+    let op_b = fix
+        .make_op(3, DEV2, &fix.dev2_key, vec![hash1], 2, OpKind::Update, b"B")
+        .unwrap();
     state2.enqueue(op_b);
-    let op_c = fix.make_op(4, DEV3, &dev3_key, vec![hash1], 2, OpKind::Update, b"C");
+    let op_c = fix
+        .make_op(4, DEV3, &dev3_key, vec![hash1], 2, OpKind::Update, b"C")
+        .unwrap();
     state3.enqueue(op_c);
 
     sync(
@@ -660,12 +678,12 @@ fn three_device_concurrent_edits_converge() {
 /// An offline device queues ops and pushes them when it reconnects.
 #[test]
 fn offline_device_catches_up() {
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(
@@ -688,26 +706,30 @@ fn offline_device_catches_up() {
         DEV2,
     )
     .unwrap();
-    let op_offline = fix.make_op(
-        2,
-        DEV2,
-        &fix.dev2_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"offline-edit",
-    );
+    let op_offline = fix
+        .make_op(
+            2,
+            DEV2,
+            &fix.dev2_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"offline-edit",
+        )
+        .unwrap();
     state2.enqueue(op_offline);
 
-    let op1b = fix.make_op(
-        3,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"d1-edit-1",
-    );
+    let op1b = fix
+        .make_op(
+            3,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"d1-edit-1",
+        )
+        .unwrap();
     let hash1b = op1b.hash().unwrap();
     state1.enqueue(op1b);
     sync(

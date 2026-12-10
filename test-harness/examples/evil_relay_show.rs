@@ -206,25 +206,27 @@ fn main() {
 fn run_one(attack: Attack, pre_sync_d2: bool) -> Result<SyncResult, SyncError> {
     use studge_test_harness::fixture::Fixture;
 
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut evil = EvilRelay::new(MemoryTransport::new());
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
-    let op2 = fix.make_op(
-        2,
-        DEV1,
-        &fix.dev1_key,
-        vec![hash1],
-        2,
-        OpKind::Update,
-        b"DEMO ONLY v2",
-    );
+    let op2 = fix
+        .make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![hash1],
+            2,
+            OpKind::Update,
+            b"DEMO ONLY v2",
+        )
+        .unwrap();
     state1.enqueue(op2);
     sync(&engine, VAULT, &mut state1, &mut evil, &fix.dev1_key, DEV1).unwrap();
 
@@ -241,12 +243,12 @@ fn run_one(attack: Attack, pre_sync_d2: bool) -> Result<SyncResult, SyncError> {
 fn run_flipped_bit() -> Result<SyncResult, SyncError> {
     use studge_test_harness::fixture::Fixture;
 
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1.clone());
     sync(
@@ -278,12 +280,12 @@ fn run_flipped_bit() -> Result<SyncResult, SyncError> {
 fn run_stripped_sig() -> Result<SyncResult, SyncError> {
     use studge_test_harness::fixture::Fixture;
 
-    let fix = Fixture::new();
+    let fix = Fixture::new().unwrap();
     let mut transport = MemoryTransport::new();
     let engine = fix.engine();
 
     let mut state1 = Fixture::state1();
-    let op1 = fix.genesis();
+    let op1 = fix.genesis().unwrap();
     let hash1 = op1.hash().unwrap();
     state1.enqueue(op1.clone());
     sync(
