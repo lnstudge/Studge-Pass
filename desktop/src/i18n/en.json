@@ -1,0 +1,88 @@
+{
+  "app": { "name": "Studge Pass" },
+  "nav": { "vault": "Vault", "devices": "Devices", "settings": "Settings", "import": "Import", "generator": "Generator" },
+  "vault": {
+    "title": "Vault",
+    "search": "Search items…",
+    "empty": "No items yet",
+    "emptyText": "Add one from the editor, or import from another manager. Everything is encrypted on this device first.",
+    "add": "Add item",
+    "noResults": "No items match “{{query}}”",
+    "kinds": { "login": "Login", "passkey": "Passkey", "note": "Secure note", "card": "Card", "identity": "Identity" }
+  },
+  "detail": {
+    "back": "Back",
+    "edit": "Edit",
+    "delete": "Delete",
+    "reveal": "Reveal",
+    "copy": "Copy",
+    "copied": "Copied — clipboard clears in {{seconds}}s",
+    "totp": "TOTP",
+    "urls": "URLs",
+    "tags": "Tags",
+    "deleteConfirm": "Delete this item on every synced device?"
+  },
+  "editor": {
+    "new": "New item",
+    "edit": "Edit item",
+    "kind": "Type",
+    "title": "Title",
+    "username": "Username",
+    "password": "Password",
+    "generate": "Generate",
+    "url": "URL",
+    "tags": "Tags (comma separated)",
+    "favourite": "Favourite",
+    "save": "Save",
+    "cancel": "Cancel"
+  },
+  "generator": {
+    "title": "Generate password",
+    "length": "Length",
+    "symbols": "Symbols",
+    "regenerate": "Regenerate",
+    "copy": "Copy",
+    "passphrase": "Passphrase"
+  },
+  "import": {
+    "title": "Import",
+    "text": "Choose an export file from another manager. It is parsed locally and encrypted before it is stored — nothing is uploaded.",
+    "format": "Format",
+    "choose": "Choose file…",
+    "import": "Import",
+    "done": "Imported {{imported}}, skipped {{skipped}}",
+    "formats": { "csv": "CSV", "bitwarden": "Bitwarden (JSON)", "bitwarden-csv": "Bitwarden (CSV)", "1password": "1Password", "chrome": "Chrome", "dashlane": "Dashlane", "proton": "Proton Pass", "apple": "Apple Passwords" }
+  },
+  "devices": {
+    "title": "Devices",
+    "text": "Devices certified on this account.",
+    "current": "This device",
+    "revoked": "Revoked",
+    "created": "Added"
+  },
+  "settings": {
+    "title": "Settings",
+    "autoLock": "Auto-lock after (minutes)",
+    "clipboard": "Clipboard clears after (seconds)",
+    "theme": "Theme",
+    "language": "Language",
+    "themes": { "system": "System", "light": "Light", "dark": "Dark" },
+    "save": "Save"
+  },
+  "onboarding": {
+    "create": "Create your account",
+    "password": "Master password",
+    "confirm": "Confirm master password",
+    "submit": "Create account",
+    "kitTitle": "Save your recovery kit",
+    "kitText": "This is the only time the Secret Key is shown. Store it offline; without it the vault cannot be recovered.",
+    "continue": "Continue to unlock"
+  },
+  "unlock": {
+    "title": "Unlock",
+    "password": "Master password",
+    "submit": "Unlock",
+    "hint": "The vault stays unlocked in memory until you lock it or the app closes."
+  },
+  "common": { "lock": "Lock", "loading": "Loading…", "error": "Something went wrong" }
+}

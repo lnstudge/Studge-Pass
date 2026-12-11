@@ -1,44 +1,35 @@
 {
   "phase": {
-    "id": "6b",
-    "name": "Design system and brand",
-    "branch": "phase-06b-design-system",
+    "id": "7",
+    "name": "Desktop vault flows",
+    "branch": "phase-07-desktop-flows",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "DESIGN.md teardown + brand + /design scaffold, tokens, fonts",
+      "title": "Rust API: 18 commands, device seed in keyring, op-log writes",
       "state": "done",
-      "summary": "docs/DESIGN.md, @studge/design workspace package, Style Dictionary tokens -> CSS/TS/Compose, OFL fonts, logo.svg. Commit 2281a50.",
-      "commit_sha": "2281a50"
+      "summary": "api.rs/commands.rs/keystore.rs + 5 flow tests (9/9 with test-keystore). Commit 7175ae3.",
+      "commit_sha": "7175ae3"
     },
     {
       "n": 2,
-      "title": "Component library + tests",
+      "title": "React screens: list/search, detail, editor, generator, import, devices, settings, i18n en+hi",
       "state": "done",
-      "summary": "Radix-based components styled from tokens; 56 vitest tests incl. WCAG contrast, no-raw-HTML scan, XSS payloads, RFC 6238 TOTP. Commit a2d8f38.",
-      "commit_sha": "a2d8f38"
+      "summary": "desktop/src screens + lib/api.ts + lib/state.ts + i18n; 9 vitest pass; desktop Playwright smoke 2/2."
     },
     {
       "n": 3,
-      "title": "Storybook + mockups",
+      "title": "Design flows mockups + screenshots",
       "state": "done",
-      "summary": "Storybook 11 + a11y addon, light/dark toolbar, 8 mockups at desktop and 360px. Commit 2a77051.",
-      "commit_sha": "2a77051"
+      "summary": "8 flow stories x light/dark, axe zero serious/critical, 16 screenshots in docs/screenshots/phase-07/."
     },
     {
       "n": 4,
-      "title": "Playwright visual + axe + screenshots",
-      "state": "done",
-      "summary": "48 story/theme combos: snapshots, zero serious/critical axe, gallery in docs/screenshots/phase-06b/. Commit 97c64a2.",
-      "commit_sha": "97c64a2"
-    },
-    {
-      "n": 5,
-      "title": "Desktop migration + docs + CI",
+      "title": "CI + docs",
       "state": "in_progress",
-      "summary": "4 screens on @studge/design, tokens.css deleted, CI design job, THREAT_MODEL R-0708..R-0710, PROGRESS."
+      "summary": "ci.yml desktop playwright smoke on windows; THREAT_MODEL R-0711..R-0715 + self-attack; PROGRESS Phase 7 entry."
     }
   ],
   "checks": {
@@ -50,7 +41,7 @@
       "ignored": null
     },
     "deny": "pass",
-    "updated_at": "2026-12-11T07:49:24.692Z"
+    "updated_at": "2026-12-11T09:00:00.000Z"
   },
   "commits": [],
   "screenshots": [],
@@ -61,11 +52,30 @@
       "expect": "CLI tests pass."
     }
   ],
-  "risks": [],
+  "risks": [
+    {
+      "id": "R-0711",
+      "sev": "high",
+      "status": "Mitigated",
+      "note": "Isolation allowlist = exactly 18 app commands."
+    },
+    {
+      "id": "R-0712",
+      "sev": "high",
+      "status": "Mitigated",
+      "note": "Import parsed in Rust core; no fs permission in webview."
+    },
+    {
+      "id": "R-0713",
+      "sev": "medium",
+      "status": "Mitigated",
+      "note": "TOTP computed in Rust; only the code crosses IPC."
+    }
+  ],
   "links": [
     {
-      "label": "Phase 6 pull request",
-      "url": "https://github.com/lnstudge/Studge-Pass/pull/58"
+      "label": "Phase 7 branch",
+      "url": "https://github.com/lnstudge/Studge-Pass/tree/phase-07-desktop-flows"
     }
   ]
 }

@@ -1,0 +1,109 @@
+{
+  "app": { "name": "Studge Pass" },
+  "nav": {
+    "vault": "वॉल्ट",
+    "devices": "डिवाइस",
+    "settings": "सेटिंग्स",
+    "import": "इंपोर्ट",
+    "generator": "जेनरेटर"
+  },
+  "vault": {
+    "title": "वॉल्ट",
+    "search": "आइटम खोजें…",
+    "empty": "अभी कोई आइटम नहीं है",
+    "emptyText": "नया आइटम जोड़ें या किसीदूसरे manager से इंपोर्ट करें। sab kuch pehle is device par encrypt hota hai।",
+    "add": "आइटम जोड़ें",
+    "noResults": "\"{{query}}\" से कोई आइटम नहीं mila",
+    "kinds": {
+      "login": "लॉगिन",
+      "passkey": "पासकी",
+      "note": "सिक्योरनोट",
+      "card": "कार्ड",
+      "identity": "पहचान"
+    }
+  },
+  "detail": {
+    "back": "वापस",
+    "edit": "संपादित करें",
+    "delete": "हटाएं",
+    "reveal": "दिखाएं",
+    "copy": "कॉPI",
+    "copied": "कॉPI ho gaya — clipboard {{seconds}}s mein saaf ho jayega",
+    "totp": "TOTP",
+    "urls": "URL",
+    "tags": "टैग",
+    "deleteConfirm": "क्या is item ko sabhi synced devices se hatana hai?"
+  },
+  "editor": {
+    "new": "नया आइटम",
+    "edit": "आइटम संपादित karen",
+    "kind": "प्रकार",
+    "title": "शीर्षक",
+    "username": "उपयोगकर्ता नाम",
+    "password": "पासवर्ड",
+    "generate": "जेनरेट karen",
+    "url": "URL",
+    "tags": "टैग (comma se alag)",
+    "favourite": "पसंदीदा",
+    "save": "serv karen",
+    "cancel": "cancel karen"
+  },
+  "generator": {
+    "title": "पासवर्ड जेनरेट karen",
+    "length": "लंबाई",
+    "symbols": "च ih्न",
+    "regenerate": "फिर se जेनरेट karen",
+    "copy": "कॉPI",
+    "passphrase": "पासफ़्रेज़"
+  },
+  "import": {
+    "title": "इंपोर्ट",
+    "text": "Kisi dusre manager ki export file chunen। yah yahin parse hoti hai aur store hone se pehle encrypt — kuch upload nahi hota।",
+    "format": "फ़ॉर्मेट",
+    "choose": "फ़ाइल chunen…",
+    "import": "इंपोर्ट karen",
+    "done": "{{imported}} import hue, {{skipped}} skip hue",
+    "formats": {
+      "csv": "CSV",
+      "bitwarden": "Bitwarden (JSON)",
+      "bitwarden-csv": "Bitwarden (CSV)",
+      "1password": "1Password",
+      "chrome": "Chrome",
+      "dashlane": "Dashlane",
+      "proton": "Proton Pass",
+      "apple": "Apple Passwords"
+    }
+  },
+  "devices": {
+    "title": "डिवाइस",
+    "text": "Is account par certified devices hain।",
+    "current": "यह डिवाइस",
+    "revoked": "रvoke kiya gaya",
+    "created": "जोड़ा गया"
+  },
+  "settings": {
+    "title": "सेटिंग्स",
+    "autoLock": "इतने मिनट baad auto-lock (मिनट)",
+    "clipboard": "clipboard itne second baad clear (seconds)",
+    "theme": "थkool",
+    "language": "भाषा",
+    "themes": { "system": "सिस्टम", "light": "ल ration", "dark": "डार्क" },
+    "save": "सेव करें"
+  },
+  "onboarding": {
+    "create": "अपना account banayen",
+    "password": "मास्टर पासवर्ड",
+    "confirm": "मास्टर पासवर्ड dobara dalein",
+    "submit": "account banayen",
+    "kitTitle": "अपनी recovery kit save karen",
+    "kitText": "Secret Key sirf yahin dikhaya jata hai। ise offline store karen; iske bina vault recover nahi ho sakta।",
+    "continue": "अnlock par continue karen"
+  },
+  "unlock": {
+    "title": "अnlock",
+    "password": "मास्टर पासवर्ड",
+    "submit": "अnlock karen",
+    "hint": "वॉल्ट memory mein unlocked rahta hai jab tak aap lock na karen ya app band na ho।"
+  },
+  "common": { "lock": "लॉक", "loading": "लोड हो रहा है…", "error": "कुछ गड़बड़ hui" }
+}

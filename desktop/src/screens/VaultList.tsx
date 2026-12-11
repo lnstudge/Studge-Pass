@@ -1,43 +1,91 @@
-import { EmptyState, ProgressBar, VaultListRow, Banner } from "@studge/design";
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { Banner, EmptyState, Input, ProgressBar, VaultListRow } from "@studge/design";
 import { KeyRound, Lock } from "lucide-react";
 import type { ItemSummary } from "../lib/api";
+import { filterItems } from "../lib/state";
 
 export function VaultList({
   items,
+  query,
+  activeIndex,
+  onQuery,
+  onActiveIndex,
   onSelect,
+  onKeyDown,
   clipboardSecondsLeft,
   clipboardField,
   clipboardTotal,
 }: {
   items: ItemSummary[];
+  query: string;
+  activeIndex: number;
+  onQuery: (q: string) => void;
+  onActiveIndex: (i: number) => void;
   onSelect: (id: string) => void;
+  onKeyDown: (e: React.KeyboardEvent) => void;
   clipboardSecondsLeft: number | null;
   clipboardField: string | null;
   clipboardTotal: number;
 }) {
+  const { t } = useTranslation();
+  const visible = useMemo(() => filterItems(items, query), [items, query]);
   return (
-    <section aria-label="Vault" className="sd-stack">
+    <section aria-label={t("vault.title")} className="sd-stack">
+      <Input
+        aria-label={t("vault.search")}
+        placeholder={t("vault.search")}
+        value={query}
+        onChange={(e) => onQuery(e.target.value)}
+        onKeyDown={onKeyDown}
+        autoFocus
+        style={{ paddingLeft: 36 }}
+      />
       {clipboardSecondsLeft !== null && clipboardField && (
-        <Banner variant="info" title={`Copied ${clipboardField} — clipboard clears in ${clipboardSecondsLeft}s`}>
-          <ProgressBar segments={[{ value: clipboardSecondsLeft, color: "var(--color-accent)" }, { value: clipboardTotal - clipboardSecondsLeft, color: "var(--color-border)" }]} />
+        <Banner
+          variant="info"
+          title={t("detail.copied", { seconds: clipboardSecondsLeft })}
+        >
+          <ProgressBar
+            segments={[
+              { value: clipboardSecondsLeft, color: "var(--color-accent)" },
+              { value: Math.max(0, clipboardTotal - clipboardSecondsLeft), color: "var(--color-border)" },
+            ]}
+          />
         </Banner>
       )}
-      {items.length === 0 ? (
-        <EmptyState
-          icon={<Lock size={24} />}
-          title="No items yet"
-          text="Add one from the CLI or an import. It is encrypted on this device before it syncs anywhere."
-        />
+      {visible.length === 0 ? (
+        items.length === 0 ? (
+          <EmptyState
+            icon={<Lock size={24} />}
+            title={t("vault.empty")}
+            text={t("vault.emptyText")}
+          />
+        ) : (
+          <p className="sd-muted">{t("vault.noResults", { query })}</p>
+        )
       ) : (
-        <div className="sd-stack">
-          {items.map((item) => (
-            <VaultListRow
+        <div
+          className="sd-stack"
+          role="listbox"
+          aria-label={t("vault.title")}
+          onMouseLeave={() => onActiveIndex(-1)}
+        >
+          {visible.map((item, i) => (
+            <div
               key={item.id}
-              title={item.title}
-              subtitle={item.kind}
-              onClick={() => onSelect(item.id)}
-              trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />}
-            />
+              role="option"
+              aria-selected={i === activeIndex}
+              onMouseEnter={() => onActiveIndex(i)}
+            >
+              <VaultListRow
+                title={item.title}
+                subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
+                selected={i === activeIndex}
+                onClick={() => onSelect(item.id)}
+                trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />}
+              />
+            </div>
           ))}
         </div>
       )}

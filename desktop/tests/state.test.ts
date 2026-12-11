@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { initialState, reducer, CLIPBOARD_SECONDS, type UiState } from "../src/lib/state";
+import { filterItems, initialState, reducer, CLIPBOARD_SECONDS, type UiState } from "../src/lib/state";
 
 describe("ui state machine", () => {
   it("starts locked and unconfigured", () => {
@@ -43,5 +43,50 @@ describe("ui state machine", () => {
     s = reducer(s, { type: "clearSecrets" });
     expect(s.revealed).toBeNull();
     expect(s.clipboard).toBeNull();
+  });
+});
+
+describe("phase 7 flows", () => {
+  it("filterItems matches title and kind, case-insensitively", () => {
+    const items = [
+      { id: "ab".repeat(16), kind: "login", title: "Demo Bank" },
+      { id: "cd".repeat(16), kind: "note", title: "PAN card" },
+    ];
+    expect(filterItems(items, "demo")).toHaveLength(1);
+    expect(filterItems(items, "NOTE")).toHaveLength(1);
+    expect(filterItems(items, "")).toHaveLength(2);
+    expect(filterItems(items, "zzz")).toHaveLength(0);
+  });
+
+  it("navigate switches screens and clears error/importResult", () => {
+    let s: UiState = reducer(initialState, { type: "error", message: "boom" });
+    s = reducer(s, { type: "importResult", result: { imported: 2, skipped: 0 } });
+    s = reducer(s, { type: "navigate", screen: "settings" });
+    expect(s.screen).toBe("settings");
+    expect(s.error).toBeNull();
+    expect(s.importResult).toBeNull();
+  });
+
+  it("lock also wipes totp and itemView", () => {
+    let s: UiState = reducer(initialState, { type: "unlocked", items: [] });
+    s = reducer(s, { type: "totp", value: "123456" });
+    s = reducer(s, {
+      type: "select",
+      id: "ab".repeat(16),
+      view: { id: "ab".repeat(16), kind: "login", title: "x", favourite: false, tags: [], fields: [], urls: [], custom: [], has_totp: true },
+    });
+    s = reducer(s, { type: "locked" });
+    expect(s.totp).toBeNull();
+    expect(s.itemView).toBeNull();
+    expect(s.selectedId).toBeNull();
+  });
+
+  it("copied uses the configured clipboard seconds", () => {
+    const withSettings = reducer(initialState, {
+      type: "settings",
+      settings: { auto_lock_minutes: 5, clipboard_seconds: 10, theme: "system", language: "en" },
+    });
+    const s = reducer(withSettings, { type: "copied", value: "v", field: "password" });
+    expect(s.clipboard?.secondsLeft).toBe(10);
   });
 });

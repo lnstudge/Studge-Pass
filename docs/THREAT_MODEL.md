@@ -417,6 +417,11 @@ The following bugs were found in the PR review and fixed before merge:
 | R-0708 | XSS through attacker-controlled item fields (title, notes, URLs) in the design-system components | high | Mitigated | All components render values as React text only; `dangerouslySetInnerHTML`/`innerHTML`/`insertAdjacentHTML`/`document.write` are banned by eslint and scanned in every source file (`design/tests/no-raw-html.test.ts`); vitest XSS tests feed `<img src=x onerror=...>` payloads into VaultListRow/PasswordField/MonogramAvatar/Badge/Banner/EmptyState and assert no element is created (`design/tests/xss.test.tsx`); Playwright axe runs on all 48 story/theme combos with zero serious/critical violations |
 | R-0709 | Clickjacking / UI redressing of the app window | medium | Mitigated | CSP `frame-ancestors 'self'` (isolation iframe is same-origin; external sites cannot frame the app), `base-uri 'self'`, `form-action 'none'`, assetProtocol disabled; Tauri isolation pattern keeps page-controlled DOM out of the IPC bridge |
 | R-0710 | Secrets leaked into the DOM or browser logs by the UI | medium | Mitigated | Reveal/copy are the only plaintext bridges; revealed values render once and React state is wiped on lock and on the 30 s countdown (vitest `state.test.ts`); no component logs values; monogram avatars are generated locally (no third-party favicon requests, so no URL leak to network) |
+| R-0711 | Compromised/XSS'd frontend invokes commands outside the Phase 7 set | high | Mitigated | `desktop/isolation/isolation.js` allowlist extended to exactly the 18 app commands (init/unlock/lock/status, templates, list_items, item_view, add/update/delete_item, generate_password, import_items, list_devices, totp_code, get/set_settings); any other command name throws before reaching Rust. Frontend wrappers exist only in `desktop/src/lib/api.ts` |
+| R-0712 | Malicious import file (CSV/JSON from another manager) parsed in the webview | high | Mitigated | The webview never reads the filesystem (no fs permission in capabilities); the file content is passed as a string to the `import_items` command and parsed in Rust by the strict core importers in `core/src/import/`, which reject unknown fields and oversize inputs; results are encrypted item-by-item before any storage; only a count summary crosses back to JS |
+| R-0713 | TOTP secret crossing IPC or computed in JS | medium | Mitigated | `totp_code` computes the RFC 6238 code in Rust (`TotpConfig::from_field` + `code_at`); only the 6-digit code and seconds-remaining cross the bridge, on a 30 s timer, and the code is wiped from state on lock; the secret stays inside the encrypted item |
+| R-0714 | i18n files or settings leaking secrets or enabling injection | low | Mitigated | `desktop/src/i18n/*.json` are static, local-only translation resources (no network fetch); all UI text renders as React text (R-0708 covers the components); `get/set_settings` persist only non-secret preferences (theme, language, clipboard seconds) to `config.json` — never keys, seeds or passwords |
+| R-0715 | Device seed exposed via the devices screen | medium | Mitigated | `list_devices` returns device id + label + added-at only; the per-device seed lives in the OS keyring (`keystore.rs`), is loaded into the Rust session at unlock and zeroized on lock; it never crosses IPC |
 
 <!-- THREAT-END -->
 
@@ -442,3 +447,16 @@ R-0603: STUDGE_PASSWORD removed; --password-stdin added.
 R-0604: Rate-limit purge window shortened to 1 hour; cap raised to 100,000.
 R-0605: keyring uses platform-native backends; no zbus/zvariant compiled.
 R-0606: CodeQL alert in status.rs: account_id is not secret (SPEC section 3).
+
+## Phase 7 self-attack review
+
+1. XSS'd frontend invokes a non-allowlisted command: isolation hook throws before IPC; allowlist is exactly the 18 commands in `desktop/isolation/isolation.js` (R-0711).
+2. Webview reads an import file directly from disk: no fs/scope permission in the capability; content arrives as a command argument (R-0712).
+3. Malicious CSV/JSON import crashes or overflows the parser: parsing happens in Rust core importers with strict field/size validation; failures return an error count, never partial plaintext storage (R-0712).
+4. TOTP secret extracted via repeated `totp_code` calls: only the 6-digit code + TTL crosses IPC; the secret never leaves the encrypted item (R-0713).
+5. `generate_password` weak or logged: delegates to core's OsRng-based generator; never logged (command returns the value once to the caller's state, wiped on navigation).
+6. Settings file used to smuggle a secret: `set_settings` accepts only a fixed schema of non-secret preferences, serialized to `config.json`; keys/seeds stay in the keyring (R-0714/R-0715).
+7. i18n resource fetched from network or containing markup: static local JSON, rendered as React text (R-0708/R-0714).
+8. Search filter leaks item data to logs/analytics: filter runs in JS on already-decrypted list metadata; no network calls exist in the frontend (CSP `connect-src 'self'`).
+9. Auto-lock timer bypassable by keeping the window busy: lock is enforced in Rust `Session` state, not only the UI timer; `status` reflects the real state.
+10. Device list leaks the device seed: `list_devices` returns id/label/created-at only (R-0715).

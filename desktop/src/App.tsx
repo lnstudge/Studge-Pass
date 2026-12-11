@@ -1,51 +1,82 @@
-import { useEffect, useReducer, useState } from "react";
-import { Banner, Button } from "@studge/design";
+import { useCallback, useEffect, useReducer, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Banner, Button, IconButton } from "@studge/design";
 import logoUrl from "@studge/design/brand/logo.svg";
-import { Lock } from "lucide-react";
+import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone } from "lucide-react";
 import * as api from "./lib/api";
-import { initialState, reducer, CLIPBOARD_SECONDS } from "./lib/state";
+import { filterItems, initialState, reducer } from "./lib/state";
+import { initI18n, setLanguage } from "./i18n";
 import { Onboarding } from "./screens/Onboarding";
 import { Unlock } from "./screens/Unlock";
 import { VaultList } from "./screens/VaultList";
 import { ItemDetail } from "./screens/ItemDetail";
+import { ItemEditor } from "./screens/ItemEditor";
+import { Generator } from "./screens/Generator";
+import { Import } from "./screens/Import";
+import { Devices } from "./screens/Devices";
+import { Settings } from "./screens/Settings";
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const [password, setPassword] = useState("");
+  const { t, i18n } = useTranslation();
 
+  // i18n + settings bootstrap (language from settings, theme on <html>).
   useEffect(() => {
-    api.status().then((s) =>
-      dispatch({ type: "status", configured: s.configured, unlocked: s.unlocked }),
-    ).catch(() => dispatch({ type: "status", configured: false, unlocked: false }));
+    api.getSettings()
+      .then((s) => {
+        dispatch({ type: "settings", settings: s });
+        initI18n(s.language);
+        applyTheme(s.theme);
+      })
+      .catch(() => initI18n("en"));
+    api.status()
+      .then((s) => dispatch({ type: "status", configured: s.configured, unlocked: s.unlocked }))
+      .catch(() => dispatch({ type: "status", configured: false, unlocked: false }));
+    api.templates()
+      .then((kinds) => dispatch({ type: "kinds", kinds }))
+      .catch(() => {});
   }, []);
 
   // Clipboard countdown: one tick per second; at zero the value is wiped.
   useEffect(() => {
     if (!state.clipboard) return;
-    const t = setInterval(() => dispatch({ type: "tick" }), 1000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => dispatch({ type: "tick" }), 1000);
+    return () => clearInterval(timer);
   }, [state.clipboard !== null]);
+
+  // Auto-lock after the configured idle timeout.
+  useEffect(() => {
+    if (!state.unlocked) return;
+    const minutes = state.settings.auto_lock_minutes || 10;
+    const timer = setTimeout(() => void doLock(), minutes * 60 * 1000);
+    return () => clearTimeout(timer);
+  }, [state.unlocked, state.settings.auto_lock_minutes, state.items, state.screen]);
+
+  const applyTheme = (theme: string) => {
+    if (theme === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", theme);
+  };
 
   const doUnlock = async () => {
     try {
-      const s = await api.unlock(password);
+      await api.unlock(password);
       setPassword("");
       const items = await api.listItems();
       dispatch({ type: "unlocked", items });
-      void s;
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }
   };
 
-  const doLock = async () => {
+  const doLock = useCallback(async () => {
     dispatch({ type: "locked" });
     try {
       await api.lock();
     } catch {
       /* already locked */
     }
-  };
+  }, []);
 
   const doCopy = async (id: string, field: string) => {
     try {
@@ -66,42 +97,183 @@ export default function App() {
     }
   };
 
+  const openItem = async (id: string) => {
+    try {
+      const view = await api.itemView(id);
+      dispatch({ type: "select", id, view });
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
+  const saveItem = async (input: api.ItemInput) => {
+    try {
+      if (state.selectedId && state.screen === "editor" && state.itemView) {
+        await api.updateItem(state.selectedId, input);
+      } else {
+        await api.addItem(input);
+      }
+      const items = await api.listItems();
+      dispatch({ type: "items", items });
+      dispatch({ type: "navigate", screen: "vault" });
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
+  const doDelete = async () => {
+    if (!state.selectedId) return;
+    if (!window.confirm(t("detail.deleteConfirm"))) return;
+    try {
+      await api.deleteItem(state.selectedId);
+      const items = await api.listItems();
+      dispatch({ type: "items", items });
+      dispatch({ type: "navigate", screen: "vault" });
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
+  const openDevices = async () => {
+    try {
+      dispatch({ type: "devices", devices: await api.listDevices() });
+      dispatch({ type: "navigate", screen: "devices" });
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
+  const saveSettings = async (s: api.Settings) => {
+    try {
+      await api.setSettings(s);
+      dispatch({ type: "settings", settings: s });
+      applyTheme(s.theme);
+      if (s.language !== i18n.language) setLanguage(s.language as "en" | "hi");
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
+  const onVaultKeyDown = (e: React.KeyboardEvent) => {
+    const visible = filterItems(state.items, state.query);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      dispatch({ type: "activeIndex", index: Math.min(state.activeIndex + 1, visible.length - 1) });
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      dispatch({ type: "activeIndex", index: Math.max(state.activeIndex - 1, 0) });
+    } else if (e.key === "Enter" && visible[state.activeIndex]) {
+      void openItem(visible[state.activeIndex].id);
+    }
+  };
+
+  const nav = state.unlocked ? (
+    <nav className="sd-row" aria-label="Sections">
+      <Button size="sm" variant={state.screen === "vault" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "vault" })}>
+        {t("nav.vault")}
+      </Button>
+      <Button size="sm" variant={state.screen === "generator" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "generator" })}>
+        <KeyRound size={16} aria-hidden="true" /> {t("nav.generator")}
+      </Button>
+      <Button size="sm" variant={state.screen === "import" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "import" })}>
+        <Download size={16} aria-hidden="true" /> {t("nav.import")}
+      </Button>
+      <Button size="sm" variant={state.screen === "devices" ? "primary" : "ghost"} onClick={openDevices}>
+        <MonitorSmartphone size={16} aria-hidden="true" /> {t("nav.devices")}
+      </Button>
+      <Button size="sm" variant={state.screen === "settings" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "settings" })}>
+        <SettingsIcon size={16} aria-hidden="true" /> {t("nav.settings")}
+      </Button>
+    </nav>
+  ) : null;
+
   return (
     <main className="sd-page">
       <header className="sd-page-header">
         <div className="sd-row">
           <img src={logoUrl} width={28} height={28} alt="" aria-hidden="true" />
-          <h1 className="sd-page-title">Studge Pass</h1>
+          <h1 className="sd-page-title">{t("app.name")}</h1>
         </div>
-        {state.unlocked && (
-          <Button size="sm" onClick={doLock}>
-            <Lock size={16} aria-hidden="true" /> Lock
-          </Button>
-        )}
+        <div className="sd-row">
+          {state.unlocked && (
+            <>
+              <IconButton label={t("vault.add")} onClick={() => dispatch({ type: "editor", itemId: null })}>
+                <Plus size={18} />
+              </IconButton>
+              <Button size="sm" onClick={doLock}>
+                <Lock size={16} aria-hidden="true" /> {t("common.lock")}
+              </Button>
+            </>
+          )}
+        </div>
       </header>
+      {nav}
       {state.error && <Banner variant="critical" title={state.error} />}
-      {state.screen === "onboarding" && <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />}
+      {state.screen === "onboarding" && (
+        <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />
+      )}
       {state.screen === "unlock" && (
         <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
       )}
       {state.screen === "vault" && (
         <VaultList
           items={state.items}
-          onSelect={(id) => dispatch({ type: "select", id })}
+          query={state.query}
+          activeIndex={state.activeIndex}
+          onQuery={(q) => dispatch({ type: "query", query: q })}
+          onActiveIndex={(i) => dispatch({ type: "activeIndex", index: i })}
+          onSelect={(id) => void openItem(id)}
+          onKeyDown={onVaultKeyDown}
           clipboardSecondsLeft={state.clipboard?.secondsLeft ?? null}
           clipboardField={state.clipboard?.field ?? null}
-          clipboardTotal={CLIPBOARD_SECONDS}
+          clipboardTotal={state.settings.clipboard_seconds}
         />
       )}
-      {state.screen === "detail" && state.selectedId && (
+      {state.screen === "detail" && state.itemView && (
         <ItemDetail
-          item={state.items.find((i) => i.id === state.selectedId)}
+          item={state.itemView}
           revealed={state.revealed}
-          onReveal={(field) => doReveal(state.selectedId!, field)}
-          onCopy={(field) => doCopy(state.selectedId!, field)}
-          onBack={() => dispatch({ type: "status", configured: true, unlocked: true })}
+          totp={state.totp}
+          onReveal={(field) => void doReveal(state.itemView!.id, field)}
+          onCopy={(field) => void doCopy(state.itemView!.id, field)}
+          onTotp={async () => {
+            try {
+              const code = await api.totpCode(state.itemView!.id);
+              dispatch({ type: "totp", value: code });
+            } catch (e) {
+              dispatch({ type: "error", message: String(e) });
+            }
+          }}
+          onEdit={() => dispatch({ type: "editor", itemId: state.itemView!.id })}
+          onDelete={() => void doDelete()}
+          onBack={() => dispatch({ type: "navigate", screen: "vault" })}
         />
       )}
+      {state.screen === "editor" && (
+        <ItemEditor
+          kinds={state.kinds}
+          existing={state.screen === "editor" && state.selectedId ? state.itemView : null}
+          onSave={(input) => void saveItem(input)}
+          onCancel={() => dispatch({ type: "navigate", screen: state.itemView ? "detail" : "vault" })}
+          onGenerate={async () => api.generatePassword(20, true)}
+        />
+      )}
+      {state.screen === "generator" && (
+        <Generator onGenerate={async (len, sym) => api.generatePassword(len, sym)} />
+      )}
+      {state.screen === "import" && (
+        <Import
+          onImport={async (format, content) => {
+            const result = await api.importItems(format, content);
+            dispatch({ type: "importResult", result });
+            const items = await api.listItems();
+            dispatch({ type: "items", items });
+            return result;
+          }}
+        />
+      )}
+      {state.screen === "devices" && <Devices devices={state.devices} />}
+      {state.screen === "settings" && <Settings settings={state.settings} onSave={(s) => void saveSettings(s)} />}
     </main>
   );
 }
