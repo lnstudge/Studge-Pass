@@ -15,3 +15,9 @@ minimumReleaseAgeExclude:
 overrides:
   glob: ^14.0.6
   minimatch: ^11.0.8
+
+# esbuild is the only dependency allowed to run its install script (it
+# validates the platform binary that vite needs); everything else stays
+# blocked by ignore-scripts=true in .npmrc.
+allowBuilds:
+  esbuild: true

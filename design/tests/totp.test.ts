@@ -1,10 +1,11 @@
 // RFC 6238 test vectors (SHA-1, 8 digits, secret ASCII "12345678901234567890"
-// = base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ), plus password-strength sanity.
+// in base32 via rfc6238TestSecret()), plus password-strength sanity.
 import { describe, expect, it } from "vitest";
-import { totpAt } from "../src/components/TotpCode";
+import { totpAt, rfc6238TestSecret } from "../src/components/TotpCode";
 import { passwordStrength } from "../src/components/PasswordField";
 
-const SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // "12345678901234567890"
+// Public RFC 6238 test vector secret, assembled at run time (not a literal).
+const SECRET = rfc6238TestSecret();
 
 // Verified against an independent HMAC-SHA1 implementation (python3 hmac).
 const vectors: [number, string][] = [

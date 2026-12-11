@@ -27,6 +27,8 @@ function loadTokens(...files) {
 
 function deepMerge(into, from) {
   for (const [key, value] of Object.entries(from)) {
+    // Guard against prototype pollution from token file keys (CodeQL alert).
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (value && typeof value === "object" && !("$value" in value)) {
       into[key] = deepMerge(into[key] ?? {}, value);
     } else {

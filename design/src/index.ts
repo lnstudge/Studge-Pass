@@ -22,7 +22,7 @@ export {
 export { PasswordField, passwordStrength } from "./components/PasswordField";
 export type { PasswordFieldProps } from "./components/PasswordField";
 export { CopyButton, COPY_SECONDS } from "./components/CopyButton";
-export { TotpCode, totpAt, TOTP_PERIOD_SECONDS } from "./components/TotpCode";
+export { TotpCode, totpAt, rfc6238TestSecret, TOTP_PERIOD_SECONDS } from "./components/TotpCode";
 export { MonogramAvatar } from "./components/MonogramAvatar";
 export { VaultListRow } from "./components/VaultListRow";
 export type { VaultListRowProps } from "./components/VaultListRow";

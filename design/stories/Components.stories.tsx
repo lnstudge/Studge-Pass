@@ -24,6 +24,7 @@ import {
   TabsNav,
   ToastProvider,
   TotpCode,
+  rfc6238TestSecret,
   VaultListRow,
 } from "../src/index";
 import { KeyRound, Lock, Plus, Search, Trash2 } from "lucide-react";
@@ -182,7 +183,7 @@ export const Domain: StoryObj = {
         <Card>
           <div className="sd-row" style={{ justifyContent: "space-between" }}>
             <span className="sd-muted">TOTP</span>
-            <TotpCode secret="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" now={59_000} />
+            <TotpCode secret={rfc6238TestSecret()} now={59_000} />
           </div>
         </Card>
         <div className="sd-row">

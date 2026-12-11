@@ -16,6 +16,7 @@ import {
   SelectField,
   SwitchField,
   TotpCode,
+  rfc6238TestSecret,
   VaultListRow,
 } from "../src/index";
 import { ArrowLeft, KeyRound, Lock, Plus, ShieldCheck } from "lucide-react";
@@ -141,7 +142,7 @@ export const ItemDetail: StoryObj = {
             </div>
             <div className="sd-row" style={{ justifyContent: "space-between" }}>
               <strong>TOTP</strong>
-              <TotpCode secret="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" now={59_000} />
+              <TotpCode secret={rfc6238TestSecret()} now={59_000} />
             </div>
           </div>
         </Card>
