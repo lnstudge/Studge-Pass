@@ -109,9 +109,20 @@ fn store_delete(key: &str) -> Result<(), String> {
     }
 }
 
-/// Removes both entries (account deletion path).
+/// Stores the device signing seed (hex) for an account in the OS keyring.
+pub fn store_device_seed(account_id_hex: &str, seed_hex: &str) -> Result<(), String> {
+    store_set(&format!("dev:{account_id_hex}"), seed_hex)
+}
+
+/// Loads the device signing seed (hex) for an account, if present.
+pub fn load_device_seed(account_id_hex: &str) -> Result<Option<Zeroizing<String>>, String> {
+    Ok(store_get(&format!("dev:{account_id_hex}"))?.map(Zeroizing::new))
+}
+
+/// Removes all entries (account deletion path).
 pub fn delete_entries(account_id_hex: &str) -> Result<(), String> {
     store_delete(&format!("sk:{account_id_hex}"))?;
     store_delete(&format!("pw:{account_id_hex}"))?;
+    store_delete(&format!("dev:{account_id_hex}"))?;
     Ok(())
 }

@@ -787,3 +787,39 @@ Applied in response to founder review of PR #54:
 - Known gaps: app empty state has no add-item CTA yet (no such command);
   dark theme follows OS only (no in-app toggle yet); visual snapshot
   baselines are win32 (CI runs Playwright on windows-latest).
+
+## Phase 7 — desktop vault flows (branch phase-07-desktop-flows)
+
+- Rust API (`desktop/src-tauri/src/api.rs` + `commands.rs`): Session now
+  carries `device_id`/`device_seed` (stored in the OS keyring at init, loaded
+  at unlock, zeroized on lock — `keystore.rs`). 18 IPC commands total:
+  init_account, unlock, lock, status, templates, list_items, item_view,
+  add_item, update_item, delete_item, generate_password, import_items,
+  list_devices, totp_code, get_settings, set_settings. Op-log writes mirror
+  the CLI (`VaultCtx`/`commit_op`/`refresh_items`, `VaultHead::create`).
+- Import: the webview has no fs permission; file content is passed as a
+  string to `import_items` and parsed in Rust by the strict core importers
+  (csv, bitwarden, bitwarden-csv, 1password, chrome, dashlane, proton, apple).
+- TOTP: `totp_code` computes the RFC 6238 code in Rust; only the 6-digit code
+  + seconds-remaining cross IPC. `generate_password` uses core's generator.
+- Isolation: `desktop/isolation/isolation.js` allowlist extended to exactly
+  these 18 commands; anything else throws (R-0711).
+- Frontend (`desktop/src/`): screens VaultList (search + keyboard nav),
+  ItemDetail, ItemEditor, Generator, Import, Devices, Settings; rewritten
+  `lib/api.ts` wrappers and `lib/state.ts`; i18n via i18next with `en` +
+  `hi` (Devanagari) resources, local files only; App shell with nav bar,
+  theme toggle, auto-lock timer. All UI built from `@studge/design` only.
+- Tests: desktop Rust flows tests (5 new: add/edit/delete round-trip,
+  import, generator, totp, settings — `cargo test -p studge-desktop
+  --features test-keystore`, 9/9); vitest 9/9 (incl. 4 new state tests);
+  Playwright desktop smoke 2/2 (onboarding renders, no console errors,
+  dark theme); design flows 16/16 (8 Phase 7 mockups x light/dark, axe zero
+  serious/critical) with gallery in `docs/screenshots/phase-07/`.
+- CI: design job on windows also runs the desktop Playwright smoke.
+- THREAT_MODEL: R-0711 (18-command allowlist), R-0712 (import parsed in
+  Rust, no fs in webview), R-0713 (TOTP in Rust), R-0714 (i18n/settings
+  non-secret), R-0715 (device seed stays in keyring/Rust).
+- Known gaps: no live `tauri dev` GUI smoke on this machine (verified via
+  vite build + Playwright against the web build); sync with the relay is
+  still driven by the CLI, not from the desktop UI; Hindi strings validated
+  for script coverage but not reviewed by a native speaker.

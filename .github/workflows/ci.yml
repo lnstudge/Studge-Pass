@@ -89,3 +89,7 @@ jobs:
       - name: Playwright visual + axe
         if: matrix.os == 'windows-latest'
         run: pnpm --filter @studge/design exec playwright install chromium && pnpm --filter @studge/design playwright
+      # Desktop web-build smoke test (onboarding renders, no console errors).
+      - name: Desktop playwright smoke
+        if: matrix.os == 'windows-latest'
+        run: pnpm --filter @studge/design exec playwright install chromium && pnpm --filter studge-desktop exec playwright test

@@ -16,6 +16,17 @@
     "list_items",
     "reveal_item",
     "copy_item",
+    "item_view",
+    "add_item",
+    "update_item",
+    "delete_item",
+    "generate_password",
+    "import_items",
+    "list_devices",
+    "totp_code",
+    "templates",
+    "get_settings",
+    "set_settings",
   ];
 
   window.__TAURI_ISOLATION_HOOK__ = function (payload) {

@@ -21,6 +21,60 @@ export interface InitInfo {
   recovery_kit: string;
 }
 
+export interface FieldView {
+  name: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+  value?: string | null;
+}
+
+export interface KindView {
+  kind: string;
+  fields: FieldView[];
+  urls: boolean;
+  custom: boolean;
+}
+
+export interface ItemView {
+  id: string;
+  kind: string;
+  title: string;
+  favourite: boolean;
+  tags: string[];
+  fields: FieldView[];
+  urls: string[];
+  custom: FieldView[];
+  has_totp: boolean;
+}
+
+export interface ItemInput {
+  kind: string;
+  fields: [string, string][];
+  urls: string[];
+  tags: string[];
+  favourite: boolean;
+}
+
+export interface ImportReportView {
+  imported: number;
+  skipped: number;
+}
+
+export interface DeviceView {
+  id: string;
+  created_at: string;
+  revoked: boolean;
+  current: boolean;
+}
+
+export interface Settings {
+  auto_lock_minutes: number;
+  clipboard_seconds: number;
+  theme: string;
+  language: string;
+}
+
 const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -59,4 +113,61 @@ export async function revealItem(id: string, field: string): Promise<string> {
 export async function copyItem(id: string, field: string): Promise<string> {
   if (!isTauri()) throw new Error("not running inside Tauri");
   return invoke<string>("copy_item", { id, field });
+}
+
+export async function itemView(id: string): Promise<ItemView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ItemView>("item_view", { id });
+}
+
+export async function addItem(input: ItemInput): Promise<ItemSummary> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ItemSummary>("add_item", { input });
+}
+
+export async function updateItem(id: string, input: ItemInput): Promise<ItemSummary> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ItemSummary>("update_item", { id, input });
+}
+
+export async function deleteItem(id: string): Promise<void> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<void>("delete_item", { id });
+}
+
+/// A freshly generated password; the caller must clear it when done.
+export async function generatePassword(length: number, symbols: boolean): Promise<string> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<string>("generate_password", { length, symbols });
+}
+
+export async function importItems(format: string, content: string): Promise<ImportReportView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ImportReportView>("import_items", { format, content });
+}
+
+export async function listDevices(): Promise<DeviceView[]> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<DeviceView[]>("list_devices");
+}
+
+/// Current TOTP code, computed in Rust. Treat like a revealed secret.
+export async function totpCode(id: string): Promise<string | null> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<string | null>("totp_code", { id });
+}
+
+export async function templates(): Promise<KindView[]> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<KindView[]>("templates");
+}
+
+export async function getSettings(): Promise<Settings> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<Settings>("get_settings");
+}
+
+export async function setSettings(settings: Settings): Promise<Settings> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<Settings>("set_settings", { settings });
 }

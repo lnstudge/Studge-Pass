@@ -21,6 +21,17 @@ pub fn run() {
             commands::list_items,
             commands::reveal_item,
             commands::copy_item,
+            commands::item_view,
+            commands::add_item,
+            commands::update_item,
+            commands::delete_item,
+            commands::generate_password,
+            commands::import_items,
+            commands::list_devices,
+            commands::totp_code,
+            commands::templates,
+            commands::get_settings,
+            commands::set_settings,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {
