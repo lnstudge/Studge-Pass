@@ -118,8 +118,13 @@ impl Timestamp {
         Ok(candidate)
     }
 
-    /// The current UTC time from the system clock.
+    /// The current UTC time from the system clock. On wasm32 there is no
+    /// system clock, so the browser's `Date.now()` is used (js-sys, wasm-only
+    /// dependency); native targets keep `SystemTime`.
     pub fn now() -> CryptoResult<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let seconds = (js_sys::Date::now() as i64).div_euclid(1000);
+        #[cfg(not(target_arch = "wasm32"))]
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| CryptoError::InvalidTimestamp)?

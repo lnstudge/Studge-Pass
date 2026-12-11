@@ -13,10 +13,17 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 studge-core = { path = "../core" }
 wasm-bindgen.workspace = true
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+zeroize = { version = "1.9.1", features = ["derive"] }
 
 # getrandom 0.4 has no default backend on wasm32-unknown-unknown. This is the
 # documented way to use the browser's Crypto.getRandomValues through
 # wasm-bindgen; it applies to the wasm target only, so native builds keep the
-# OS backend and do not pull js-sys.
+# OS backend and do not pull js-sys. serde-wasm-bindgen panics on non-wasm
+# targets, so it is wasm-only too (the native unit tests use the *_inner
+# functions with plain serde types instead).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
+js-sys = "0.3.106"
+serde-wasm-bindgen = "0.6.5"

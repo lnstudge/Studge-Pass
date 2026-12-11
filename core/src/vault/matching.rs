@@ -135,9 +135,11 @@ pub fn matching_items<'a>(items: &'a [Item], page_url: &str) -> CoreResult<Vec<&
         }
     }
     matched.sort_by(|a, b| {
-        b.favourite()
-            .cmp(&a.favourite())
-            .then_with(|| a.field("title").unwrap_or("").cmp(b.field("title").unwrap_or("")))
+        b.favourite().cmp(&a.favourite()).then_with(|| {
+            a.field("title")
+                .unwrap_or("")
+                .cmp(b.field("title").unwrap_or(""))
+        })
     });
     Ok(matched)
 }
@@ -238,7 +240,9 @@ mod tests {
         // Favourite first.
         assert_eq!(matched[0].field("title"), Some("Bank fav"));
         assert_eq!(matched[1].field("title"), Some("Bank"));
-        assert!(matching_items(&items, "https://evil.io/").unwrap().is_empty());
+        assert!(matching_items(&items, "https://evil.io/")
+            .unwrap()
+            .is_empty());
     }
 
     proptest::proptest! {
