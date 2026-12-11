@@ -370,7 +370,7 @@
   transition: background var(--motion-duration-fast) var(--motion-easing-out);
 }
 .sd-vault-row:hover { background: var(--color-accent-subtle); }
-.sd-vault-row[aria-selected="true"] { border-color: var(--color-accent); background: var(--color-accent-subtle); }
+.sd-vault-row[aria-current="true"] { border-color: var(--color-accent); background: var(--color-accent-subtle); }
 .sd-vault-row-title { font-weight: var(--font-weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-sub { font-size: var(--font-size-xs); color: var(--color-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }

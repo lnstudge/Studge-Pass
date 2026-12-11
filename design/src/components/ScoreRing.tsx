@@ -35,7 +35,7 @@ export function ScoreRing({ score, caption = "Health score", size = 96 }: { scor
 export function ProgressBar({ segments }: { segments: { value: number; color?: string }[] }) {
   const total = segments.reduce((sum, s) => sum + s.value, 0) || 1;
   return (
-    <div className="sd-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((segments.reduce((s, x) => s + x.value, 0) / total) * 100)}>
+    <div className="sd-progress" role="progressbar" aria-label="Breakdown" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((segments.reduce((s, x) => s + x.value, 0) / total) * 100)}>
       {segments.map((seg, i) => (
         <span
           key={i}

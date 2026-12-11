@@ -19,7 +19,7 @@ export function VaultListRow({ title, subtitle, selected = false, onClick, trail
     <button
       type="button"
       className={cx("sd-vault-row", className)}
-      aria-selected={selected}
+      aria-current={selected ? "true" : undefined}
       onClick={onClick}
     >
       <MonogramAvatar name={title} />

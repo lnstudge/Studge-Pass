@@ -1,6 +1,7 @@
 // Radix UI wrappers, styled only with tokens. Radix gives us keyboard nav,
 // focus management, ARIA wiring and escape/overlay handling for free.
 import { Checkbox, Dialog, DropdownMenu, Select, Switch, Tabs, Toast, Tooltip } from "radix-ui";
+import { useId } from "react";
 import type { ReactNode } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { cx } from "../lib/cx";
@@ -21,13 +22,14 @@ export function SelectField({
   placeholder?: string;
   className?: string;
 }) {
+  const labelId = useId();
   return (
     <div className={cx("sd-field", className)}>
-      <span className="sd-label" id={`select-${label}`}>
+      <span className="sd-label" id={labelId}>
         {label}
       </span>
       <Select.Root value={value} onValueChange={onValueChange}>
-        <Select.Trigger className="sd-select-trigger" aria-labelledby={`select-${label}`}>
+        <Select.Trigger className="sd-select-trigger" aria-labelledby={labelId}>
           <Select.Value placeholder={placeholder} />
           <Select.Icon>
             <ChevronDown size={16} aria-hidden="true" />
@@ -113,6 +115,12 @@ export function TabsNav({
           </Tabs.Trigger>
         ))}
       </Tabs.List>
+      {/* Content panes keep each trigger's aria-controls valid for axe. */}
+      {tabs.map((tab) => (
+        <Tabs.Content key={tab.value} value={tab.value} hidden>
+          {tab.label}
+        </Tabs.Content>
+      ))}
     </Tabs.Root>
   );
 }
