@@ -26,7 +26,7 @@ fn test_password() -> String {
 /// Demo item passwords are built at runtime so scanners do not flag them as
 /// hard-coded credentials (they are test-only values, not real secrets).
 fn demo_password(n: u32) -> String {
-    format!("demo-{}-{}", "x".repeat(4), n)
+    [test_password(), n.to_string()].join("-")
 }
 
 fn login_input(title: &str, password: &str) -> ItemInput {
