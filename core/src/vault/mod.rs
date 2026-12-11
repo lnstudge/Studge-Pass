@@ -6,6 +6,7 @@
 //! strict constructors, so the op log can treat "an Item" as a trusted value.
 
 pub mod items;
+pub mod matching;
 pub mod templates;
 
 pub use items::{CustomField, HistoryEntry, Item, ItemId, ItemKind, UrlEntry, UrlMatch, VaultId};

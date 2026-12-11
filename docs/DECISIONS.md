@@ -737,3 +737,19 @@ with the approved SPEC; the founder approves them by merging PR #47.
 
 - **Affects:** `cli/src/commands/*.rs`.
   **Status:** Proposed.
+## D-0801 — `psl` crate for autofill origin matching (Phase 8)
+
+- **Decision:** use `psl` 2.1.276 (with `psl-types` 2.0.11) in `studge-core`
+  for public-suffix-list lookups in `core/src/vault/matching.rs`.
+- **Options considered:** `publicsuffix` 2.x (needs the list supplied at
+  runtime — not acceptable, no network in core), `publicsuffix2` (static
+  embed but a fork with a less active maintenance record), vendoring a
+  hand-cut list (drifts from the real PSL; wrong suffix rules are a phishing
+  hole). `psl` embeds the full Mozilla PSL statically in the binary, is pure
+  Rust (compiles to wasm32), has no crypto surface, and is the crate the
+  `publicsuffix` docs themselves recommend for static embedding.
+- **Why:** base-domain URL matching must use the real PSL or
+  `example.com.evil.io` matches an `example.com` entry. The list is compiled
+  in, so there is no runtime fetch and no update channel to attack.
+- **Affects:** `core/Cargo.toml`, `Cargo.lock`, `core/src/vault/matching.rs`.
+  **Status:** Approved by founder (Phase 8 plan, 2026-12-11).
