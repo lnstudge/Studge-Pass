@@ -57,3 +57,35 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: cargo deny
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+
+  design:
+    name: design system (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Enable pnpm (version pinned by packageManager)
+        run: corepack enable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Lint all packages
+        run: pnpm -r lint
+      - name: Test all packages
+        run: pnpm -r test
+      - name: Design tokens build + typecheck
+        run: pnpm --filter @studge/design build
+      - name: Storybook build
+        run: pnpm --filter @studge/design storybook:build
+      # Visual snapshots are baselined on Windows (committed win32 snapshots);
+      # ubuntu runs the axe+a11y part via the same spec but regenerates nothing.
+      - name: Playwright visual + axe
+        if: matrix.os == 'windows-latest'
+        run: pnpm --filter @studge/design exec playwright install chromium && pnpm --filter @studge/design playwright

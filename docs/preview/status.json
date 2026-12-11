@@ -1,38 +1,44 @@
 {
   "phase": {
-    "id": 6,
-    "name": "Command-line client",
-    "branch": "phase-06-cli",
+    "id": "6b",
+    "name": "Design system and brand",
+    "branch": "phase-06b-design-system",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "Branch and plan",
+      "title": "DESIGN.md teardown + brand + /design scaffold, tokens, fonts",
       "state": "done",
-      "summary": "Branched phase-06-cli from main.",
-      "commit_sha": null
+      "summary": "docs/DESIGN.md, @studge/design workspace package, Style Dictionary tokens -> CSS/TS/Compose, OFL fonts, logo.svg. Commit 2281a50.",
+      "commit_sha": "2281a50"
     },
     {
       "n": 2,
-      "title": "CLI scaffold and commands",
+      "title": "Component library + tests",
       "state": "done",
-      "summary": "clap subcommands, init, unlock, lock, status, list, get, totp, generate, health, vault_util. Relay cap_audit_table fix.",
-      "commit_sha": null
+      "summary": "Radix-based components styled from tokens; 56 vitest tests incl. WCAG contrast, no-raw-HTML scan, XSS payloads, RFC 6238 TOTP. Commit a2d8f38.",
+      "commit_sha": "a2d8f38"
     },
     {
       "n": 3,
-      "title": "Review fixes round 2: clipboard",
+      "title": "Storybook + mockups",
       "state": "done",
-      "summary": "Clipboard clearer receives a random key and keyed hash through stdin; values are zeroized and comparison is constant-time.",
-      "commit_sha": "d278785"
+      "summary": "Storybook 11 + a11y addon, light/dark toolbar, 8 mockups at desktop and 360px. Commit 2a77051.",
+      "commit_sha": "2a77051"
     },
     {
       "n": 4,
-      "title": "Review fixes round 2: sessions",
+      "title": "Playwright visual + axe + screenshots",
       "state": "done",
-      "summary": "Session storage propagates credential-store errors, validates account ids, and zeroizes plaintext and key material.",
-      "commit_sha": null
+      "summary": "48 story/theme combos: snapshots, zero serious/critical axe, gallery in docs/screenshots/phase-06b/. Commit 97c64a2.",
+      "commit_sha": "97c64a2"
+    },
+    {
+      "n": 5,
+      "title": "Desktop migration + docs + CI",
+      "state": "in_progress",
+      "summary": "4 screens on @studge/design, tokens.css deleted, CI design job, THREAT_MODEL R-0708..R-0710, PROGRESS."
     }
   ],
   "checks": {
@@ -44,7 +50,7 @@
       "ignored": null
     },
     "deny": "pass",
-    "updated_at": "2026-11-15T00:00:00Z"
+    "updated_at": "2026-12-11T07:49:24.692Z"
   },
   "commits": [],
   "screenshots": [],

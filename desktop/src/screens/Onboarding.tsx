@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Banner, Button, Card, Field, PasswordField } from "@studge/design";
 import * as api from "../lib/api";
 
 export function Onboarding({ onDone }: { onDone: () => void }) {
@@ -32,49 +33,57 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
 
   if (kit) {
     return (
-      <section className="card" aria-label="Recovery kit">
-        <h2>Save your recovery kit</h2>
-        <p className="muted">
-          This is the only time the Secret Key is shown. Store it offline; without it the vault
-          cannot be recovered.
-        </p>
-        <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{kit}</pre>
-        <button className="primary" onClick={onDone}>
-          Continue to unlock
-        </button>
-      </section>
+      <Card aria-label="Recovery kit">
+        <div className="sd-stack">
+          <h2 style={{ margin: 0 }}>Save your recovery kit</h2>
+          <p className="sd-muted">
+            This is the only time the Secret Key is shown. Store it offline; without it the vault
+            cannot be recovered.
+          </p>
+          <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-all", margin: 0 }}>{kit}</pre>
+          <div>
+            <Button variant="primary" onClick={onDone}>
+              Continue to unlock
+            </Button>
+          </div>
+        </div>
+      </Card>
     );
   }
 
   return (
-    <section className="card" aria-label="Create account">
-      <h2>Create your account</h2>
-      <p>
-        <input
-          type="password"
-          placeholder="Master password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          autoComplete="new-password"
-        />
-      </p>
-      <p>
-        <input
-          type="password"
-          placeholder="Confirm master password"
-          value={confirm}
-          onChange={(e) => setConfirm(e.target.value)}
-          autoComplete="new-password"
-        />
-      </p>
-      {error && (
-        <p role="alert" style={{ color: "var(--danger)" }}>
-          {error}
+    <Card aria-label="Create account">
+      <div className="sd-stack">
+        <h2 style={{ margin: 0 }}>Create your account</h2>
+        <p className="sd-muted">
+          The master password never leaves this device. We can't reset it — write it down.
         </p>
-      )}
-      <button className="primary" onClick={submit} disabled={busy}>
-        {busy ? "Creating…" : "Create account"}
-      </button>
-    </section>
+        <Field label="Master password">
+          <PasswordField
+            showStrength
+            placeholder="Master password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoComplete="new-password"
+          />
+        </Field>
+        <Field label="Confirm master password">
+          <PasswordField
+            placeholder="Confirm master password"
+            value={confirm}
+            onChange={(e) => setConfirm(e.target.value)}
+            autoComplete="new-password"
+          />
+        </Field>
+        {error && (
+          <Banner variant="critical" title={error} />
+        )}
+        <div>
+          <Button variant="primary" onClick={submit} disabled={busy}>
+            {busy ? "Creating…" : "Create account"}
+          </Button>
+        </div>
+      </div>
+    </Card>
   );
 }

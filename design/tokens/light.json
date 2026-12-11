@@ -1,0 +1,22 @@
+{
+  "$name": "Studge Pass light theme",
+  "color": {
+    "$type": "color",
+    "bg": { "$value": "{brand.neutral.50}" },
+    "bgRaised": { "$value": "{brand.neutral.0}" },
+    "fg": { "$value": "{brand.neutral.950}" },
+    "fgMuted": { "$value": "{brand.neutral.600}" },
+    "border": { "$value": "{brand.neutral.500}" },
+    "accent": { "$value": "{brand.teal.700}" },
+    "accentHover": { "$value": "{brand.teal.600}" },
+    "accentSubtle": { "$value": "{brand.teal.50}" },
+    "accentFg": { "$value": "#FFFFFF" },
+    "good": { "$value": "#1B6E40" },
+    "goodFg": { "$value": "#FFFFFF" },
+    "warning": { "$value": "#9A6200" },
+    "warningFg": { "$value": "#FFFFFF" },
+    "critical": { "$value": "#B3261E" },
+    "criticalFg": { "$value": "#FFFFFF" },
+    "focusRing": { "$value": "{brand.teal.500}" }
+  }
+}

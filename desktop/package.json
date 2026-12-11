@@ -10,7 +10,9 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@studge/design": "workspace:*",
     "@tauri-apps/api": "2.9.1",
+    "lucide-react": "1.89.0",
     "react": "19.2.3",
     "react-dom": "19.2.3"
   },
