@@ -93,3 +93,31 @@ jobs:
       - name: Desktop playwright smoke
         if: matrix.os == 'windows-latest'
         run: pnpm --filter @studge/design exec playwright install chromium && pnpm --filter studge-desktop exec playwright test
+
+  extension:
+    name: browser extension (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Enable pnpm (version pinned by packageManager)
+        run: corepack enable
+      - name: Rust toolchain (wasm target)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen-cli (matches wasm-bindgen 0.2.130)
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Lint + unit tests
+        run: pnpm --filter studge-extension lint && pnpm --filter studge-extension test
+      - name: Build chrome + firefox bundles
+        run: pnpm --filter studge-extension build:chrome && pnpm --filter studge-extension build:firefox
+      - name: Playwright E2E (extension loaded, fixture site)
+        run: pnpm --filter studge-extension exec playwright install chromium && pnpm --filter studge-extension exec playwright test visual/e2e.spec.ts

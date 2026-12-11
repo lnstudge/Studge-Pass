@@ -1,0 +1,94 @@
+// Message protocol between content scripts, the popup and the background
+// service worker. SECURITY (AGENTS.md rule 11, THREAT_MODEL R-0801): every
+// inbound message is validated on sender.id / sender.tab / sender.frameId /
+// sender.origin before any action; a frame only ever receives secrets for
+// its own origin, and only after the origin was matched against the vault
+// by Rust core.
+
+export type Msg =
+  | { type: "form-detected"; origin: string; frameId: number; form: FormInfo }
+  | { type: "form-submitted"; origin: string; frameId: number; form: FormInfo }
+  | { type: "get-context" }
+  | { type: "fill"; itemId: string; confirmCrossOrigin?: boolean; tabId?: number; frameId?: number }
+  | { type: "save-pending" }
+  | { type: "save-pending-confirm" }
+  | { type: "dismiss-pending" }
+  | { type: "popup-ready" }
+  | { type: "lock-now" }
+  | { type: "unlock"; password: string }
+  | { type: "init"; password: string }
+  | { type: "list" }
+  | { type: "matches"; url: string }
+  | { type: "search"; query: string }
+  | { type: "item-view"; id: string }
+  | { type: "reveal"; id: string; field: string }
+  | { type: "add-item"; input: unknown }
+  | { type: "delete-item"; id: string }
+  | { type: "generate"; length: number; symbols: boolean }
+  | { type: "totp"; id: string }
+  | { type: "import"; format: string; content: string }
+  | { type: "get-settings" }
+  | { type: "set-settings"; settings: unknown };
+
+export interface FormInfo {
+  kind: "login" | "signup" | "change" | "multistep-email";
+  username: string;
+  hasPassword: boolean;
+  /// Submitted password value. Only ever sent on "form-submitted" from the
+  /// content script to the background worker (never to the popup); the
+  /// worker holds it until the user confirms the save, then wipes it.
+  password?: string;
+}
+
+export interface TabContext {
+  url: string;
+  origin: string;
+  host: string;
+  frameId: number;
+}
+
+export interface FillRequest {
+  tabId: number;
+  frameId: number;
+  origin: string;
+  itemId: string;
+  confirmCrossOrigin: boolean;
+}
+
+export interface FillPayload {
+  username: string;
+  password: string;
+}
+
+export function isValidSender(
+  sender: { id?: string; tab?: { id?: number }; frameId?: number; origin?: string; url?: string },
+  runtimeId: string,
+): sender is { id: string; tab: { id: number }; frameId: number; origin: string; url: string } {
+  return (
+    sender.id === runtimeId &&
+    typeof sender.tab?.id === "number" &&
+    typeof sender.frameId === "number" &&
+    typeof sender.origin === "string" &&
+    sender.origin.startsWith("http") &&
+    typeof sender.url === "string"
+  );
+}
+
+/** The origin a message is allowed to act on: the sender's own origin,
+/// never a page-supplied value. */
+export function senderOrigin(sender: {
+  origin?: string;
+  url?: string;
+}): string | null {
+  if (typeof sender.origin === "string" && sender.origin.startsWith("http")) {
+    return sender.origin;
+  }
+  if (typeof sender.url === "string") {
+    try {
+      return new URL(sender.url).origin;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}

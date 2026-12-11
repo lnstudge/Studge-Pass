@@ -422,6 +422,12 @@ The following bugs were found in the PR review and fixed before merge:
 | R-0713 | TOTP secret crossing IPC or computed in JS | medium | Mitigated | `totp_code` computes the RFC 6238 code in Rust (`TotpConfig::from_field` + `code_at`); only the 6-digit code and seconds-remaining cross the bridge, on a 30 s timer, and the code is wiped from state on lock; the secret stays inside the encrypted item |
 | R-0714 | i18n files or settings leaking secrets or enabling injection | low | Mitigated | `desktop/src/i18n/*.json` are static, local-only translation resources (no network fetch); all UI text renders as React text (R-0708 covers the components); `get/set_settings` persist only non-secret preferences (theme, language, clipboard seconds) to `config.json` — never keys, seeds or passwords |
 | R-0715 | Device seed exposed via the devices screen | medium | Mitigated | `list_devices` returns device id + label + added-at only; the per-device seed lives in the OS keyring (`keystore.rs`), is loaded into the Rust session at unlock and zeroized on lock; it never crosses IPC |
+| R-0801 | Malicious page/extension sends crafted runtime messages to the background worker | high | Mitigated | One `onMessage` listener validates `sender.id === runtime.id` on every message; content-script messages additionally require a browser-reported `tab.id`, `frameId` and http(s) `origin` (`isValidSender`); extension-page messages must come from a `chrome-extension://` URL. Unit-tested in `extension/tests/messaging.test.ts` |
+| R-0802 | Page tricks the extension into filling a look-alike origin (phishing) | high | Mitigated | Origin matching runs in Rust core (`core::vault::matching`) with the statically embedded PSL (`psl` crate, D-0801): exact-host default, base-domain via registrable domain, scheme equality required; secrets are sent only to a frame whose browser-reported origin matches the item; UI shows the full ASCII (punycode) host, monogram avatars only, no network favicons. E2E: `localhost` vs `127.0.0.1` gets zero matches; proptest: base-domain never crosses a suffix boundary |
+| R-0803 | Secret Key / device seed at rest in the browser profile | medium | Accepted-with-mitigation | They live in `chrome.storage.local` (per-extension, not web-accessible, no `externally_connectable`) — the same trust class as the desktop's OS keyring — and only when "remember on this device" is on; the master password is never stored. The encrypted vault store there is ciphertext-only (`export_store`) |
+| R-0804 | Secrets leak to page DOM, logs or other frames | high | Mitigated | No fill/save UI is ever rendered in page DOM (Phase 8 ships zero in-page UI; DEF CON 33 class covered by the clickjack E2E: opacity-0 overlay, fields stay empty); fill secrets go content-script-bound per validated frame only; TOTP computed in Rust, only the 6-digit code crosses; reveal values are one-shot and cleared on expire/lock; no `externally_connectable`, no remote code, CSP `script-src 'self' 'wasm-unsafe-eval'; object-src 'none'` |
+| R-0805 | Service-worker lifecycle leaks a session | medium | Mitigated | The worker holds the unlocked session only in memory (Zeroizing in wasm); browser kill = locked; auto-lock via `chrome.idle` + 1-min `alarms` tick against a configurable threshold + manual lock; persisted state is ciphertext-only |
+| R-0806 | Cross-origin iframe fill without user confirmation | high | Mitigated | A non-top frame whose origin differs from the tab's origin requires `confirmCrossOrigin` (the UI names the iframe origin); otherwise `fillIntoFrame` refuses. Fill itself is always user-initiated (popup button, context menu, keyboard command) — never on page load |
 
 <!-- THREAT-END -->
 
@@ -460,3 +466,16 @@ R-0606: CodeQL alert in status.rs: account_id is not secret (SPEC section 3).
 8. Search filter leaks item data to logs/analytics: filter runs in JS on already-decrypted list metadata; no network calls exist in the frontend (CSP `connect-src 'self'`).
 9. Auto-lock timer bypassable by keeping the window busy: lock is enforced in Rust `Session` state, not only the UI timer; `status` reflects the real state.
 10. Device list leaks the device seed: `list_devices` returns id/label/created-at only (R-0715).
+
+## Phase 8 self-attack review
+
+1. Page sends `fill` with a forged origin field: origin is read from `sender.origin`/tab URL (browser-reported), never from message data; `isValidSender` rejects missing fields. Tested in messaging.test.ts.
+2. Hostile extension sends messages: `sender.id !== runtime.id` → dropped. Tested.
+3. `example.com.evil.io` fills an `example.com` entry: base-domain compares PSL registrable domains; proptest `base_domain_never_crosses_suffix` plus E2E phishing test.
+4. Unicode homograph host matches: `host_of` rejects non-ASCII hosts; UI shows punycode.
+5. Clickjacked "Fill" via opacity-0 overlay: no in-page UI exists in Phase 8; E2E clicks the overlay 5x and asserts the password field stays empty.
+6. Save prompt forged by page script: save is committed only from the popup's explicit confirm; the submitted password travels content-script → worker only, never to the popup or page.
+7. Worker killed mid-session: session is in-memory only; restart = locked; store on disk is ciphertext.
+8. `chrome.storage.local` read by another extension: extension storage is per-extension isolated and not web-accessible; no `externally_connectable`.
+9. wasm module tampered on disk: extension packages are verified by the browser's extension store / load-time signature on Chrome Web Store & AMO; unpacked dev builds are out of scope.
+10. Content script compromised via XSS in isolated world: it can only receive fill payloads for its own validated origin and report form shapes; it holds no keys (wasm lives only in the worker).

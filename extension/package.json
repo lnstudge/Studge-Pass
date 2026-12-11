@@ -1,0 +1,39 @@
+{
+  "name": "studge-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:chrome": "pnpm build:wasm && node scripts/build-entries.mjs chrome && node scripts/copy-manifest.mjs chrome",
+    "build:firefox": "pnpm build:wasm && node scripts/build-entries.mjs firefox && node scripts/copy-manifest.mjs firefox",
+    "build": "pnpm build:chrome",
+    "dev": "BUILD_ENTRY=popup vite --mode chrome",
+    "fixtures": "node scripts/fixtures-server.mjs",
+    "lint": "tsc --noEmit && eslint .",
+    "test": "vitest run",
+    "playwright": "playwright test"
+  },
+  "dependencies": {
+    "@studge/design": "workspace:*",
+    "lucide-react": "1.89.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "webextension-polyfill": "0.12.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@types/chrome": "0.1.31",
+    "@types/jsdom": "27.0.0",
+    "@types/node": "26.6.6",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@types/webextension-polyfill": "0.12.4",
+    "@vitejs/plugin-react": "5.1.2",
+    "eslint": "10.16.0",
+    "jsdom": "27.3.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vite": "8.3.5",
+    "vitest": "5.1.0"
+  }
+}

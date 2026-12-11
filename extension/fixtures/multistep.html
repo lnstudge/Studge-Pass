@@ -1,0 +1,12 @@
+<!doctype html><html><head><title>Multi-step</title></head><body>
+<h1>Sign in</h1>
+<form id="step1" action="/step1" method="post">
+  <label>Email <input type="email" name="email" autocomplete="username"></label>
+  <button type="submit">Continue</button>
+</form>
+<form id="step2" action="/step2" method="post" hidden>
+  <label>Password <input type="password" name="password" autocomplete="current-password"></label>
+  <button type="submit">Sign in</button>
+</form>
+<script>document.getElementById('step1').addEventListener('submit', e => { e.preventDefault(); document.getElementById('step2').hidden = false; });</script>
+</body></html>

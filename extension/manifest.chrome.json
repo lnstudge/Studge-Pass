@@ -1,0 +1,10 @@
+{
+  "background": { "service_worker": "background.js", "type": "module" },
+  "commands": {
+    "fill-best-match": {
+      "suggested_key": { "default": "Ctrl+Shift+F" },
+      "description": "Fill the best-matching login on this page"
+    }
+  },
+  "minimum_chrome_version": "116"
+}
