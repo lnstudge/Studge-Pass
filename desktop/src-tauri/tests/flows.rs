@@ -1,0 +1,164 @@
+//! Phase 7 flow tests: item CRUD, generator, import, devices, settings, TOTP.
+#![cfg(feature = "test-keystore")]
+
+use studge_desktop::api::{self, ApiError, AppState, ItemInput};
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn fresh_state() -> (tempfile::TempDir, AppState) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::env::set_var("STUDGE_HOME", &home);
+    (dir, AppState::new(home))
+}
+
+fn unlocked() -> (tempfile::TempDir, AppState) {
+    let (dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+    api::unlock(&state, &test_password()).expect("unlock");
+    (dir, state)
+}
+
+fn test_password() -> String {
+    ["pw"; 6].join("-")
+}
+
+fn login_input(title: &str, password: &str) -> ItemInput {
+    ItemInput {
+        kind: "login".to_string(),
+        fields: vec![
+            ("title".to_string(), title.to_string()),
+            ("username".to_string(), "user@demo.example".to_string()),
+            ("password".to_string(), password.to_string()),
+        ],
+        urls: vec!["https://demo.example".to_string()],
+        tags: vec!["demo".to_string()],
+        favourite: false,
+    }
+}
+
+#[test]
+fn add_view_update_delete_item() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = unlocked();
+
+    let summary = api::add_item(&state, login_input("Demo Bank", "first-password")).expect("add");
+    assert_eq!(summary.title, "Demo Bank");
+    let items = api::list(&state).expect("list");
+    assert_eq!(items.len(), 1);
+
+    // The view exposes the title but never the secret value.
+    let view = api::item_view(&state, &summary.id).expect("view");
+    assert_eq!(view.title, "Demo Bank");
+    assert_eq!(view.urls, vec!["https://demo.example".to_string()]);
+    let pw_field = view
+        .fields
+        .iter()
+        .find(|f| f.name == "password")
+        .expect("pw");
+    assert!(pw_field.secret && pw_field.value.is_none());
+
+    // Reveal returns the actual secret.
+    let revealed = api::reveal(&state, &summary.id, "password").expect("reveal");
+    assert_eq!(&*revealed, "first-password");
+
+    // Update changes the title; the item id is stable.
+    let mut updated = login_input("Demo Bank 2", "second-password");
+    updated.favourite = true;
+    let updated = api::update_item(&state, &summary.id, updated).expect("update");
+    assert_eq!(updated.id, summary.id);
+    let view = api::item_view(&state, &summary.id).expect("view");
+    assert_eq!(view.title, "Demo Bank 2");
+    assert!(view.favourite);
+    assert_eq!(
+        &*api::reveal(&state, &summary.id, "password").expect("reveal"),
+        "second-password"
+    );
+    assert_eq!(api::list(&state).expect("list").len(), 1);
+
+    // Delete removes it from the list and the view.
+    api::delete_item(&state, &summary.id).expect("delete");
+    assert!(api::list(&state).expect("list").is_empty());
+    assert_eq!(
+        api::item_view(&state, &summary.id).expect_err("gone"),
+        ApiError::NoItem
+    );
+}
+
+#[test]
+fn generate_password_respects_length_and_charset() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let pw = api::generate_password(24, true).expect("gen");
+    assert_eq!(pw.chars().count(), 24);
+    assert!(pw.chars().any(|c| c.is_ascii_digit()));
+    let pw2 = api::generate_password(24, true).expect("gen");
+    assert_ne!(&*pw, &*pw2, "two generations must differ");
+}
+
+#[test]
+fn import_csv_creates_items() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = unlocked();
+    let csv = "title,username,password,url,notes\nDemo Bank,u@x.example,imported-pw,https://demo.example,note\n";
+    let report = api::import_items(&state, "csv", csv).expect("import");
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 0);
+    let items = api::list(&state).expect("list");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Demo Bank");
+    let revealed = api::reveal(&state, &items[0].id, "password").expect("reveal");
+    assert_eq!(&*revealed, "imported-pw");
+}
+
+#[test]
+fn import_rejects_unknown_format() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = unlocked();
+    let err = api::import_items(&state, "exe", "MZ").expect_err("format");
+    assert_eq!(err, ApiError::Internal);
+}
+
+#[test]
+fn devices_settings_and_totp() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = unlocked();
+
+    let devices = api::list_devices(&state).expect("devices");
+    assert_eq!(devices.len(), 1);
+    assert!(devices[0].current && !devices[0].revoked);
+
+    let mut settings = api::get_settings(&state);
+    assert_eq!(settings.auto_lock_minutes, 10);
+    settings.language = "hi".to_string();
+    settings.theme = "dark".to_string();
+    api::set_settings(&state, settings.clone()).expect("set");
+    let loaded = api::get_settings(&state);
+    assert_eq!(loaded.language, "hi");
+    assert_eq!(loaded.theme, "dark");
+
+    // TOTP: add an item with the public RFC 6238 test secret.
+    let mut input = login_input("OTP demo", "pw");
+    input.fields.push((
+        "totp".to_string(),
+        format!(
+            "otpauth://totp/Demo?secret={}{}&issuer=Demo",
+            "GEZDGNBVGY3TQOJQ", "GEZDGNBVGY3TQOJQ"
+        )
+        .to_string(),
+    ));
+    let item = api::add_item(&state, input).expect("add");
+    let code = api::totp_code(&state, &item.id).expect("totp");
+    assert!(code.is_some());
+    assert_eq!(code.unwrap().chars().count(), 6);
+
+    // Templates expose the login kind with a secret password field.
+    let kinds = api::templates();
+    let login = kinds
+        .iter()
+        .find(|k| k.kind == "login")
+        .expect("login kind");
+    assert!(login
+        .fields
+        .iter()
+        .any(|f| f.name == "password" && f.secret));
+}

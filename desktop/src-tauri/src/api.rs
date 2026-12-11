@@ -14,9 +14,13 @@ use studge_core::account::{create_account, unlock as unlock_account, UnlockedAcc
 use studge_core::crypto::keys::{unwrap_vault_key, AccountKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
+use studge_core::oplog::head::VaultHead;
 use studge_core::oplog::materialise;
+use studge_core::oplog::op::{Op, OpKind};
+use studge_core::oplog::Dag;
 use studge_core::storage::{LocalStore, SqliteStore};
-use studge_core::vault::items::Item;
+use studge_core::vault::items::{Item, ItemKind, UrlMatch};
+use studge_core::vault::templates::template;
 use zeroize::Zeroizing;
 
 use crate::keystore;
@@ -68,8 +72,11 @@ pub struct Session {
     pub account_id_hex: String,
     pub items: Vec<Item>,
     pub vault_id: [u8; 16],
-    #[allow(dead_code)]
+    pub device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
+    /// Device signing seed; zeroized on drop. The SigningKeyPair is
+    /// reconstructed from it per op.
+    device_seed: Zeroizing<[u8; 32]>,
 }
 
 impl Drop for Session {
@@ -156,7 +163,9 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
     }
     std::fs::create_dir_all(&state.home).map_err(|_| ApiError::Internal)?;
     let (mut bundle, secret_key, kit) = create_account(password)?;
-    let device_key = SigningKeyPair::generate().map_err(|_| ApiError::Internal)?;
+    let device_seed: [u8; 32] =
+        studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+    let device_key = SigningKeyPair::from_seed(device_seed);
     let device_id: [u8; 16] =
         studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
     let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
@@ -177,6 +186,8 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
     let sk_hex = secret_key.encode();
     keystore::store_secret_key(&account_id_hex, &sk_hex).map_err(|_| ApiError::Internal)?;
     keystore::store_password(&account_id_hex, password).map_err(|_| ApiError::Internal)?;
+    keystore::store_device_seed(&account_id_hex, &hex(&device_seed))
+        .map_err(|_| ApiError::Internal)?;
 
     let cfg = serde_json::json!({
         "account_id": account_id_hex,
@@ -230,6 +241,13 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::NoAccount)?;
     let secret_key = SecretKey::decode(&sk_hex).map_err(|_| ApiError::WrongCredentials)?;
+    let device_seed_hex = keystore::load_device_seed(&account_id_hex)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let device_seed_bytes = hex_decode(&device_seed_hex)?;
+    let device_seed: [u8; 32] = device_seed_bytes
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
 
     let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
     let bundle = store
@@ -267,11 +285,19 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         // dropped here and their Zeroizing fields are wiped with them.
         return Err(ApiError::AlreadyUnlocked);
     }
+    let device_id_bytes = hex_decode(
+        cfg.get("device_id")
+            .and_then(|v| v.as_str())
+            .ok_or(ApiError::NoAccount)?,
+    )?;
+    let device_id: [u8; 16] = device_id_bytes.try_into().map_err(|_| ApiError::Internal)?;
     *guard = Some(Session {
         account_id_hex,
         items,
         vault_id: vid,
+        device_id,
         account_key_bytes,
+        device_seed: Zeroizing::new(device_seed),
     });
     Ok(status)
 }
@@ -353,4 +379,549 @@ pub fn reveal(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<S
 /// auto-clear countdown (the webview has no direct clipboard access).
 pub fn copy(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<String>, ApiError> {
     reveal(state, id_hex, field)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 flows: item CRUD, generator, import, devices, settings, TOTP view.
+// Secrets still cross into JS only via reveal/copy/totp_code/generate.
+// ---------------------------------------------------------------------------
+
+/// All item kinds with their field templates, for the editor UI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldView {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KindView {
+    pub kind: String,
+    pub fields: Vec<FieldView>,
+    pub urls: bool,
+    pub custom: bool,
+}
+
+pub fn templates() -> Vec<KindView> {
+    const KINDS: [ItemKind; 13] = [
+        ItemKind::Login,
+        ItemKind::Passkey,
+        ItemKind::SecureNote,
+        ItemKind::Card,
+        ItemKind::Identity,
+        ItemKind::SshKey,
+        ItemKind::Aadhaar,
+        ItemKind::Pan,
+        ItemKind::Upi,
+        ItemKind::Netbanking,
+        ItemKind::DigiLocker,
+        ItemKind::Passport,
+        ItemKind::VoterId,
+    ];
+    KINDS
+        .iter()
+        .map(|kind| {
+            let t = template(*kind);
+            KindView {
+                kind: kind.as_str().to_string(),
+                fields: t
+                    .fields
+                    .iter()
+                    .map(|f| FieldView {
+                        name: f.name.to_string(),
+                        label: f.label.to_string(),
+                        secret: f.secret,
+                        required: f.required,
+                    })
+                    .collect(),
+                urls: t.urls,
+                custom: t.custom,
+            }
+        })
+        .collect()
+}
+
+/// One field of an item as seen by the UI. Secret values are never included;
+/// they are fetched per-field via `reveal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemFieldView {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemView {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub favourite: bool,
+    pub tags: Vec<String>,
+    pub fields: Vec<ItemFieldView>,
+    pub urls: Vec<String>,
+    pub custom: Vec<ItemFieldView>,
+    pub has_totp: bool,
+}
+
+/// Shared vault context for commands: store, vault id, vault key, device
+/// registry and the current DAG.
+struct VaultCtx {
+    store: SqliteStore,
+    vault_id: [u8; 16],
+    vk: studge_core::crypto::keys::VaultKey,
+    devices: studge_core::oplog::devices::DeviceRegistry,
+    dag: Dag,
+}
+
+fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
+    let session = {
+        let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+        guard.as_ref().ok_or(ApiError::Locked)?.clone_shallow()
+    };
+    let cfg = read_config(&state.home)?;
+    let account_id_hex = cfg
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError::NoAccount)?
+        .to_string();
+    let aid: [u8; 16] = hex_decode(&account_id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let bundle = store
+        .get_bundle(&aid)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let account_key_bytes = Zeroizing::new(session.account_key_bytes());
+    let account_key = AccountKey::from_bytes(*account_key_bytes);
+    let vk_env = store
+        .get_vault_key(&session.vault_id)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env)
+        .map_err(|_| ApiError::Internal)?;
+    let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
+        .map_err(|_| ApiError::Internal)?;
+    let vault_id = session.vault_id;
+    let mut dag = Dag::new(vault_id);
+    for op in store.list_ops(&vault_id).map_err(|_| ApiError::Internal)? {
+        let _ = dag.add(op, &devices);
+    }
+    Ok((
+        session,
+        VaultCtx {
+            store,
+            vault_id,
+            vk,
+            devices,
+            dag,
+        },
+    ))
+}
+
+impl Session {
+    /// Clone the session (items included — they are already decrypted in
+    /// memory; refresh_items replaces the live list after each commit).
+    fn clone_shallow(&self) -> Session {
+        Session {
+            account_id_hex: self.account_id_hex.clone(),
+            items: self.items.clone(),
+            vault_id: self.vault_id,
+            device_id: self.device_id,
+            account_key_bytes: Zeroizing::new(*self.account_key_bytes),
+            device_seed: Zeroizing::new(*self.device_seed),
+        }
+    }
+
+    fn account_key_bytes(&self) -> [u8; 32] {
+        *self.account_key_bytes
+    }
+
+    fn device_key(&self) -> SigningKeyPair {
+        SigningKeyPair::from_seed(*self.device_seed)
+    }
+}
+
+/// Re-materialises the vault and replaces the session's item list.
+fn refresh_items(state: &AppState, ctx: &VaultCtx) -> Result<(), ApiError> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(|_| ApiError::Internal)?;
+    let items: Vec<Item> = materialised.items().cloned().collect();
+    let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    if let Some(session) = guard.as_mut() {
+        session.items = items;
+    }
+    Ok(())
+}
+
+/// Seals, signs and stores one op, then advances the vault head.
+fn commit_op(
+    state: &AppState,
+    ctx: &mut VaultCtx,
+    session: &Session,
+    kind: OpKind,
+    item_id: [u8; 16],
+    payload: &[u8],
+) -> Result<(), ApiError> {
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let parents: Vec<_> = ctx.dag.heads();
+    let lamport = ctx.dag.lamport_max() + 1;
+    let envelope = Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, kind, payload)
+        .map_err(|_| ApiError::Internal)?;
+    let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+    let device_key = session.device_key();
+    let stored = Op::new(
+        ctx.vault_id,
+        op_id,
+        parents,
+        lamport,
+        session.device_id,
+        now.clone(),
+        kind,
+        Some(item_id),
+        envelope,
+    )
+    .map_err(|_| ApiError::Internal)?
+    .sign(&device_key)
+    .map_err(|_| ApiError::Internal)?;
+    ctx.store.put_op(&stored).map_err(|_| ApiError::Internal)?;
+    let _ = ctx.dag.add(stored, &ctx.devices);
+    let head = VaultHead::create(
+        &device_key,
+        ctx.vault_id,
+        session.device_id,
+        ctx.dag.heads(),
+        ctx.dag.len() as u64,
+        ctx.dag.lamport_max(),
+        now,
+    )
+    .map_err(|_| ApiError::Internal)?;
+    ctx.store.put_head(&head).map_err(|_| ApiError::Internal)?;
+    refresh_items(state, ctx)
+}
+
+/// `item_view`: full non-secret view of one item.
+pub fn item_view(state: &AppState, id_hex: &str) -> Result<ItemView, ApiError> {
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    let id_arr: [u8; 16] = hex_decode(id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::NoItem)?;
+    let item = session
+        .items
+        .iter()
+        .find(|i| *i.id() == id_arr)
+        .ok_or(ApiError::NoItem)?;
+    let t = template(item.kind());
+    let fields = t
+        .fields
+        .iter()
+        .map(|spec| ItemFieldView {
+            name: spec.name.to_string(),
+            label: spec.label.to_string(),
+            secret: spec.secret,
+            value: if spec.secret {
+                None
+            } else {
+                item.field(spec.name).map(|v| v.to_string())
+            },
+        })
+        .collect();
+    let custom = item
+        .custom()
+        .iter()
+        .map(|c| ItemFieldView {
+            name: c.label().to_string(),
+            label: c.label().to_string(),
+            secret: c.hidden(),
+            value: if c.hidden() {
+                None
+            } else {
+                Some(c.value().to_string())
+            },
+        })
+        .collect();
+    Ok(ItemView {
+        id: id_hex.to_string(),
+        kind: item.kind().as_str().to_string(),
+        title: item.field("title").unwrap_or("").to_string(),
+        favourite: item.favourite(),
+        tags: item.tags().iter().map(|t| t.to_string()).collect(),
+        urls: item.urls().iter().map(|u| u.url().to_string()).collect(),
+        fields,
+        custom,
+        has_totp: item.field("totp").is_some(),
+    })
+}
+
+/// Input for add/update: field name -> value, urls, tags, favourite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemInput {
+    pub kind: String,
+    pub fields: Vec<(String, String)>,
+    pub urls: Vec<String>,
+    pub tags: Vec<String>,
+    pub favourite: bool,
+}
+
+fn build_item(input: &ItemInput, vault_id: [u8; 16], id: [u8; 16]) -> Result<Item, ApiError> {
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let kind = ItemKind::parse(&input.kind).map_err(|_| ApiError::Internal)?;
+    let mut item = Item::new(id, vault_id, kind, now.clone()).map_err(|_| ApiError::Internal)?;
+    for (name, value) in &input.fields {
+        item.set_field(name, value, &now)
+            .map_err(|_| ApiError::Internal)?;
+    }
+    for url in &input.urls {
+        item.add_url(url, UrlMatch::ExactHost, &now)
+            .map_err(|_| ApiError::Internal)?;
+    }
+    item.set_tags(input.tags.clone(), &now)
+        .map_err(|_| ApiError::Internal)?;
+    item.set_favourite(input.favourite, &now);
+    Ok(item)
+}
+
+/// `add_item`: create an item and commit a Create op.
+pub fn add_item(state: &AppState, input: ItemInput) -> Result<ItemSummary, ApiError> {
+    let (session, mut ctx) = open_vault(state)?;
+    let item_id: [u8; 16] = studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+    let item = build_item(&input, ctx.vault_id, item_id)?;
+    let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
+    commit_op(state, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+    Ok(ItemSummary {
+        id: hex(&item_id),
+        kind: item.kind().as_str().to_string(),
+        title: item.field("title").unwrap_or("(untitled)").to_string(),
+    })
+}
+
+/// `update_item`: apply edits and commit an Update op on the same item id.
+pub fn update_item(
+    state: &AppState,
+    id_hex: &str,
+    input: ItemInput,
+) -> Result<ItemSummary, ApiError> {
+    let (session, mut ctx) = open_vault(state)?;
+    let id_arr: [u8; 16] = hex_decode(id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::NoItem)?;
+    if !session.items.iter().any(|i| *i.id() == id_arr) {
+        return Err(ApiError::NoItem);
+    }
+    let item = build_item(&input, ctx.vault_id, id_arr)?;
+    let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
+    commit_op(state, &mut ctx, &session, OpKind::Update, id_arr, &payload)?;
+    Ok(ItemSummary {
+        id: id_hex.to_string(),
+        kind: item.kind().as_str().to_string(),
+        title: item.field("title").unwrap_or("(untitled)").to_string(),
+    })
+}
+
+/// `delete_item`: commit a Delete op (empty sealed payload).
+pub fn delete_item(state: &AppState, id_hex: &str) -> Result<(), ApiError> {
+    let (session, mut ctx) = open_vault(state)?;
+    let id_arr: [u8; 16] = hex_decode(id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::NoItem)?;
+    if !session.items.iter().any(|i| *i.id() == id_arr) {
+        return Err(ApiError::NoItem);
+    }
+    commit_op(state, &mut ctx, &session, OpKind::Delete, id_arr, &[])?;
+    Ok(())
+}
+
+/// `generate_password`: a fresh password from core's generator. Returned like
+/// a reveal — the caller must clear it when done.
+pub fn generate_password(length: usize, symbols: bool) -> Result<Zeroizing<String>, ApiError> {
+    let options = studge_core::generate::PasswordOptions {
+        length: length.clamp(8, 128),
+        lowercase: true,
+        uppercase: true,
+        digits: true,
+        symbols,
+        exclude_ambiguous: true,
+    };
+    studge_core::generate::generate_password(&options).map_err(|_| ApiError::Internal)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportReportView {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// `import_items`: parse an export file (format: csv|bitwarden|1password|
+/// chrome|dashlane|proton|apple) supplied as text by the frontend (the
+/// webview has no fs permission), and commit one Create op per parsed item.
+/// Untrusted input is parsed by core's strict importers only.
+pub fn import_items(
+    state: &AppState,
+    format: &str,
+    content: &str,
+) -> Result<ImportReportView, ApiError> {
+    let (session, mut ctx) = open_vault(state)?;
+    let outcome = match format {
+        "csv" => {
+            let mapping = studge_core::import::generic::ColumnMapping {
+                title: Some(0),
+                username: Some(1),
+                password: Some(2),
+                url: Some(3),
+                notes: Some(4),
+                totp: None,
+            };
+            studge_core::import::generic::import(content, &mapping)
+        }
+        "bitwarden" => studge_core::import::bitwarden::import_json(content.as_bytes()),
+        "bitwarden-csv" => studge_core::import::bitwarden::import_csv(content),
+        "1password" => studge_core::import::onepassword::import(content.as_bytes()),
+        "chrome" => studge_core::import::chrome::import(content),
+        "dashlane" => studge_core::import::dashlane::import(content),
+        "proton" => studge_core::import::proton::import(content.as_bytes()),
+        "apple" => studge_core::import::apple::import(content),
+        _ => return Err(ApiError::Internal),
+    }
+    .map_err(|_| ApiError::Internal)?;
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let mut imported = 0usize;
+    for parsed in &outcome.items {
+        let item_id: [u8; 16] =
+            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+        let item = parsed
+            .clone()
+            .into_item(ctx.vault_id, item_id, &now)
+            .map_err(|_| ApiError::Internal)?;
+        let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
+        commit_op(state, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+        imported += 1;
+    }
+    Ok(ImportReportView {
+        imported,
+        skipped: outcome.report.skipped_count(),
+    })
+}
+
+/// `list_devices`: devices certified on this account (secret-free).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceView {
+    pub id: String,
+    pub created_at: String,
+    pub revoked: bool,
+    pub current: bool,
+}
+
+pub fn list_devices(state: &AppState) -> Result<Vec<DeviceView>, ApiError> {
+    let (session, _ctx) = open_vault(state)?;
+    let cfg = read_config(&state.home)?;
+    let current_hex = cfg.get("device_id").and_then(|v| v.as_str()).unwrap_or("");
+    let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let bundle = store
+        .get_bundle(&aid)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let account_key = AccountKey::from_bytes(session.account_key_bytes());
+    let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
+        .map_err(|_| ApiError::Internal)?;
+    Ok(devices
+        .certificates()
+        .iter()
+        .map(|cert| DeviceView {
+            id: hex(cert.device_id()),
+            created_at: cert.created_at().as_str().to_string(),
+            revoked: devices.revoked_at(cert.device_id()).is_some(),
+            current: hex(cert.device_id()) == current_hex,
+        })
+        .collect())
+}
+
+/// `totp_code`: current TOTP code for an item, computed in Rust (the secret
+/// never crosses IPC). Returned like a reveal.
+pub fn totp_code(state: &AppState, id_hex: &str) -> Result<Option<Zeroizing<String>>, ApiError> {
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    let id_arr: [u8; 16] = hex_decode(id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::NoItem)?;
+    let item = session
+        .items
+        .iter()
+        .find(|i| *i.id() == id_arr)
+        .ok_or(ApiError::NoItem)?;
+    let Some(uri) = item.field("totp") else {
+        return Ok(None);
+    };
+    let totp = studge_core::totp::TotpConfig::from_field(uri).map_err(|_| ApiError::NoField)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ApiError::Internal)?
+        .as_secs();
+    let code = totp.code_at(now).map_err(|_| ApiError::Internal)?;
+    Ok(Some(code))
+}
+
+/// App settings persisted in config.json (never secret).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Settings {
+    pub auto_lock_minutes: u32,
+    pub clipboard_seconds: u32,
+    pub theme: String,
+    pub language: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_lock_minutes: 10,
+            clipboard_seconds: 30,
+            theme: "system".to_string(),
+            language: "en".to_string(),
+        }
+    }
+}
+
+pub fn get_settings(state: &AppState) -> Settings {
+    let cfg = read_config(&state.home).unwrap_or(serde_json::json!({}));
+    let get = |key: &str| cfg.get(key).and_then(|v| v.as_str()).map(String::from);
+    let num = |key: &str, default: u32| {
+        cfg.get(key)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(default)
+    };
+    let mut s = Settings::default();
+    if let Some(v) = get("theme") {
+        s.theme = v;
+    }
+    if let Some(v) = get("language") {
+        s.language = v;
+    }
+    s.auto_lock_minutes = num("auto_lock_minutes", s.auto_lock_minutes);
+    s.clipboard_seconds = num("clipboard_seconds", s.clipboard_seconds);
+    s
+}
+
+pub fn set_settings(state: &AppState, settings: Settings) -> Result<Settings, ApiError> {
+    let mut cfg = read_config(&state.home)?;
+    for (key, value) in [
+        (
+            "auto_lock_minutes",
+            serde_json::json!(settings.auto_lock_minutes),
+        ),
+        (
+            "clipboard_seconds",
+            serde_json::json!(settings.clipboard_seconds),
+        ),
+        ("theme", serde_json::json!(settings.theme)),
+        ("language", serde_json::json!(settings.language)),
+    ] {
+        cfg[key] = value;
+    }
+    write_config(&state.home, &cfg)?;
+    Ok(settings)
 }
