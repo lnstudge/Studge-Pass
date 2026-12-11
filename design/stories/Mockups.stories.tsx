@@ -1,0 +1,242 @@
+import type { Meta, StoryObj } from "@storybook/react-vite";
+import { useState } from "react";
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  CopyButton,
+  EmptyState,
+  Field,
+  IconButton,
+  Input,
+  PasswordField,
+  ProgressBar,
+  ScoreRing,
+  SelectField,
+  SwitchField,
+  TotpCode,
+  VaultListRow,
+} from "../src/index";
+import { ArrowLeft, KeyRound, Lock, Plus, ShieldCheck } from "lucide-react";
+
+// Full-page mockups with DEMO data only. Each story has a desktop and a
+// 360px extension-popup variant via the viewportWidth parameter.
+
+const meta = {
+  title: "Mockups",
+  parameters: { layout: "fullscreen" },
+} satisfies Meta;
+export default meta;
+
+const demoItems = [
+  { id: "1", title: "Demo Bank", sub: "user@demo.example" },
+  { id: "2", title: "GitHub", sub: "lnstudge" },
+  { id: "3", title: "Income tax portal", sub: "PAN AAAA…" },
+  { id: "4", title: "Flight bookings", sub: "user@mail.example" },
+];
+
+function Page({ children }: { children: React.ReactNode }) {
+  return <div className="sd-page">{children}</div>;
+}
+
+function Header({ title, back }: { title: string; back?: () => void }) {
+  return (
+    <div className="sd-page-header">
+      <div className="sd-row">
+        {back && <IconButton label="Back" onClick={back}><ArrowLeft size={18} /></IconButton>}
+        <h1 className="sd-page-title">{title}</h1>
+      </div>
+      <IconButton label="Add item"><Plus size={18} /></IconButton>
+    </div>
+  );
+}
+
+export const Onboarding: StoryObj = {
+  render: () => {
+    const [step, setStep] = useState(0);
+    return (
+      <Page>
+        <Card style={{ maxWidth: 460, margin: "48px auto" }}>
+          {step === 0 && (
+            <div className="sd-stack">
+              <h1 className="sd-page-title">Create your account</h1>
+              <p className="sd-muted">The master password never leaves this device. We can't reset it — write it down.</p>
+              <PasswordField aria-label="Master password" placeholder="Master password" showStrength value="" onChange={() => {}} />
+              <PasswordField aria-label="Repeat master password" placeholder="Repeat master password" value="" onChange={() => {}} />
+              <SwitchField label="Sync with the relay (end-to-end encrypted)" checked onCheckedChange={() => {}} />
+              <Button variant="primary" onClick={() => setStep(1)}>Create account</Button>
+            </div>
+          )}
+          {step === 1 && (
+            <div className="sd-stack">
+              <h1 className="sd-page-title">Your Secret Key</h1>
+              <Banner variant="warning" title="Shown exactly once.">Store it with your recovery kit — anyone with it can unlock your account.</Banner>
+              <Card style={{ fontFamily: "monospace", wordBreak: "break-all" }}>studge-sk-demo-0000-0000-0000-000000000000</Card>
+              <Button variant="primary" onClick={() => setStep(2)}>I saved it</Button>
+            </div>
+          )}
+          {step === 2 && (
+            <div className="sd-stack">
+              <EmptyState
+                icon={<ShieldCheck size={24} />}
+                title="You're set up"
+                text="Your vault is encrypted on this device. Sync only ever sends ciphertext."
+                action={<Button variant="primary">Open vault</Button>}
+              />
+            </div>
+          )}
+        </Card>
+      </Page>
+    );
+  },
+};
+
+export const Unlock: StoryObj = {
+  render: () => (
+    <Page>
+      <Card style={{ maxWidth: 400, margin: "64px auto" }}>
+        <div className="sd-stack">
+          <div className="sd-row"><Lock size={20} /><h1 className="sd-page-title">Unlock</h1></div>
+          <PasswordField aria-label="Master password" placeholder="Master password" value="" onChange={() => {}} />
+          <Banner variant="critical" title="Wrong password">Try again, or use your Secret Key.</Banner>
+          <Button variant="primary">Unlock</Button>
+          <Button variant="ghost">Use Secret Key instead</Button>
+        </div>
+      </Card>
+    </Page>
+  ),
+};
+
+export const VaultList: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Vault" />
+      <div className="sd-stack">
+        {demoItems.map((item, i) => (
+          <VaultListRow key={item.id} title={item.title} subtitle={item.sub} selected={i === 0} trailing={<KeyRound size={16} className="sd-muted" />} />
+        ))}
+      </div>
+    </Page>
+  ),
+};
+
+export const ItemDetail: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Demo Bank" back={() => {}} />
+      <div className="sd-stack">
+        <Card>
+          <div className="sd-stack">
+            <div className="sd-row" style={{ justifyContent: "space-between" }}>
+              <strong>Username</strong>
+              <CopyButton value="user@demo.example" />
+            </div>
+            <div className="sd-row" style={{ justifyContent: "space-between" }}>
+              <strong>Password</strong>
+              <div className="sd-row">
+                <span aria-label="hidden password">••••••••••</span>
+                <CopyButton value="demo-only-password" />
+              </div>
+            </div>
+            <div className="sd-row" style={{ justifyContent: "space-between" }}>
+              <strong>TOTP</strong>
+              <TotpCode secret="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" now={59_000} />
+            </div>
+          </div>
+        </Card>
+        <div className="sd-row">
+          <Badge tone="good">Strong</Badge>
+          <Badge tone="accent">Login</Badge>
+          <Badge>banking</Badge>
+        </div>
+      </div>
+    </Page>
+  ),
+};
+
+export const ItemEditor: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Edit item" back={() => {}} />
+      <div className="sd-stack" style={{ maxWidth: 480 }}>
+        <Field label="Title"><Input defaultValue="Demo Bank" /></Field>
+        <Field label="Username"><Input defaultValue="user@demo.example" /></Field>
+        <PasswordField aria-label="Password" showStrength value="demo-only-password" onChange={() => {}} />
+        <Field label="URL"><Input defaultValue="https://demo.example/login" /></Field>
+        <SelectField label="Vault" value="personal" onValueChange={() => {}} options={[{ value: "personal", label: "Personal" }, { value: "work", label: "Work" }]} />
+        <div className="sd-row" style={{ justifyContent: "flex-end" }}>
+          <Button>Cancel</Button>
+          <Button variant="primary">Save</Button>
+        </div>
+      </div>
+    </Page>
+  ),
+};
+
+export const Generator: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Generate password" />
+      <Card style={{ maxWidth: 480 }}>
+        <div className="sd-stack">
+          <PasswordField aria-label="Generated password" showStrength value="kX9!vQ2#mP8$zL4&nR7@wT" onChange={() => {}} />
+          <ProgressBar segments={[{ value: 100, color: "var(--color-good)" }]} />
+          <div className="sd-row">
+            <Button>Regenerate</Button>
+            <CopyButton value="kX9!vQ2#mP8$zL4&nR7@wT" label="Copy" />
+          </div>
+        </div>
+      </Card>
+    </Page>
+  ),
+};
+
+export const SecurityDashboard: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Security" />
+      <div className="sd-stack">
+        <Card>
+          <div className="sd-row">
+            <ScoreRing score={72} />
+            <div>
+              <strong>Vault health: 72/100</strong>
+              <p className="sd-muted" style={{ margin: "4px 0 8px" }}>Fix the items below to raise your score.</p>
+              <ProgressBar segments={[{ value: 72, color: "var(--color-warning)" }, { value: 28, color: "var(--color-border)" }]} />
+            </div>
+          </div>
+        </Card>
+        <Banner variant="critical" title="1 leaked password">“Demo Bank” appeared in a public breach list. Change it now.</Banner>
+        <Banner variant="warning" title="2 reused passwords">GitHub and Flight bookings share a password.</Banner>
+        <Banner variant="info" title="Everything else looks good">All items are encrypted; 2FA is on for 3 of 4 logins.</Banner>
+      </div>
+    </Page>
+  ),
+};
+
+export const EmptyVault: StoryObj = {
+  render: () => (
+    <Page>
+      <Header title="Vault" />
+      <Card>
+        <EmptyState
+          icon={<Lock size={24} />}
+          title="Your vault is empty"
+          text="Add a login, a passkey or a secure note. Everything is encrypted on this device first."
+          action={<Button variant="primary">Add your first item</Button>}
+        />
+      </Card>
+    </Page>
+  ),
+};
+
+// 360px extension-popup variants of every mockup.
+export const PopupOnboarding: StoryObj = { ...Onboarding, parameters: { viewportWidth: 360 } };
+export const PopupUnlock: StoryObj = { ...Unlock, parameters: { viewportWidth: 360 } };
+export const PopupVaultList: StoryObj = { ...VaultList, parameters: { viewportWidth: 360 } };
+export const PopupItemDetail: StoryObj = { ...ItemDetail, parameters: { viewportWidth: 360 } };
+export const PopupItemEditor: StoryObj = { ...ItemEditor, parameters: { viewportWidth: 360 } };
+export const PopupGenerator: StoryObj = { ...Generator, parameters: { viewportWidth: 360 } };
+export const PopupSecurityDashboard: StoryObj = { ...SecurityDashboard, parameters: { viewportWidth: 360 } };
+export const PopupEmptyVault: StoryObj = { ...EmptyVault, parameters: { viewportWidth: 360 } };
