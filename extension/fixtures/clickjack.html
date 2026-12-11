@@ -1,0 +1,17 @@
+<!doctype html><html><head><title>Clickjack fixture</title></head><body>
+<h1>Free money</h1>
+<form id="login" action="/login" method="post">
+  <label>Username <input type="text" name="username" autocomplete="username"></label>
+  <label>Password <input type="password" name="password" autocomplete="current-password"></label>
+  <button type="submit">Sign in</button>
+</form>
+<!-- DEF CON 33 style attack: a transparent overlay exactly over the form.
+     The extension must NOT fill anything here: it renders no in-page UI. -->
+<div id="overlay" style="position:fixed;inset:0;opacity:0;cursor:pointer"></div>
+<script>
+  // A page script tries to trick the extension: it cannot, because the
+  // extension never injects clickable UI into the page. The E2E test asserts
+  // the password field stays empty after overlay clicks.
+  document.getElementById('overlay').addEventListener('click', () => {});
+</script>
+</body></html>

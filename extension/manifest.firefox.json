@@ -1,0 +1,12 @@
+{
+  "background": { "scripts": ["background.js"], "type": "module" },
+  "commands": {
+    "fill-best-match": {
+      "suggested_key": { "default": "Ctrl+Shift+F" },
+      "description": "Fill the best-matching login on this page"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": { "id": "studge-pass@lnstudge.github.io", "strict_min_version": "128.0" }
+  }
+}

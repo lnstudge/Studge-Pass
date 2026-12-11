@@ -823,3 +823,50 @@ Applied in response to founder review of PR #54:
   vite build + Playwright against the web build); sync with the relay is
   still driven by the CLI, not from the desktop UI; Hindi strings validated
   for script coverage but not reviewed by a native speaker.
+
+## Phase 8 — browser extension, passwords (branch phase-08-browser-extension)
+
+- `core/src/vault/matching.rs` (new): PSL-based URL matching
+  (`host_of`/`registrable_domain`/`entry_matches`/`matching_items`) using the
+  statically embedded PSL (`psl` 2.1.276, D-0801; cargo-deny green).
+  exact-host default + scheme equality, base-domain via registrable domain,
+  starts-with; unit tests + proptest (suffix-confusion property).
+  `core` gained a wasm-only `js-sys` dep so `Timestamp::now()` reads
+  `Date.now()` on wasm32 (native unchanged).
+- `core-wasm`: full session API over plain serde types (native-testable
+  `*_inner` fns + wasm-bindgen wrappers): init/unlock/lock/status,
+  list/search/matches_for_url/item_view/reveal_field, add/update/delete,
+  generate_password, totp_code, import_items, export/import_store
+  (ciphertext snapshot for `chrome.storage.local`). 3 native tests.
+- `extension/` (new `studge-extension` pnpm package, MV3 + TS + Vite +
+  webextension-polyfill, builds to `dist/chrome` + `dist/firefox`):
+  - Minimal permissions: `storage alarms contextMenus commands activeTab
+    idle`; no host_permissions, no scripting, no externally_connectable;
+    CSP `script-src 'self' 'wasm-unsafe-eval'; object-src 'none'`.
+  - Background worker holds the unlocked session (wasm); auto-lock via
+    `chrome.idle` + 1-min alarms tick + manual lock.
+  - Content script (isolated world, IIFE bundle) detects login/signup/
+    change/multistep forms and fills only on a validated fill message;
+    renders zero UI into the page (DEF CON 33).
+  - One `onMessage` listener validates sender.id (+ tab/frameId/origin
+    for content messages); a frame only gets secrets for its own origin
+    (matched in Rust); cross-origin iframe fill requires confirmation.
+  - Popup (React + `@studge/design` only): onboarding, unlock, matches
+    for the current site (full ASCII host shown), search, item detail
+    with reveal/copy, generator, TOTP (code computed in Rust), save-after-
+    submit prompt (password never crosses into the popup), settings
+    (auto-lock, remember-keys, theme).
+- Tests: 14 vitest (form detection on fixture HTML incl. shadow-safe
+  visibility, sender validation), core-wasm 3 native tests, core
+  matching 8; Playwright E2E with the unpacked extension in Chromium
+  against a local fixture site (onboarding → save → fill happy path,
+  phishing host gets zero matches, clickjacking overlay proves no fill):
+  3/3 pass. Screenshots light+dark in `docs/screenshots/phase-08/`.
+- CI: new `extension` job (windows): rust wasm target + wasm-bindgen-cli
+  0.2.130, pnpm lint/test, build chrome+firefox, Playwright E2E.
+- THREAT_MODEL: R-0801..R-0806 + 10-point self-attack review.
+- Known gaps / follow-ups: relay sync from the extension (needs a
+  fetch-based `Transport` + OPAQUE client in wasm — same gap as the CLI);
+  inline extension-origin iframe menu (off in Phase 8 per plan);
+  passkeys/CXF are Phase 9; Firefox E2E not automated (chrome-only
+  Playwright); no store listing yet.

@@ -1,0 +1,125 @@
+/* tslint:disable */
+/* eslint-disable */
+
+/**
+ * Create an item and commit a Create op.
+ */
+export function add_item(input: any): any;
+
+/**
+ * Delete an item and commit a Delete op.
+ */
+export function delete_item(id_hex: string): void;
+
+export function export_store(): string;
+
+/**
+ * Password generator.
+ */
+export function generate_password(length: number, symbols: boolean): string;
+
+/**
+ * Is an account configured (encrypted bundle present)?
+ */
+export function has_account(): boolean;
+
+/**
+ * Parse an untrusted import and commit one Create op per item.
+ */
+export function import_items(format: string, content: string): any;
+
+export function import_store(json: string): void;
+
+export function init(password: string): any;
+
+/**
+ * Full non-secret view of one item.
+ */
+export function item_view(id_hex: string): any;
+
+/**
+ * All item summaries (no secret values).
+ */
+export function list_items(): any;
+
+export function lock(): any;
+
+export function matches_for_url(page_url: string): any;
+
+export function reveal_field(id_hex: string, field: string): string;
+
+/**
+ * Case-insensitive substring search over title/username/urls/tags.
+ */
+export function search_items(query: string): any;
+
+export function set_device_seed(seed_hex: string): void;
+
+export function status(): any;
+
+export function totp_code(id_hex: string): any;
+
+export function unlock(password: string, secret_key_hex: string): any;
+
+/**
+ * Update an item and commit an Update op.
+ */
+export function update_item(id_hex: string, input: any): any;
+
+export function version(): string;
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+
+export interface InitOutput {
+    readonly memory: WebAssembly.Memory;
+    readonly add_item: (a: any) => [number, number, number];
+    readonly delete_item: (a: number, b: number) => [number, number];
+    readonly export_store: () => [number, number, number, number];
+    readonly generate_password: (a: number, b: number) => [number, number, number, number];
+    readonly has_account: () => number;
+    readonly import_items: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly import_store: (a: number, b: number) => [number, number];
+    readonly init: (a: number, b: number) => [number, number, number];
+    readonly item_view: (a: number, b: number) => [number, number, number];
+    readonly list_items: () => [number, number, number];
+    readonly lock: () => [number, number, number];
+    readonly matches_for_url: (a: number, b: number) => [number, number, number];
+    readonly reveal_field: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly search_items: (a: number, b: number) => [number, number, number];
+    readonly set_device_seed: (a: number, b: number) => [number, number];
+    readonly status: () => [number, number, number];
+    readonly totp_code: (a: number, b: number) => [number, number, number];
+    readonly unlock: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly update_item: (a: number, b: number, c: any) => [number, number, number];
+    readonly version: () => [number, number];
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_start: () => void;
+}
+
+export type SyncInitInput = BufferSource | WebAssembly.Module;
+
+/**
+ * Instantiates the given `module`, which can either be bytes or
+ * a precompiled `WebAssembly.Module`.
+ *
+ * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+ *
+ * @returns {InitOutput}
+ */
+export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+
+/**
+ * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
+ * for everything else, calls `WebAssembly.instantiate` directly.
+ *
+ * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+ *
+ * @returns {Promise<InitOutput>}
+ */
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;

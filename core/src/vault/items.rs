@@ -173,6 +173,15 @@ pub struct UrlEntry {
 }
 
 impl UrlEntry {
+    /// A validated URL entry (used by importers and the wasm bindings).
+    pub fn new(url: &str, match_rule: UrlMatch) -> CoreResult<Self> {
+        validate_url(url)?;
+        Ok(Self {
+            url: Zeroizing::new(url.to_string()),
+            match_rule,
+        })
+    }
+
     /// The URL text.
     pub fn url(&self) -> &str {
         &self.url

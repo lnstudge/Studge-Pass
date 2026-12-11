@@ -1,35 +1,44 @@
 {
   "phase": {
-    "id": "7",
-    "name": "Desktop vault flows",
-    "branch": "phase-07-desktop-flows",
+    "id": "8",
+    "name": "Browser extension (passwords)",
+    "branch": "phase-08-browser-extension",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "Rust API: 18 commands, device seed in keyring, op-log writes",
+      "title": "core: PSL url matching + wasm clock",
       "state": "done",
-      "summary": "api.rs/commands.rs/keystore.rs + 5 flow tests (9/9 with test-keystore). Commit 7175ae3.",
-      "commit_sha": "7175ae3"
+      "summary": "core/src/vault/matching.rs + psl crate (D-0801), js-sys wasm clock; 8 tests + proptest.",
+      "commit_sha": null
     },
     {
       "n": 2,
-      "title": "React screens: list/search, detail, editor, generator, import, devices, settings, i18n en+hi",
+      "title": "core-wasm session API",
       "state": "done",
-      "summary": "desktop/src screens + lib/api.ts + lib/state.ts + i18n; 9 vitest pass; desktop Playwright smoke 2/2."
+      "summary": "init/unlock/lock/crud/generate/totp/import/export_store; 3 native tests.",
+      "commit_sha": null
     },
     {
       "n": 3,
-      "title": "Design flows mockups + screenshots",
+      "title": "extension package: manifest, SW, content script, popup",
       "state": "done",
-      "summary": "8 flow stories x light/dark, axe zero serious/critical, 16 screenshots in docs/screenshots/phase-07/."
+      "summary": "MV3 chrome+firefox builds, sender validation, no in-page UI, auto-lock.",
+      "commit_sha": null
     },
     {
       "n": 4,
+      "title": "tests + E2E + screenshots",
+      "state": "done",
+      "summary": "14 vitest, 3 Playwright E2E (save/fill, phishing, clickjack), 4 screenshots in docs/screenshots/phase-08/.",
+      "commit_sha": null
+    },
+    {
+      "n": 5,
       "title": "CI + docs",
       "state": "in_progress",
-      "summary": "ci.yml desktop playwright smoke on windows; THREAT_MODEL R-0711..R-0715 + self-attack; PROGRESS Phase 7 entry."
+      "summary": "extension CI job (windows), THREAT_MODEL R-0801..R-0806 + self-attack, PROGRESS, README."
     }
   ],
   "checks": {
@@ -54,28 +63,28 @@
   ],
   "risks": [
     {
-      "id": "R-0711",
+      "id": "R-0801",
       "sev": "high",
       "status": "Mitigated",
-      "note": "Isolation allowlist = exactly 18 app commands."
+      "note": "All messages validated on sender.id/tab/frameId/origin."
     },
     {
-      "id": "R-0712",
+      "id": "R-0802",
       "sev": "high",
       "status": "Mitigated",
-      "note": "Import parsed in Rust core; no fs permission in webview."
+      "note": "PSL origin matching in Rust; E2E phishing test."
     },
     {
-      "id": "R-0713",
-      "sev": "medium",
+      "id": "R-0804",
+      "sev": "high",
       "status": "Mitigated",
-      "note": "TOTP computed in Rust; only the code crosses IPC."
+      "note": "No in-page UI; secrets only to validated own-origin frames."
     }
   ],
   "links": [
     {
-      "label": "Phase 7 branch",
-      "url": "https://github.com/lnstudge/Studge-Pass/tree/phase-07-desktop-flows"
+      "label": "Phase 8 branch",
+      "url": "https://github.com/lnstudge/Studge-Pass/tree/phase-08-browser-extension"
     }
   ]
 }

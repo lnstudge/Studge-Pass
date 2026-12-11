@@ -1,0 +1,7 @@
+dist/
+src/wasm/*.js
+src/wasm/*.wasm
+src/wasm/*.wasm.d.ts
+
+test-results/
+playwright-report/

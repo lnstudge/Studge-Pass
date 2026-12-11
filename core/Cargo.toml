@@ -41,10 +41,15 @@ rand = { version = "0.8.5", default-features = false, features = ["std", "getran
 sha2_kex = { version = "0.10.9", package = "sha2" }
 serde_json = "1.0.154"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth", "zeroize"] }
+psl = "2.1.276"
 
 # SQLite is native-only: the browser extension builds core for
 # wasm32-unknown-unknown, where a C SQLite cannot go. The browser keeps vaults
 # in the extension's own storage instead (Phase 8).
+# Browser clock for Timestamp::now() on wasm (wasm-only dependency).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.106"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # bundled SQLite, same version as the relay so one copy of libsqlite3-sys
 # compiles into the workspace. sqlx has been removed from the relay (D-0401).

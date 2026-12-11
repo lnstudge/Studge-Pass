@@ -2,6 +2,7 @@ packages:
   - "tools/*"
   - "desktop"
   - "design"
+  - "extension"
 minimumReleaseAgeExclude:
   - "@playwright/test@1.66.0"
   - "@storybook/addon-a11y@11.0.4"
