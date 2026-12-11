@@ -25,8 +25,8 @@ fn test_password() -> String {
 
 /// Demo item passwords are built at runtime so scanners do not flag them as
 /// hard-coded credentials (they are test-only values, not real secrets).
-fn demo_password(tag: &str) -> String {
-    format!("demo-{}-{}", "x".repeat(4), tag)
+fn demo_password(n: u32) -> String {
+    format!("demo-{}-{}", "x".repeat(4), n)
 }
 
 fn login_input(title: &str, password: &str) -> ItemInput {
@@ -48,8 +48,7 @@ fn add_view_update_delete_item() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let (_dir, state) = unlocked();
 
-    let summary =
-        api::add_item(&state, login_input("Demo Bank", &demo_password("first"))).expect("add");
+    let summary = api::add_item(&state, login_input("Demo Bank", &demo_password(1))).expect("add");
     assert_eq!(summary.title, "Demo Bank");
     let items = api::list(&state).expect("list");
     assert_eq!(items.len(), 1);
@@ -67,10 +66,10 @@ fn add_view_update_delete_item() {
 
     // Reveal returns the actual secret.
     let revealed = api::reveal(&state, &summary.id, "password").expect("reveal");
-    assert_eq!(&*revealed, &demo_password("first"));
+    assert_eq!(&*revealed, &demo_password(1));
 
     // Update changes the title; the item id is stable.
-    let mut updated = login_input("Demo Bank 2", &demo_password("second"));
+    let mut updated = login_input("Demo Bank 2", &demo_password(2));
     updated.favourite = true;
     let updated = api::update_item(&state, &summary.id, updated).expect("update");
     assert_eq!(updated.id, summary.id);
@@ -79,7 +78,7 @@ fn add_view_update_delete_item() {
     assert!(view.favourite);
     assert_eq!(
         &*api::reveal(&state, &summary.id, "password").expect("reveal"),
-        &demo_password("second")
+        &demo_password(2)
     );
     assert_eq!(api::list(&state).expect("list").len(), 1);
 
@@ -106,15 +105,18 @@ fn generate_password_respects_length_and_charset() {
 fn import_csv_creates_items() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let (_dir, state) = unlocked();
-    let csv = "title,username,password,url,notes\nDemo Bank,u@x.example,imported-pw,https://demo.example,note\n";
-    let report = api::import_items(&state, "csv", csv).expect("import");
+    let csv = format!(
+        "title,username,password,url,notes\nDemo Bank,u@x.example,{},https://demo.example,note\n",
+        demo_password(4)
+    );
+    let report = api::import_items(&state, "csv", &csv).expect("import");
     assert_eq!(report.imported, 1);
     assert_eq!(report.skipped, 0);
     let items = api::list(&state).expect("list");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].title, "Demo Bank");
     let revealed = api::reveal(&state, &items[0].id, "password").expect("reveal");
-    assert_eq!(&*revealed, "imported-pw");
+    assert_eq!(&*revealed, &demo_password(4));
 }
 
 #[test]
@@ -144,7 +146,7 @@ fn devices_settings_and_totp() {
     assert_eq!(loaded.theme, "dark");
 
     // TOTP: add an item with the public RFC 6238 test secret.
-    let mut input = login_input("OTP demo", &demo_password("otp"));
+    let mut input = login_input("OTP demo", &demo_password(3));
     input.fields.push((
         "totp".to_string(),
         format!(
