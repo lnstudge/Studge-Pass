@@ -235,9 +235,15 @@ importers:
 
   desktop:
     dependencies:
+      '@studge/design':
+        specifier: workspace:*
+        version: link:../design
       '@tauri-apps/api':
         specifier: 2.9.1
         version: 2.9.1
+      lucide-react:
+        specifier: 1.89.0
+        version: 1.89.0(@types/react@19.2.7)(react@19.2.3)
       react:
         specifier: 19.2.3
         version: 19.2.3

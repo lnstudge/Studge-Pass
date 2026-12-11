@@ -1,3 +1,5 @@
+import { EmptyState, ProgressBar, VaultListRow, Banner } from "@studge/design";
+import { KeyRound, Lock } from "lucide-react";
 import type { ItemSummary } from "../lib/api";
 
 export function VaultList({
@@ -14,56 +16,30 @@ export function VaultList({
   clipboardTotal: number;
 }) {
   return (
-    <section aria-label="Vault">
+    <section aria-label="Vault" className="sd-stack">
       {clipboardSecondsLeft !== null && clipboardField && (
-        <p role="status">
-          Copied {clipboardField} — clipboard clears in {clipboardSecondsLeft}s
-          <progress value={clipboardSecondsLeft} max={clipboardTotal} aria-label="clipboard countdown" />
-        </p>
+        <Banner variant="info" title={`Copied ${clipboardField} — clipboard clears in ${clipboardSecondsLeft}s`}>
+          <ProgressBar segments={[{ value: clipboardSecondsLeft, color: "var(--color-accent)" }, { value: clipboardTotal - clipboardSecondsLeft, color: "var(--color-border)" }]} />
+        </Banner>
       )}
       {items.length === 0 ? (
-        <p className="muted">No items yet. Add one from the CLI or an import.</p>
+        <EmptyState
+          icon={<Lock size={24} />}
+          title="No items yet"
+          text="Add one from the CLI or an import. It is encrypted on this device before it syncs anywhere."
+        />
       ) : (
-        <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+        <div className="sd-stack">
           {items.map((item) => (
-            <li key={item.id}>
-              <button
-                onClick={() => onSelect(item.id)}
-                style={{
-                  display: "flex",
-                  width: "100%",
-                  alignItems: "center",
-                  gap: "var(--sp-3)",
-                  marginBottom: "var(--sp-2)",
-                  padding: "var(--sp-3) var(--sp-4)",
-                  textAlign: "left",
-                }}
-              >
-                <span
-                  aria-hidden
-                  style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: 8,
-                    background: "var(--accent)",
-                    color: "var(--accent-fg)",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    fontSize: 14,
-                  }}
-                >
-                  {(item.title[0] ?? "?").toUpperCase()}
-                </span>
-                <span>
-                  <strong>{item.title}</strong>
-                  <br />
-                  <span className="muted">{item.kind}</span>
-                </span>
-              </button>
-            </li>
+            <VaultListRow
+              key={item.id}
+              title={item.title}
+              subtitle={item.kind}
+              onClick={() => onSelect(item.id)}
+              trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />}
+            />
           ))}
-        </ul>
+        </div>
       )}
     </section>
   );

@@ -28,7 +28,7 @@ export function Banner({
 }: {
   variant?: "info" | "good" | "warning" | "critical";
   title?: string;
-  children: ReactNode;
+  children?: ReactNode;
   className?: string;
 }) {
   const Icon = variant === "critical" ? XCircle : variant === "warning" ? AlertTriangle : variant === "good" ? CheckCircle2 : Info;

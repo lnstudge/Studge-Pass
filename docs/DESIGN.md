@@ -60,3 +60,24 @@ primary (trust, depth), warm teal-biased neutrals, clear semantic colours.
 Motion 150–300 ms ease-out, disabled under `prefers-reduced-motion`. Touch
 targets >= 44 px. Light and dark themes designed separately, WCAG 2.2 AA
 (aiming AAA on body text).
+
+## Self-critique (Phase 6b, against the teardown above)
+
+Five weakest points found when comparing the mockups/screens to this brief,
+and what was done about each:
+
+1. **Brand presence was text-only** — the app header had no logo mark.
+   Fixed: `design/brand/logo.svg` now renders in the app header and Storybook.
+2. **`Banner` required children**, forcing empty wrappers for title-only
+   alerts. Fixed: children are optional; App error and Onboarding errors use
+   title-only critical banners.
+3. **App empty vault has no CTA** — the mockup shows "Add your first item",
+   but the shell has no add-item command yet. Recorded as a follow-up (wire to
+   import/add in the next phase); the empty state text explains why.
+4. **Dark theme follows the OS only** — no in-app light/dark toggle yet.
+   Deliberate for now (system-first, matches Apple Passwords behaviour); a
+   toggle can set `data-theme` later without token changes.
+5. **Revealed secrets do enter the DOM** (`<code>` in ItemDetail) — mitigated
+   by clearing React state on lock and on the 30 s clipboard countdown
+   (vitest `state.test.ts`), reveal/copy being the only plaintext bridges, and
+   the no-raw-HTML source scan; recorded as R-0702/R-0710.

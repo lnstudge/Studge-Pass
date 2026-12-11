@@ -1,4 +1,7 @@
 import { useEffect, useReducer, useState } from "react";
+import { Banner, Button } from "@studge/design";
+import logoUrl from "@studge/design/brand/logo.svg";
+import { Lock } from "lucide-react";
 import * as api from "./lib/api";
 import { initialState, reducer, CLIPBOARD_SECONDS } from "./lib/state";
 import { Onboarding } from "./screens/Onboarding";
@@ -64,20 +67,19 @@ export default function App() {
   };
 
   return (
-    <main style={{ maxWidth: 720, margin: "0 auto", padding: "var(--sp-8) var(--sp-4)" }}>
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h1 style={{ fontSize: 20 }}>Studge Pass</h1>
+    <main className="sd-page">
+      <header className="sd-page-header">
+        <div className="sd-row">
+          <img src={logoUrl} width={28} height={28} alt="" aria-hidden="true" />
+          <h1 className="sd-page-title">Studge Pass</h1>
+        </div>
         {state.unlocked && (
-          <button onClick={doLock} aria-label="Lock vault">
-            Lock
-          </button>
+          <Button size="sm" onClick={doLock}>
+            <Lock size={16} aria-hidden="true" /> Lock
+          </Button>
         )}
       </header>
-      {state.error && (
-        <p role="alert" style={{ color: "var(--danger)" }}>
-          {state.error}
-        </p>
-      )}
+      {state.error && <Banner variant="critical" title={state.error} />}
       {state.screen === "onboarding" && <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />}
       {state.screen === "unlock" && (
         <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />

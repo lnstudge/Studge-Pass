@@ -1,3 +1,5 @@
+import { Button, Card, Field, PasswordField } from "@studge/design";
+
 export function Unlock({
   password,
   setPassword,
@@ -8,25 +10,28 @@ export function Unlock({
   onUnlock: () => void;
 }) {
   return (
-    <section className="card" aria-label="Unlock vault">
-      <h2>Unlock</h2>
-      <p>
-        <input
-          type="password"
-          placeholder="Master password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onUnlock();
-          }}
-          autoComplete="current-password"
-          autoFocus
-        />
-      </p>
-      <button className="primary" onClick={onUnlock}>
-        Unlock
-      </button>
-      <p className="muted">The vault stays unlocked in memory until you lock it or the app closes.</p>
-    </section>
+    <Card aria-label="Unlock vault">
+      <div className="sd-stack">
+        <h2 style={{ margin: 0 }}>Unlock</h2>
+        <Field label="Master password">
+          <PasswordField
+            placeholder="Master password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onUnlock();
+            }}
+            autoComplete="current-password"
+            autoFocus
+          />
+        </Field>
+        <div>
+          <Button variant="primary" onClick={onUnlock}>
+            Unlock
+          </Button>
+        </div>
+        <p className="sd-muted">The vault stays unlocked in memory until you lock it or the app closes.</p>
+      </div>
+    </Card>
   );
 }

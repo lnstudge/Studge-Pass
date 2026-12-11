@@ -7,9 +7,11 @@
   "license": "GPL-3.0-or-later",
   "exports": {
     ".": "./src/index.ts",
+    "./base.css": "./src/styles/base.css",
     "./tokens.css": "./src/styles/tokens.css",
     "./components.css": "./src/styles/components.css",
     "./tokens": "./src/generated/tokens.ts",
+    "./brand/*": "./brand/*",
     "./package.json": "./package.json"
   },
   "scripts": {
