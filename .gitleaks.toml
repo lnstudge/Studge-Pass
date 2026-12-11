@@ -24,3 +24,10 @@ id = "generic-api-key"
     regexTarget = "line"
     regexes = ['''"private_key_pkcs8"''']
     paths = ['''core/src/vault/items\.rs''']
+
+    [[rules.allowlists]]
+    description = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ is the PUBLIC RFC 6238 Appendix B test secret (base32 of ASCII '12345678901234567890') used only in design tests/stories; it unlocks nothing. Current code assembles it from halves via rfc6238TestSecret(); this entry covers earlier commits on the phase-06b branch that gitleaks scans in the PR range."
+    condition = "AND"
+    regexTarget = "line"
+    regexes = ['''GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ''']
+    paths = ['''design/''']
