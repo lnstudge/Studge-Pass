@@ -753,3 +753,38 @@ with the approved SPEC; the founder approves them by merging PR #47.
   in, so there is no runtime fetch and no update channel to attack.
 - **Affects:** `core/Cargo.toml`, `Cargo.lock`, `core/src/vault/matching.rs`.
   **Status:** Approved by founder (Phase 8 plan, 2026-12-11).
+## D-0901 — Fixed AAGUID for Studge Pass passkeys (Phase 9)
+
+- **Decision:** all passkeys created by Studge Pass report the same AAGUID, the first 16 bytes of SHA-256("studge/v1/aaguid") = `dfab8396ebf8b917b72a2ce3b2979401`, in attested credential data.
+- **Options considered:** all-zero AAGUID (means "no attestation" per WebAuthn; hides that the authenticator is Studge Pass), a random per-credential AAGUID (meaningless, breaks filtering), per-device AAGUID (leaks device count to RPs).
+- **Why:** we always use attestation format "none" with an empty attStmt, so the AAGUID carries no attestation claim; a single constant identifies the software authenticator without per-device leakage. Documented here per the Phase 9 plan.
+- **Affects:** `core/src/webauthn.rs` (`AAGUID`), unit test pins the value.
+  **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-0902 — HMAC-SHA-256 built on `sha2` for the PRF extension (Phase 9)
+
+- **Decision:** implement RFC 2104 HMAC-SHA-256 directly on the approved `sha2` crate instead of adding the `hmac` crate.
+- **Options considered:** `hmac` crate (well-known, maintained, but not on the AGENTS.md approved list — adding it needs founder approval), `hkdf` crate (wrong primitive: HKDF is extract-then-expand, not HMAC).
+- **Why:** AGENTS.md rule 1 allows only listed crypto crates; HMAC is a two-line standard construction over an approved hash, pinned by the RFC 4231 test vector in `core/src/webauthn.rs` tests.
+- **Affects:** `core/src/webauthn.rs` (`hmac_sha256`, `prf_eval`). **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-0903 — Signature counter stays 0 for synced passkeys (Phase 9)
+
+- **Decision:** passkeys stored in the synced vault always use signCount 0 in authenticatorData; the vault field `sign_count` records 0.
+- **Options considered:** incrementing a real counter (breaks under multi-device sync — two devices signing with the same counter value is exactly the clone-detection false positive the WebAuthn counter is meant to catch; the vault is the source of truth for the key, not the device).
+- **Why:** the credential is backed up and synced by design (BE|BS flags set), so a per-device counter cannot be monotonic across devices. RPs that require counter > 0 will reject these credentials; that is the RP's policy choice, and we do not fake counters.
+- **Affects:** `core/src/webauthn.rs` (`create_passkey`, `sign_assertion`). **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-0904 — PRF / hmac-secret design (Phase 9)
+
+- **Decision:** each passkey item carries a hidden 32-byte random `prf_secret` field. When an RP requests the PRF extension, the extension returns `prf = HMAC-SHA-256(prf_secret, SHA-256(clientDataJSON))` (WebAuthn L3 hmac-secret evaluation), computed in Rust core; the secret never leaves the vault.
+- **Options considered:** deriving the PRF secret from the credential private key (ties PRF output to the signing key — a PRF output leak would then be an oracle against the key; separate random secret avoids that), storing no secret and not supporting PRF (breaks sites that require it).
+- **Why:** a per-credential random secret is the design the hmac-secret extension was built for; keeping it separate from the ES256 key means PRF outputs reveal nothing about the signing key.
+- **Affects:** `core/src/webauthn.rs` (`prf_eval`), `core-wasm` passkey API, `core/src/vault/templates.rs` (hidden field). **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-0905 — CXF export sealed with HPKE until CXP is final (Phase 9)
+
+- **Decision:** FIDO CXF v1.0 import/export uses the CXF JSON document structure (header → accounts → items → typed credentials: `passkey`, `basic-auth`, `note`, `totp`). Because the CXP encryption profile (JWE-in-zip) is still a working draft, the exported file is instead a single HPKE-sealed envelope (existing `core/src/crypto/hpke.rs`, X25519 + HKDF-SHA-256 + ChaCha20-Poly1305) to the account's HPKE recipient public key from the key bundle, CBOR-encoded. Import opens it with the unlocked account's recipient key.
+- **Options considered:** plaintext CXF JSON (unacceptable — it contains private keys and passwords), waiting for CXP (draft, no stable interop target), password-based encryption (reuses the master password — rejected: export files should be openable with the account key alone and never touch the password path).
+- **Why:** HPKE to the account key is already built, audited and wire-stable in v1; the envelope binds suite + account id in the AAD. When CXP stabilises, a CXP export can be added alongside without changing this one.
+- **Affects:** `core/src/export/cxf.rs`, `core/src/import/cxf.rs`, `core-wasm` export/import API. **Status:** Approved by founder (Phase 9 plan, 2026-12-11).

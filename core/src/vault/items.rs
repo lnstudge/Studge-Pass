@@ -876,6 +876,11 @@ fn validate_field_value(kind: ItemKind, name: &str, value: &str) -> CoreResult<(
                 return Err(CoreError::InvalidParameter);
             }
         }
+        (ItemKind::Passkey, "prf_secret") => {
+            if base64url_decode(value)?.len() != 32 {
+                return Err(CoreError::InvalidParameter);
+            }
+        }
         (ItemKind::Passkey, "sign_count") => {
             value
                 .parse::<u32>()

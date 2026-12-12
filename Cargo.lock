@@ -4842,6 +4842,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "p256",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

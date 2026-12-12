@@ -21,5 +21,6 @@ pub mod storage;
 pub mod sync;
 pub mod totp;
 pub mod vault;
+pub mod webauthn;
 
 pub use error::{CoreError, CoreResult};
