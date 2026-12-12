@@ -13,6 +13,8 @@ export function create_passkey(origin_url: string, rp_id: string, user_handle_b6
  */
 export function delete_item(id_hex: string): void;
 
+export function export_cxf(): string;
+
 export function export_store(): string;
 
 /**
@@ -24,6 +26,8 @@ export function generate_password(length: number, symbols: boolean): string;
  * Is an account configured (encrypted bundle present)?
  */
 export function has_account(): boolean;
+
+export function import_cxf(envelope_b64: string): any;
 
 /**
  * Parse an untrusted import and commit one Create op per item.
@@ -83,9 +87,11 @@ export interface InitOutput {
     readonly add_item: (a: any) => [number, number, number];
     readonly create_passkey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => [number, number, number];
     readonly delete_item: (a: number, b: number) => [number, number];
+    readonly export_cxf: () => [number, number, number, number];
     readonly export_store: () => [number, number, number, number];
     readonly generate_password: (a: number, b: number) => [number, number, number, number];
     readonly has_account: () => number;
+    readonly import_cxf: (a: number, b: number) => [number, number, number];
     readonly import_items: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly import_store: (a: number, b: number) => [number, number];
     readonly init: (a: number, b: number) => [number, number, number];

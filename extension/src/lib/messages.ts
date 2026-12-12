@@ -27,6 +27,8 @@ export type Msg =
   | { type: "generate"; length: number; symbols: boolean }
   | { type: "totp"; id: string }
   | { type: "import"; format: string; content: string }
+  | { type: "export-cxf" }
+  | { type: "import-cxf"; envelope: string }
   | { type: "get-settings" }
   | { type: "set-settings"; settings: unknown }
   // Phase 9 passkeys: content script forwards a page's WebAuthn request

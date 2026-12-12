@@ -39,6 +39,7 @@ rand = { version = "0.8.5", default-features = false, features = ["std", "getran
 # The key-exchange hash TripleDh takes (digest 0.10; core's own SHA-256 for
 # HKDF is sha2 0.11, which cannot implement it).
 sha2_kex = { version = "0.10.9", package = "sha2" }
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth", "zeroize"] }
 psl = "2.1.276"

@@ -54,6 +54,12 @@ impl HpkeRecipient {
         Self(StaticSecret::from(secret))
     }
 
+    /// The raw secret bytes. Callers must not log or serialise this; it is
+    /// exposed so a session can hold the recipient key in a Zeroizing wrapper.
+    pub fn to_secret_bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.0.to_bytes()
+    }
+
     /// The public key to hand out.
     pub fn public_bytes(&self) -> [u8; PUBLIC_KEY_BYTES] {
         PublicKey::from(&self.0).to_bytes()
@@ -74,6 +80,12 @@ pub struct SealedKey {
 }
 
 impl SealedKey {
+    /// Builds from raw parts (envelope parsing). The bytes are not validated
+    /// here; AEAD validation happens in [`open_from`].
+    pub fn from_parts(enc: [u8; ENC_BYTES], ciphertext: Vec<u8>) -> Self {
+        Self { enc, ciphertext }
+    }
+
     /// The encapsulated key.
     pub fn enc(&self) -> &[u8; ENC_BYTES] {
         &self.enc

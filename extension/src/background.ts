@@ -717,6 +717,16 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         await persistStore();
         return { type: "import-report", report };
       }
+      case "export-cxf": {
+        const envelope = c.export_cxf() as string;
+        return { type: "cxf-envelope", envelope };
+      }
+      case "import-cxf": {
+        const { envelope } = msg as unknown as { envelope: string };
+        const report = c.import_cxf(envelope);
+        await persistStore();
+        return { type: "import-report", report };
+      }
       case "get-settings":
         settings = await loadSettings();
         return { type: "settings", settings };

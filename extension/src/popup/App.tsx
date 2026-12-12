@@ -530,7 +530,7 @@ function Settings({ onBack }: { onBack: () => void }) {
           { value: "dark", label: "Dark" },
         ]}
       />
-      <div className="sd-row" style={{ gap: 8 }}>
+      <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
         <Button
           variant="primary"
           size="sm"
@@ -541,6 +541,47 @@ function Settings({ onBack }: { onBack: () => void }) {
         >
           Save
         </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={async () => {
+            // CXF export is HPKE-sealed to this account's key (D-0905); the
+            // file is ciphertext only.
+            const res = await call<{ envelope: string }>({ type: "export-cxf" });
+            const blob = new Blob([res.envelope], { type: "application/octet-stream" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "studge-pass-export.cxf";
+            a.click();
+            URL.revokeObjectURL(a.href);
+          }}
+        >
+          Export CXF
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => document.getElementById("cxf-import-input")?.click()}
+        >
+          Import CXF
+        </Button>
+        <input
+          id="cxf-import-input"
+          type="file"
+          accept=".cxf,.txt,application/octet-stream"
+          style={{ display: "none" }}
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            const text = await f.text();
+            const res = await call<{ report: { imported: number; skipped: number } }>({
+              type: "import-cxf",
+              envelope: text.trim(),
+            });
+            onBack();
+            void res;
+          }}
+        />
         <Button size="sm" variant="ghost" onClick={onBack}>
           Back
         </Button>

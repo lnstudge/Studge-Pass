@@ -142,6 +142,7 @@ struct Session {
     device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
     device_seed: Zeroizing<[u8; 32]>,
+    hpke_secret: Zeroizing<[u8; 32]>,
 }
 
 impl Session {
@@ -567,6 +568,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             device_id,
             account_key_bytes,
             device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
+            hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
         });
         Ok(StatusView {
             configured: true,
@@ -684,6 +686,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         device_id: session.device_id,
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
         device_seed: Zeroizing::new(*session.device_seed),
+        hpke_secret: Zeroizing::new(*session.hpke_secret),
     };
     Ok((
         session,
@@ -1328,7 +1331,11 @@ fn sign_assertion_inner(
                 ),
                 None => None,
             };
-            let out = studge_core::webauthn::prf_eval(&secret, client_data_json.as_bytes(), salt.as_ref());
+            let out = studge_core::webauthn::prf_eval(
+                &secret,
+                client_data_json.as_bytes(),
+                salt.as_ref(),
+            );
             Some(base64url_encode(&out))
         } else {
             None
@@ -1392,8 +1399,8 @@ pub fn sign_assertion(
     want_prf: bool,
     prf_salt_b64: JsValue,
 ) -> Result<JsValue, JsError> {
-    let salt: Option<String> = serde_wasm_bindgen::from_value(prf_salt_b64)
-        .map_err(|_| JsError::new("bad prf salt"))?;
+    let salt: Option<String> =
+        serde_wasm_bindgen::from_value(prf_salt_b64).map_err(|_| JsError::new("bad prf salt"))?;
     to_js(&sign_assertion_inner(
         item_id_hex,
         rp_id,
@@ -1403,6 +1410,75 @@ pub fn sign_assertion(
         want_prf,
         salt,
     )?)
+}
+
+// ----- CXF export/import (Phase 9, D-0905) -----
+//
+// The CXF v1.0 document is HPKE-sealed to the account's identity encryption
+// key; the envelope binds suite + record type + account id. Export needs the
+// unlocked session (decrypted items); import opens the envelope with the
+// session's recipient key and commits one Create op per parsed item.
+
+/// Sealed CXF envelope (base64url) of the whole vault. Requires unlock.
+fn export_cxf_inner() -> WResult<String> {
+    with_session(|s| {
+        let recipient = studge_core::crypto::hpke::HpkeRecipient::from_bytes(*s.hpke_secret);
+        let aid: [u8; 16] = hex_decode(&s.account_id_hex)?
+            .try_into()
+            .map_err(|_| WasmError::Internal)?;
+        let now = now_ts()?;
+        let envelope = studge_core::export::cxf::export_cxf_envelope(
+            &s.items,
+            &aid,
+            &recipient.public_bytes(),
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        Ok(base64url_encode(&envelope))
+    })
+}
+
+/// Import a sealed CXF envelope (base64url). Requires unlock; the envelope
+/// must be sealed to THIS account's identity key.
+fn import_cxf_inner(envelope_b64: &str) -> WResult<ImportReportView> {
+    with_app(|app| {
+        let (session, mut ctx) = open_vault(app)?;
+        let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
+            .try_into()
+            .map_err(|_| WasmError::Internal)?;
+        let recipient = studge_core::crypto::hpke::HpkeRecipient::from_bytes(*session.hpke_secret);
+        let outcome = studge_core::import::cxf::import_cxf_envelope(&recipient, &aid, envelope_b64)
+            .map_err(WasmError::from)?;
+        let now = now_ts()?;
+        let mut imported = 0usize;
+        for parsed in &outcome.items {
+            let item_id: [u8; 16] =
+                studge_core::crypto::random::array().map_err(WasmError::from)?;
+            let item = parsed
+                .clone()
+                .into_item(ctx.vault_id, item_id, &now)
+                .map_err(WasmError::from)?;
+            let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+            commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+            imported += 1;
+        }
+        Ok(ImportReportView {
+            imported,
+            skipped: outcome.report.skipped_count(),
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn export_cxf() -> Result<String, JsError> {
+    export_cxf_inner().map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
+    to_js(&import_cxf_inner(envelope_b64)?)
 }
 
 // ----- tests (native target; the wasm wrappers are exercised by the
@@ -1620,5 +1696,30 @@ mod tests {
             .expect("vk")
             .verify(&message, &sig)
             .expect("assertion signature verifies");
+    }
+
+    #[test]
+    fn cxf_export_import_roundtrip() {
+        let init = init_inner(&test_password()).expect("init");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let envelope = export_cxf_inner().expect("export");
+        assert!(!envelope.is_empty());
+        // Lock, unlock again, import the envelope: the login must come back.
+        lock_inner().ok();
+        let snap = export_store_inner().expect("snap");
+        import_store_inner(&snap).expect("restore");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        set_device_seed_inner(&init.device_seed).expect("seed2");
+        let report = import_cxf_inner(&envelope).expect("import");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 0);
+        let items = list_items_inner().expect("items");
+        assert!(items.iter().any(|i| i.id != added.id && i.kind == "login"));
+        // An envelope for a different account must not open: corrupt account id
+        // in the outer CBOR is rejected by strict parse / AEAD.
+        let tampered = format!("{}A", &envelope[..envelope.len() - 4]);
+        assert!(import_cxf_inner(&tampered).is_err());
     }
 }

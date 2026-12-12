@@ -16,6 +16,7 @@ pub mod apple;
 pub mod bitwarden;
 pub mod chrome;
 pub mod csv_reader;
+pub mod cxf;
 pub mod dashlane;
 pub mod generic;
 pub mod keepass;
