@@ -118,15 +118,19 @@ export interface WAPending {
 /// host when absent (WebAuthn default). The host comes from the sender origin,
 /// not from the page. Returns null for non-publicKey requests. */
 export function rpIdOf(options: unknown, host: string): string | null {
-  const pk = (options as { publicKey?: { rp?: { id?: unknown } } }).publicKey;
+  const pk = (options as { publicKey?: { rp?: { id?: unknown }; rpId?: unknown } }).publicKey;
   if (!pk) return null;
-  const id = pk.rp?.id;
+  // Both shapes occur: { rp: { id } } (creation) and { rpId } (request,
+  // e.g. @simplewebauthn/server returns the publicKey contents flat).
+  const id = pk.rp?.id ?? pk.rpId;
   return typeof id === "string" && id.length > 0 ? id : host;
 }
 
 export function challengeOf(options: unknown): string | null {
-  const ch = (options as { publicKey?: { challenge?: unknown } }).publicKey?.challenge;
-  return typeof ch === "string" && ch.length > 0 ? ch : null;
+  // The challenge crosses the content-script boundary as { __b64 } (wire
+  // form); on the page side it is a BufferSource. Accept both plus strings.
+  const ch = b64Of((options as { publicKey?: { challenge?: unknown } }).publicKey?.challenge);
+  return ch && ch.length > 0 ? ch : null;
 }
 
 /** userVerification === "required" cannot be satisfied by a software

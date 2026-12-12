@@ -77,7 +77,7 @@ window.addEventListener("message", (event) => {
     .sendMessage(msg)
     .then((res) => {
       const r = res as { type?: string; id?: string; ok?: boolean; result?: unknown; error?: string; fallback?: boolean } | null;
-      if (!r || r.id !== data.id) return;
+      if (!r || r.id !== data.id || (r.type !== "webauthn-response" && r.type !== "error")) return;
       window.postMessage(
         { source: "studge-pass", dir: "res", id: data.id, ok: r.ok, result: r.result ? fromWire(r.result) : undefined, error: r.error, fallback: r.fallback },
         location.origin,

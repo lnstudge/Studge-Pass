@@ -22,6 +22,7 @@ export default defineConfig({
     reuseExistingServer: true,
     timeout: 30_000,
   },
+  // The same server also runs the WebAuthn test RP on 127.0.0.1:8903.
   // The extension must be built before the run: pnpm build:chrome first.
   // (CI does: pnpm --filter studge-extension build:chrome && playwright test)
   metadata: { extensionDir: resolve(here, "dist", "chrome") },

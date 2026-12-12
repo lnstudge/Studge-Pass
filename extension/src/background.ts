@@ -253,7 +253,7 @@ const WA_PICKER_TTL_MS = 120_000;
 
 function hostOfOrigin(origin: string): string {
   try {
-    return new URL(origin).host;
+    return new URL(origin).hostname; // no port: rpIds never contain one
   } catch {
     return "";
   }
@@ -312,20 +312,20 @@ async function handleWebauthnRequest(
   const c = await ensureCore();
   const origin = senderOrigin(sender);
   if (!origin || !isValidSender(sender, browser.runtime.id)) {
-    return { type: "error", error: "bad sender" };
+    return { type: "error", id: msg.id, error: "bad sender" };
   }
   const host = hostOfOrigin(origin);
   const rpId = rpIdOf(msg.options, host);
-  if (!rpId) return { type: "error", error: "not a publicKey request" };
+  if (!rpId) return { type: "error", id: msg.id, error: "not a publicKey request" };
   const challenge = challengeOf(msg.options);
-  if (!challenge) return { type: "error", error: "missing challenge" };
+  if (!challenge) return { type: "error", id: msg.id, error: "missing challenge" };
   // Core decides: https-only (loopback exception), registrable-suffix rule.
   if (!c.rp_id_allowed(`${origin}/`, rpId)) {
-    return { type: "error", error: "rpId not allowed for this origin" };
+    return { type: "error", id: msg.id, error: "rpId not allowed for this origin" };
   }
   const status = c.status() as { unlocked: boolean };
   if (!status.unlocked) {
-    return { type: "error", error: "locked" };
+    return { type: "error", id: msg.id, error: "locked" };
   }
   if (uvRequired(msg.options)) {
     // Software authenticator cannot do user verification; let the browser's
@@ -344,7 +344,7 @@ async function handleWebauthnRequest(
       return true;
     });
     if (allow && candidates.length === 0) {
-      return { type: "error", error: "no matching passkey for allowCredentials" };
+      return { type: "error", id: msg.id, error: "no matching passkey for allowCredentials" };
     }
     if (candidates.length === 0) {
       // No Studge Pass passkey for this rpId: fall back to the browser's

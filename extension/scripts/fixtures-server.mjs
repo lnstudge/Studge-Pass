@@ -5,6 +5,8 @@
 //   http://127.0.0.1:8901/change.html     password change (current + new)
 //   http://127.0.0.1:8901/clickjack.html   opacity-0 overlay attack fixture
 //   http://127.0.0.1:8901/iframe-host.html  hosts a cross-origin iframe form
+//   http://127.0.0.1:8903/rp.html          WebAuthn test relying party
+//                                         (@simplewebauthn/server, rpId 127.0.0.1)
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -32,4 +34,114 @@ createServer(handler).listen(port, "127.0.0.1", () => {
 });
 createServer(handler).listen(port2, "127.0.0.1", () => {
   console.log(`second origin (iframe) at http://127.0.0.1:${port2}/`);
+});
+
+// ----- WebAuthn test relying party on port+2 (127.0.0.1:8903) -----
+import {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} from "@simplewebauthn/server";
+
+const RP_PORT = port + 2;
+const RP_ID = "127.0.0.1";
+const RP_ORIGIN = `http://127.0.0.1:${RP_PORT}`;
+const challenges = new Map(); // username -> challenge
+const creds = new Map(); // username -> { credentialID, credentialPublicKey, counter, transports }
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = "";
+    req.on("data", (c) => (data += c));
+    req.on("end", () => {
+      try { resolve(JSON.parse(data || "{}")); } catch { resolve({}); }
+    });
+  });
+}
+
+process.on("unhandledRejection", (e) => {
+  console.error("rp unhandledRejection:", String(e));
+});
+
+const rp = createServer(async (req, res) => {
+ try {
+  const url = new URL(req.url || "/", RP_ORIGIN);
+  const json = (obj, code = 200) => {
+    res.writeHead(code, { "content-type": "application/json" });
+    res.end(JSON.stringify(obj));
+  };
+  if (url.pathname === "/rp/register/options" && req.method === "POST") {
+    const { username } = await readBody(req);
+    const options = await generateRegistrationOptions({
+      rpName: "Studge Test RP",
+      rpID: RP_ID,
+      userName: username,
+      attestationType: "none",
+      authenticatorSelection: { residentKey: "required", userVerification: "discouraged" },
+    });
+    challenges.set(username, options.challenge);
+    return json(options);
+  }
+  if (url.pathname === "/rp/register/verify" && req.method === "POST") {
+    const { username, response } = await readBody(req);
+    try {
+      const verification = await verifyRegistrationResponse({
+        response,
+        expectedChallenge: challenges.get(username),
+        expectedOrigin: RP_ORIGIN,
+        expectedRPID: RP_ID,
+        requireUserVerification: false, // software authenticator: UP only
+      });
+      if (verification.verified) {
+        const { credential } = verification.registrationInfo;
+        creds.set(username, credential);
+      }
+      return json({ verified: verification.verified });
+    } catch (e) {
+      return json({ verified: false, error: String(e) }, 400);
+    }
+  }
+  if (url.pathname === "/rp/login/options" && req.method === "POST") {
+    const { username } = await readBody(req);
+    const stored = creds.get(username);
+    const options = await generateAuthenticationOptions({
+      rpID: RP_ID,
+      userVerification: "discouraged",
+      allowCredentials: stored ? [{ id: stored.id, transports: stored.transports }] : [],
+    });
+    challenges.set(username, options.challenge);
+    return json(options);
+  }
+  if (url.pathname === "/rp/login/verify" && req.method === "POST") {
+    const { username, response } = await readBody(req);
+    const stored = creds.get(username);
+    if (!stored) return json({ verified: false, error: "no credential" }, 400);
+    try {
+      const verification = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge: challenges.get(username),
+        expectedOrigin: RP_ORIGIN,
+        expectedRPID: RP_ID,
+        credential: stored,
+        requireUserVerification: false, // software authenticator: UP only
+      });
+      if (verification.verified) {
+        stored.counter = verification.authenticationInfo.newCounter;
+      }
+      return json({ verified: verification.verified });
+    } catch (e) {
+      return json({ verified: false, error: String(e) }, 400);
+    }
+  }
+  // static files (rp.html)
+  return handler(req, res);
+ } catch (e) {
+  console.error("rp handler error:", e && e.stack ? e.stack : String(e));
+  res.writeHead(500, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: String(e) }));
+ }
+});
+rp.listen(RP_PORT, "127.0.0.1", () => {
+  console.log(`WebAuthn test RP at ${RP_ORIGIN}/rp.html (rpId ${RP_ID})`);
 });

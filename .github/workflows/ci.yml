@@ -120,4 +120,4 @@ jobs:
       - name: Build chrome + firefox bundles
         run: pnpm --filter studge-extension build:chrome && pnpm --filter studge-extension build:firefox
       - name: Playwright E2E (extension loaded, fixture site)
-        run: pnpm --filter studge-extension exec playwright install chromium && pnpm --filter studge-extension exec playwright test visual/e2e.spec.ts
+        run: pnpm --filter studge-extension exec playwright install chromium && pnpm --filter studge-extension exec playwright test visual/
