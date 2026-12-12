@@ -1276,6 +1276,7 @@ fn sign_assertion_inner(
     client_data_json: &str,
     user_verification: bool,
     want_prf: bool,
+    prf_salt_b64: Option<String>,
 ) -> WResult<AssertionView> {
     if !rp_id_allowed_inner(origin_url, rp_id) {
         return Err(WasmError::InvalidRequest);
@@ -1318,7 +1319,16 @@ fn sign_assertion_inner(
             let secret: [u8; 32] = secret_bytes
                 .try_into()
                 .map_err(|_| WasmError::InvalidRequest)?;
-            let out = studge_core::webauthn::prf_eval(&secret, client_data_json.as_bytes());
+            let salt: Option<[u8; 32]> = match &prf_salt_b64 {
+                Some(b64) => Some(
+                    base64url_decode(b64)
+                        .map_err(WasmError::from)?
+                        .try_into()
+                        .map_err(|_| WasmError::InvalidRequest)?,
+                ),
+                None => None,
+            };
+            let out = studge_core::webauthn::prf_eval(&secret, client_data_json.as_bytes(), salt.as_ref());
             Some(base64url_encode(&out))
         } else {
             None
@@ -1380,7 +1390,10 @@ pub fn sign_assertion(
     client_data_json: &str,
     user_verification: bool,
     want_prf: bool,
+    prf_salt_b64: JsValue,
 ) -> Result<JsValue, JsError> {
+    let salt: Option<String> = serde_wasm_bindgen::from_value(prf_salt_b64)
+        .map_err(|_| JsError::new("bad prf salt"))?;
     to_js(&sign_assertion_inner(
         item_id_hex,
         rp_id,
@@ -1388,6 +1401,7 @@ pub fn sign_assertion(
         client_data_json,
         user_verification,
         want_prf,
+        salt,
     )?)
 }
 
@@ -1550,6 +1564,7 @@ mod tests {
             client_data,
             true,
             true,
+            None,
         )
         .expect("sign");
         assert!(!assertion.authenticator_data.is_empty());
@@ -1563,7 +1578,8 @@ mod tests {
             "https://evil.io/",
             client_data,
             true,
-            false
+            false,
+            None
         )
         .is_err());
         assert!(sign_assertion_inner(
@@ -1572,7 +1588,8 @@ mod tests {
             "https://other.example/",
             client_data,
             true,
-            false
+            false,
+            None
         )
         .is_err());
 

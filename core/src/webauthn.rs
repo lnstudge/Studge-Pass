@@ -305,10 +305,12 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     Sha256::digest(&outer_input).into()
 }
 
-/// PRF / hmac-secret evaluation (WebAuthn L3 §5.4 extension): the output is
-/// HMAC-SHA-256(per-credential secret, SHA-256(clientDataJSON)) (D-0904).
-pub fn prf_eval(prf_secret: &[u8; 32], client_data_json: &[u8]) -> [u8; 32] {
-    hmac_sha256(prf_secret, &client_data_hash(client_data_json))
+/// PRF / hmac-secret evaluation (WebAuthn L3 extension): the output is
+/// HMAC-SHA-256(per-credential secret, salt). With no explicit salt the salt
+/// is SHA-256(clientDataJSON) (D-0904).
+pub fn prf_eval(prf_secret: &[u8; 32], client_data_json: &[u8], salt: Option<&[u8; 32]>) -> [u8; 32] {
+    let default_salt = client_data_hash(client_data_json);
+    hmac_sha256(prf_secret, salt.unwrap_or(&default_salt))
 }
 
 /// Is `rp_id` a valid WebAuthn relying-party id for `origin_url`?
@@ -482,7 +484,7 @@ mod tests {
         let secret = [0x42u8; 32];
         let cdj = br#"{"type":"webauthn.get","challenge":"x","origin":"https://rp.example"}"#;
         assert_eq!(
-            prf_eval(&secret, cdj),
+            prf_eval(&secret, cdj, None),
             hmac_sha256(&secret, &client_data_hash(cdj))
         );
     }
