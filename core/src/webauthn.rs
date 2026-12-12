@@ -221,8 +221,10 @@ pub struct CreatedPasskey {
     pub attestation_object: Vec<u8>,
 }
 
-/// Creates a new passkey for `rp_id`. Flags are UP|UV|BE|BS|AT and the
-/// signature counter is 0 (synced keys, D-0903).
+/// Creates a new passkey for `rp_id`. Flags are UP|BE|BS|AT — UV is NOT set
+/// because a software authenticator does not perform user verification (the
+/// extension falls back to the platform authenticator when UV is required) —
+/// and the signature counter is 0 (synced keys, D-0903).
 pub fn create_passkey(rp_id: &str, user_handle: &[u8]) -> CryptoResult<CreatedPasskey> {
     if user_handle.len() > 64 {
         return Err(CryptoError::InvalidLength {
@@ -234,7 +236,7 @@ pub fn create_passkey(rp_id: &str, user_handle: &[u8]) -> CryptoResult<CreatedPa
     let credential_id: [u8; CREDENTIAL_ID_BYTES] = random::array()?;
     let cose = cose_es256_public_key(&key.verifying_key()?)?;
     let attested = attested_credential_data(&credential_id, &cose)?;
-    let flags = FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS | FLAG_AT;
+    let flags = FLAG_UP | FLAG_BE | FLAG_BS | FLAG_AT;
     let auth_data = authenticator_data(&rp_id_hash(rp_id), flags, 0, Some(&attested));
     let attestation_object = attestation_object_none(&auth_data)?;
     Ok(CreatedPasskey {
@@ -438,16 +440,10 @@ mod tests {
             panic!("authData bytes");
         };
         assert_eq!(&auth_data[..32], &rp_id_hash("example.com"));
-        assert_eq!(
-            auth_data[32],
-            FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS | FLAG_AT
-        );
+        assert_eq!(auth_data[32], FLAG_UP | FLAG_BE | FLAG_BS | FLAG_AT);
         assert_eq!(&auth_data[33..37], &0u32.to_be_bytes());
-        // 37 + 16 aaguid + 2 len + 32 credId + cose key
-        assert_eq!(
-            auth_data.len(),
-            37 + 18 + 32 + auth_data[37 + 18 + 32..].len()
-        );
+        // 37 + 16 aaguid + 2 len + 32 credId + cose key (77 bytes for ES256)
+        assert_eq!(auth_data.len(), 37 + 18 + 32 + 77);
         assert_eq!(&auth_data[37..53], &AAGUID);
         assert_eq!(&auth_data[53..55], &32u16.to_be_bytes());
         assert_eq!(&auth_data[55..87], &created.credential_id);
