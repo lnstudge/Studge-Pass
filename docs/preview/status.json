@@ -1,44 +1,59 @@
 {
   "phase": {
-    "id": "8",
-    "name": "Browser extension (passwords)",
-    "branch": "phase-08-browser-extension",
+    "id": "9",
+    "name": "Passkeys in the extension + FIDO CXF import/export",
+    "branch": "phase-09-passkeys-cxf",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "core: PSL url matching + wasm clock",
-      "state": "done",
-      "summary": "core/src/vault/matching.rs + psl crate (D-0801), js-sys wasm clock; 8 tests + proptest.",
+      "title": "core webauthn module: ES256, authenticatorData, COSE, none attestation, assertions + vectors; AAGUID in DECISIONS",
+      "state": "in_progress",
+      "summary": "core/src/webauthn.rs using p256/ciborium/sha2 (all approved); unit tests vs known vectors.",
       "commit_sha": null
     },
     {
       "n": 2,
-      "title": "core-wasm session API",
-      "state": "done",
-      "summary": "init/unlock/lock/crud/generate/totp/import/export_store; 3 native tests.",
+      "title": "core-wasm passkey API: create_passkey / sign_assertion / passkeys_for_rp",
+      "state": "pending",
+      "summary": "*_inner + wasm wrappers over the existing Passkey item template.",
       "commit_sha": null
     },
     {
       "n": 3,
-      "title": "extension package: manifest, SW, content script, popup",
-      "state": "done",
-      "summary": "MV3 chrome+firefox builds, sender validation, no in-page UI, auto-lock.",
+      "title": "extension interception: MAIN-world credentials wrapper, background clientDataJSON + rpId/PSL validation, picker popup, conditional mediation, native fallback",
+      "state": "pending",
+      "summary": "origin only from sender info; http: rejected except localhost; unlocked vault + user approval required.",
       "commit_sha": null
     },
     {
       "n": 4,
-      "title": "tests + E2E + screenshots",
-      "state": "done",
-      "summary": "14 vitest, 3 Playwright E2E (save/fill, phishing, clickjack), 4 screenshots in docs/screenshots/phase-08/.",
+      "title": "CXF v1.0 import/export in core, HPKE-sealed export; PRF/hmac-secret per-credential design doc",
+      "state": "pending",
+      "summary": "core/src/export/cxf.rs + core/src/import/cxf.rs.",
       "commit_sha": null
     },
     {
       "n": 5,
-      "title": "CI + docs",
-      "state": "in_progress",
-      "summary": "extension CI job (windows), THREAT_MODEL R-0801..R-0806 + self-attack, PROGRESS, README."
+      "title": "Playwright E2E vs local test RP (@simplewebauthn/server): register/sign-in, wrong origin, rpId mismatch",
+      "state": "pending",
+      "summary": "new fixture port; plus unit vectors.",
+      "commit_sha": null
+    },
+    {
+      "n": 6,
+      "title": "preview Passkeys section + screenshots phase-09; THREAT_MODEL R-09xx + self-attack; PROGRESS.md",
+      "state": "pending",
+      "summary": "decoded clientDataJSON/authenticatorData view on test RP page.",
+      "commit_sha": null
+    },
+    {
+      "n": 7,
+      "title": "full suite green + commits; ask before push/PR",
+      "state": "pending",
+      "summary": "fmt, clippy -D warnings, cargo test, deny, pnpm lint/test/audit, Playwright.",
+      "commit_sha": null
     }
   ],
   "checks": {
@@ -50,41 +65,56 @@
       "ignored": null
     },
     "deny": "pass",
-    "updated_at": "2026-12-11T09:00:00.000Z"
+    "updated_at": "2026-12-11T23:30:00.000Z"
   },
   "commits": [],
-  "screenshots": [],
+  "screenshots": [
+    {
+      "path": "screenshots/phase-09/passkey-picker-create.png",
+      "caption": "Passkey creation picker (extension-owned window) naming origin + rpId"
+    },
+    {
+      "path": "screenshots/phase-09/passkey-picker-signin.png",
+      "caption": "Passkey sign-in picker listing the stored credential for the rpId"
+    },
+    {
+      "path": "screenshots/phase-09/rp-decoded-log.png",
+      "caption": "Test RP page decoding each WebAuthn request/response (clientDataJSON, authenticatorData flags, rpIdHash)"
+    }
+  ],
   "try_it": [
     {
-      "label": "Run CLI tests",
-      "command_or_url": ".\\x.ps1 cargo test -p studge",
-      "expect": "CLI tests pass."
+      "label": "Core + wasm tests",
+      "command_or_url": "cargo +stable-x86_64-pc-windows-gnu test -p studge-core -p studge-core-wasm",
+      "expect": "all pass, incl. 9 webauthn vector tests"
+    },
+    {
+      "label": "Extension unit tests",
+      "command_or_url": "pnpm --filter studge-extension test",
+      "expect": "20 pass"
+    },
+    {
+      "label": "Passkey E2E vs local test RP",
+      "command_or_url": "pnpm --filter studge-extension build:chrome && pnpm --filter studge-extension exec playwright test visual/",
+      "expect": "7 pass: register/sign-in via picker, phishing rpId rejected, screenshots"
+    },
+    {
+      "label": "Try the test RP by hand",
+      "command_or_url": "node extension/scripts/fixtures-server.mjs  then  http://127.0.0.1:8903/rp.html",
+      "expect": "page decodes each WebAuthn request/response; Register opens the extension picker"
     }
   ],
   "risks": [
     {
-      "id": "R-0801",
-      "sev": "high",
-      "status": "Mitigated",
-      "note": "All messages validated on sender.id/tab/frameId/origin."
-    },
-    {
-      "id": "R-0802",
-      "sev": "high",
-      "status": "Mitigated",
-      "note": "PSL origin matching in Rust; E2E phishing test."
-    },
-    {
-      "id": "R-0804",
-      "sev": "high",
-      "status": "Mitigated",
-      "note": "No in-page UI; secrets only to validated own-origin frames."
+      "id": "R-09xx",
+      "title": "Phase 9 passkey risks tracked in THREAT_MODEL.md",
+      "status": "open"
     }
   ],
-  "links": [
-    {
-      "label": "Phase 8 branch",
-      "url": "https://github.com/lnstudge/Studge-Pass/tree/phase-08-browser-extension"
-    }
-  ]
+  "links": {
+    "pr": null,
+    "issue": null,
+    "notion": null,
+    "storybook": null
+  }
 }
