@@ -17,6 +17,18 @@ import {
   type Settings,
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
+import {
+  allowCredentialIds,
+  b64urlEncode,
+  challengeOf,
+  excludeCredentialIds,
+  prfSaltOf,
+  rpIdOf,
+  userOf,
+  uvRequired,
+  wantsPrf,
+  type WAPending,
+} from "./lib/webauthn";
 
 let core: Core | null = null;
 let settings: Settings | null = null;
@@ -178,6 +190,9 @@ browser.commands.onCommand.addListener((command) => {
 browser.alarms.create("studge-lock-tick", { periodInMinutes: 1 });
 browser.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== "studge-lock-tick") return;
+  for (const [id, p] of pendingWA) {
+    if (Date.now() > p.expiresAt) pendingWA.delete(id);
+  }
   const s = settings ?? (await loadSettings());
   if (Date.now() - lastActivity >= s.autoLockMinutes * 60_000) {
     await doLock();
@@ -210,6 +225,247 @@ function touch(): void {
   lastActivity = Date.now();
 }
 
+// ----- Phase 9 passkeys (WebAuthn interception) -----
+// A MAIN-world script wraps navigator.credentials.create/get and forwards the
+// page's request here through the content script. SECURITY (R-0901): the
+// origin used for every decision is the browser-reported sender origin,
+// never page data; clientDataJSON is built HERE from that origin; rpId is
+// re-validated in Rust core (rp_id_allowed: https only, loopback exception,
+// registrable-suffix rule via the PSL) before any key is touched. UV
+// "required" falls back to the platform authenticator (a software authenticator
+// cannot do UV). With zero matching passkeys a get() falls back too, so the
+// site's security-key flow still works.
+
+interface PendingWA {
+  id: string;
+  tabId: number;
+  frameId: number;
+  origin: string;
+  method: "create" | "get";
+  options: unknown;
+  rpId: string;
+  expiresAt: number;
+}
+
+const pendingWA = new Map<string, PendingWA>();
+let pickerWindowId: number | null = null;
+const WA_PICKER_TTL_MS = 120_000;
+
+function hostOfOrigin(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return "";
+  }
+}
+
+function b64urlUtf8(text: string): string {
+  return b64urlEncode(new TextEncoder().encode(text));
+}
+
+async function respondWA(
+  p: PendingWA,
+  payload: { ok: boolean; result?: unknown; error?: string; fallback?: boolean },
+): Promise<void> {
+  try {
+    await browser.tabs.sendMessage(
+      p.tabId,
+      { type: "webauthn-response", id: p.id, ...payload },
+      { frameId: p.frameId },
+    );
+  } catch {
+    /* tab gone; nothing to do */
+  }
+}
+
+async function openPicker(): Promise<void> {
+  try {
+    if (pickerWindowId !== null) {
+      const w = await browser.windows.get(pickerWindowId).catch(() => null);
+      if (w) {
+        await browser.windows.update(pickerWindowId, { focused: true }).catch(() => undefined);
+        return;
+      }
+      pickerWindowId = null;
+    }
+    const w = await browser.windows.create({
+      url: browser.runtime.getURL("popup.html?picker=1"),
+      type: "popup",
+      width: 420,
+      height: 560,
+      focused: true,
+    });
+    pickerWindowId = w.id ?? null;
+  } catch {
+    pickerWindowId = null;
+  }
+}
+
+browser.windows.onRemoved.addListener((id) => {
+  if (id === pickerWindowId) pickerWindowId = null;
+});
+
+async function handleWebauthnRequest(
+  msg: { id: string; method: "create" | "get"; options: unknown },
+  sender: { id?: string; tab?: { id?: number }; frameId?: number; origin?: string; url?: string },
+): Promise<unknown> {
+  const c = await ensureCore();
+  const origin = senderOrigin(sender);
+  if (!origin || !isValidSender(sender, browser.runtime.id)) {
+    return { type: "error", error: "bad sender" };
+  }
+  const host = hostOfOrigin(origin);
+  const rpId = rpIdOf(msg.options, host);
+  if (!rpId) return { type: "error", error: "not a publicKey request" };
+  const challenge = challengeOf(msg.options);
+  if (!challenge) return { type: "error", error: "missing challenge" };
+  // Core decides: https-only (loopback exception), registrable-suffix rule.
+  if (!c.rp_id_allowed(`${origin}/`, rpId)) {
+    return { type: "error", error: "rpId not allowed for this origin" };
+  }
+  const status = c.status() as { unlocked: boolean };
+  if (!status.unlocked) {
+    return { type: "error", error: "locked" };
+  }
+  if (uvRequired(msg.options)) {
+    // Software authenticator cannot do user verification; let the browser's
+    // platform authenticator handle it.
+    return { type: "webauthn-response", id: msg.id, ok: true, fallback: true };
+  }
+
+  let candidates: WAPending["candidates"] = [];
+  if (msg.method === "get") {
+    const all = c.passkeys_for_rp(rpId) as WAPending["candidates"];
+    const allow = allowCredentialIds(msg.options);
+    const exclude = new Set(excludeCredentialIds(msg.options));
+    candidates = all.filter((p) => {
+      if (exclude.has(p.credential_id)) return false;
+      if (allow && !allow.includes(p.credential_id)) return false;
+      return true;
+    });
+    if (allow && candidates.length === 0) {
+      return { type: "error", error: "no matching passkey for allowCredentials" };
+    }
+    if (candidates.length === 0) {
+      // No Studge Pass passkey for this rpId: fall back to the browser's
+      // native implementation (security keys etc.).
+      return { type: "webauthn-response", id: msg.id, ok: true, fallback: true };
+    }
+  }
+
+  const p: PendingWA = {
+    id: msg.id,
+    tabId: sender.tab!.id,
+    frameId: sender.frameId ?? 0,
+    origin,
+    method: msg.method,
+    options: msg.options,
+    rpId,
+    expiresAt: Date.now() + WA_PICKER_TTL_MS,
+  };
+  pendingWA.set(p.id, p);
+  await openPicker();
+  return { type: "webauthn-queued", id: p.id };
+}
+
+async function handleWebauthnPick(
+  id: string,
+  choice: { type: "item"; itemId: string } | { type: "create" } | { type: "fallback" },
+): Promise<unknown> {
+  const c = await ensureCore();
+  const p = pendingWA.get(id);
+  if (!p) return { type: "error", error: "no such pending request" };
+  pendingWA.delete(id);
+  if (pickerWindowId !== null) {
+    await browser.windows.remove(pickerWindowId).catch(() => undefined);
+    pickerWindowId = null;
+  }
+  if (Date.now() > p.expiresAt) {
+    await respondWA(p, { ok: false, error: "request expired" });
+    return { type: "error", error: "request expired" };
+  }
+  if (choice.type === "fallback") {
+    await respondWA(p, { ok: true, fallback: true });
+    return { type: "ok" };
+  }
+
+  // clientDataJSON is built here, from the browser-reported origin. The page
+  // never supplies it.
+  const challenge = challengeOf(p.options);
+  const cdj = JSON.stringify({
+    type: p.method === "create" ? "webauthn.create" : "webauthn.get",
+    challenge,
+    origin: p.origin,
+    crossOrigin: false,
+  });
+  const cdjB64 = b64urlUtf8(cdj);
+
+  try {
+    if (p.method === "create") {
+      if (choice.type !== "create") throw new Error("bad choice");
+      const user = userOf(p.options) ?? { id: "", name: "", displayName: "" };
+      // Link the new passkey to the best-matching login for this origin.
+      let link: string | null = null;
+      const matches = c.matches_for_url(`${p.origin}/`) as { items: { id: string; kind: string }[] };
+      const login = matches.items.find((i) => i.kind === "login");
+      if (login) link = login.id;
+      const created = c.create_passkey(
+        `${p.origin}/`,
+        p.rpId,
+        user.id,
+        user.name,
+        user.displayName,
+        link,
+      ) as { item_id: string; credential_id: string; attestation_object: string };
+      await persistStore();
+      await respondWA(p, {
+        ok: true,
+        result: {
+          kind: "attestation",
+          id: created.credential_id,
+          rawId: created.credential_id,
+          clientDataJSON: cdjB64,
+          attestationObject: created.attestation_object,
+        },
+      });
+      return { type: "ok" };
+    }
+    if (choice.type !== "item") throw new Error("bad choice");
+    const assertion = c.sign_assertion(
+      choice.itemId,
+      p.rpId,
+      `${p.origin}/`,
+      cdj,
+      false,
+      wantsPrf(p.options),
+      prfSaltOf(p.options),
+    ) as {
+      credential_id: string;
+      user_handle: string;
+      authenticator_data: string;
+      signature: string;
+      prf?: string;
+    };
+    await respondWA(p, {
+      ok: true,
+      result: {
+        kind: "assertion",
+        id: assertion.credential_id,
+        rawId: assertion.credential_id,
+        clientDataJSON: cdjB64,
+        authenticatorData: assertion.authenticator_data,
+        signature: assertion.signature,
+        userHandle: assertion.user_handle,
+        prf: assertion.prf,
+      },
+    });
+    return { type: "ok" };
+  } catch (e) {
+    await respondWA(p, { ok: false, error: String(e) });
+    return { type: "error", error: String(e) };
+  }
+}
+
 // ----- messaging -----
 // ONE listener for every inbound message. Validation (R-0801): sender.id must
 // be this extension. Content-script messages (form-detected, form-submitted)
@@ -218,7 +474,7 @@ function touch(): void {
 // the target tab explicitly, and the secret is only released if that tab's
 // origin matches the item in Rust core.
 
-const CONTENT_TYPES = new Set(["form-detected", "form-submitted"]);
+const CONTENT_TYPES = new Set(["form-detected", "form-submitted", "webauthn-request"]);
 
 interface Sender {
   id?: string;
@@ -469,6 +725,36 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         settings = sanitizeSettings(next);
         await saveSettings(settings);
         return { type: "settings", settings };
+      }
+      case "webauthn-request": {
+        const m = msg as unknown as { id: string; method: "create" | "get"; options: unknown };
+        return await handleWebauthnRequest(m, sender);
+      }
+      case "webauthn-pending": {
+        const list: WAPending[] = [...pendingWA.values()]
+          .filter((p) => Date.now() <= p.expiresAt)
+          .map((p) => ({
+            id: p.id,
+            method: p.method,
+            rpId: p.rpId,
+            origin: p.origin,
+            userName: p.method === "create" ? (userOf(p.options)?.name ?? undefined) : undefined,
+            userDisplayName:
+              p.method === "create" ? (userOf(p.options)?.displayName ?? undefined) : undefined,
+            userHandle: p.method === "create" ? (userOf(p.options)?.id ?? undefined) : undefined,
+            candidates:
+              p.method === "get"
+                ? (c.passkeys_for_rp(p.rpId) as WAPending["candidates"])
+                : [],
+          }));
+        return { type: "webauthn-pending-list", pending: list };
+      }
+      case "webauthn-pick": {
+        const m = msg as unknown as {
+          id: string;
+          choice: { type: "item"; itemId: string } | { type: "create" } | { type: "fallback" };
+        };
+        return await handleWebauthnPick(m.id, m.choice);
       }
       default:
         return { type: "error", error: "unknown message" };

@@ -14,3 +14,12 @@ body {
   flex-direction: column;
   min-height: 420px;
 }
+
+/* Phase 9 passkey picker window */
+.picker { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.picker-title { font-size: 18px; font-weight: 650; margin: 0; }
+.picker-origin { color: var(--sd-text-2, #5b6470); font-size: 13px; margin: 0; word-break: break-all; }
+.picker-origin code, .picker-user code { font-size: 12px; }
+.picker-user { font-size: 14px; }
+.picker-list { display: flex; flex-direction: column; gap: 8px; }
+.picker-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }

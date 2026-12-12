@@ -7,6 +7,7 @@
 import browser from "webextension-polyfill";
 import { allForms, bestLoginForm, detectEmailOnlyForm, detectForm, fillForm } from "./lib/forms";
 import type { FormInfo, Msg } from "./lib/messages";
+import { fromWire, toWire } from "./lib/webauthn";
 
 const origin = location.origin;
 document.documentElement.dataset.studgeCs = "1";
@@ -54,4 +55,55 @@ browser.runtime.onMessage.addListener((raw: unknown) => {
   // item in Rust core; we fill the best login form on this page.
   const form = bestLoginForm(document);
   if (form) fillForm(form, msg.username ?? "", msg.password ?? "");
+});
+
+// ----- Phase 9 passkey bridge -----
+// MAIN-world script -> this isolated world -> background worker. The page's
+// postMessage is accepted only from the same window+origin; the worker's
+// response is posted back only to the same window+origin. Options cross the
+// runtime boundary as JSON-safe wire form (ArrayBuffers <-> { __b64 }).
+window.addEventListener("message", (event) => {
+  if (event.source !== window || event.origin !== location.origin) return;
+  const data = event.data as { source?: string; dir?: string; id?: string; method?: string; options?: unknown } | null;
+  if (!data || data.source !== "studge-pass" || data.dir !== "req") return;
+  if (typeof data.id !== "string" || (data.method !== "create" && data.method !== "get")) return;
+  const msg: Msg = {
+    type: "webauthn-request",
+    id: data.id,
+    method: data.method,
+    options: toWire(data.options),
+  };
+  void browser.runtime
+    .sendMessage(msg)
+    .then((res) => {
+      const r = res as { type?: string; id?: string; ok?: boolean; result?: unknown; error?: string; fallback?: boolean } | null;
+      if (!r || r.id !== data.id) return;
+      window.postMessage(
+        { source: "studge-pass", dir: "res", id: data.id, ok: r.ok, result: r.result ? fromWire(r.result) : undefined, error: r.error, fallback: r.fallback },
+        location.origin,
+      );
+    })
+    .catch(() => {
+      window.postMessage(
+        { source: "studge-pass", dir: "res", id: data.id, ok: false, error: "background unreachable" },
+        location.origin,
+      );
+    });
+});
+
+browser.runtime.onMessage.addListener((raw: unknown) => {
+  const msg = raw as { type?: string; id?: string; ok?: boolean; result?: unknown; error?: string; fallback?: boolean };
+  if (!msg || msg.type !== "webauthn-response" || typeof msg.id !== "string") return;
+  window.postMessage(
+    {
+      source: "studge-pass",
+      dir: "res",
+      id: msg.id,
+      ok: msg.ok,
+      result: msg.result ? fromWire(msg.result) : undefined,
+      error: msg.error,
+      fallback: msg.fallback,
+    },
+    location.origin,
+  );
 });

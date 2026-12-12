@@ -14,6 +14,7 @@ import {
   VaultListRow,
 } from "@studge/design";
 import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon } from "lucide-react";
+import PasskeyPicker from "./PasskeyPicker";
 
 // All vault access goes through the background worker via runtime messages;
 // the popup never loads the wasm module and never receives the submitted
@@ -52,6 +53,15 @@ async function call<T = Record<string, unknown>>(msg: Record<string, unknown>): 
 }
 
 export default function App() {
+  // The background opens popup.html?picker=1 as a standalone window for
+  // WebAuthn user approval (Phase 9); render only the picker there.
+  if (new URLSearchParams(location.search).get("picker") === "1") {
+    return <PasskeyPicker />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
   const [context, setContext] = useState<{
     tab: { tabId: number; url: string; origin: string } | null;

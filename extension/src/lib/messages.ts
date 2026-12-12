@@ -28,7 +28,13 @@ export type Msg =
   | { type: "totp"; id: string }
   | { type: "import"; format: string; content: string }
   | { type: "get-settings" }
-  | { type: "set-settings"; settings: unknown };
+  | { type: "set-settings"; settings: unknown }
+  // Phase 9 passkeys: content script forwards a page's WebAuthn request
+  // (options already in JSON-safe wire form); the picker window lists pending
+  // requests and returns the user's choice.
+  | { type: "webauthn-request"; id: string; method: "create" | "get"; options: unknown }
+  | { type: "webauthn-pending" }
+  | { type: "webauthn-pick"; id: string; choice: { type: "item"; itemId: string } | { type: "create" } | { type: "fallback" } };
 
 export interface FormInfo {
   kind: "login" | "signup" | "change" | "multistep-email";
