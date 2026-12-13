@@ -1,213 +1,146 @@
 {
-  "phase": {
-    "id": 10,
-    "name": "Passkey-aware security dashboard (SPEC \u00a78)",
-    "branch": "phase-10-health-dashboard",
-    "pr_url": null
+ "phase": {
+  "id": 11,
+  "name": "Sharing: protocol, capabilities, key transparency, invites (SPEC §9, Part A)",
+  "branch": "phase-11a-sharing-protocol",
+  "pr_url": null
+ },
+ "steps": [
+  {
+   "n": 1,
+   "title": "SPEC §9 rewrite + D-1101..D-1108 + R-1101..R-1112 (approved with founder amendments: MAC invites, exact safety-code encoding, STH rollback refusal, x-wing draft-06 binding)",
+   "state": "done",
+   "summary": "docs/SPEC.md §9 + KAT; docs/DECISIONS.md; docs/THREAT_MODEL.md risk rows",
+   "commit_sha": "edd0419"
   },
-  "steps": [
-    {
-      "n": 1,
-      "title": "core health scoring (SPEC \u00a78): findings, weights, protection p, action queue, recovery roots; zxcvbn strength, keyed-BLAKE3 reuse hashes",
-      "state": "done",
-      "summary": "core/src/health/{mod,breach,sites}.rs; 16 health unit tests; sha1 0.11.0 added solely for the 5-hex HIBP prefix (D-1001, founder-approved)",
-      "commit_sha": "eb9f92b"
-    },
-    {
-      "n": 2,
-      "title": "core-wasm health API: health_report(breached_ids), hibp_prefix, hibp_match",
-      "state": "done",
-      "summary": "wasm exposes the report + pure HIBP helpers; test pins 5-char prefix",
-      "commit_sha": "732f273"
-    },
-    {
-      "n": 3,
-      "title": "tools/build-sites signed dataset compiler + D-1002",
-      "state": "done",
-      "summary": "2factorauth @ 04cbdd2 (MIT, 2577 sites) -> 210 KB Ed25519-signed JSON; canonical bytes pinned cross-language; verified in Rust against a dev keypair",
-      "commit_sha": "503464a"
-    },
-    {
-      "n": 4,
-      "title": "encrypted HIBP cache + reqwest range client",
-      "state": "done",
-      "summary": "RecordType hibp-cache + label studge/v1/hibp-cache; AEAD envelope in LocalStore meta, 7-day TTL, delete_meta added; sync-transports HibpLookup (HTTPS-only, Add-Padding, UA studge-pass, 10s, 128 KiB) with mock-server tests",
-      "commit_sha": "2d9e3e0"
-    },
-    {
-      "n": 5,
-      "title": "embedded signed dataset + health_report(breached) + hibp_parse_range in wasm",
-      "state": "done",
-      "summary": "core/data/sites-v1.json shipped (dev key, marked); core test verifies it in CI; wasm 2.64 -> 5.73 MiB (zxcvbn lists + dataset)",
-      "commit_sha": "73abdad"
-    },
-    {
-      "n": 6,
-      "title": "extension background HIBP flow + settings + optional_host_permissions",
-      "state": "done",
-      "summary": "lib/hibp.ts (polyfill-free, vitest-covered): prefix-only fetch, cache dedup, oversize/429 rejection; permission-gated; cache cleared on disable",
-      "commit_sha": "f94f36b"
-    },
-    {
-      "n": 7,
-      "title": "desktop health_report command + isolation allowlist (19) + tests",
-      "state": "done",
-      "summary": "api::health_report with on-device report + opt-in breach check; shell tests: scoring/dataset findings, HIBP default off, cache wipe on toggle",
-      "commit_sha": "88043b5"
-    },
-    {
-      "n": 8,
-      "title": "UI: shared HealthDashboard in @studge/design + desktop Health screen + extension Health tab + i18n en/hi + HIBP toggles",
-      "state": "done",
-      "summary": "Storybook demo vault (~40 fake accounts, fixed seed); XSS vitest; Playwright 9/9 with screenshots in docs/screenshots/phase-10/",
-      "commit_sha": "2dc7203"
-    },
-    {
-      "n": 9,
-      "title": "docs: THREAT_MODEL R-1002..R-1008 + Phase 10 self-attack review; PROGRESS.md; status.json",
-      "state": "done",
-      "summary": "R-0711 allowlist count updated to 19",
-      "commit_sha": null
-    },
-    {
-      "n": 10,
-      "title": "founder generates the real dataset signing key (outside the repo) and the real sites-v1.json replaces the dev one",
-      "state": "next",
-      "summary": "node tools/build-sites.mjs genkey -> store STUDGE_SITES_SIGNING_KEY privately; build with --expect-sha 04cbdd2...; public key replaces SITES_SIGNING_PUBLIC_KEY",
-      "commit_sha": null
-    }
-  ],
-  "checks": {
-    "fmt": "pass",
-    "clippy": "pass",
-    "tests": {
-      "passed": 287,
-      "failed": 0,
-      "ignored": 1
-    },
-    "deny": "pass",
-    "updated_at": "2026-12-13"
+  {
+   "n": 2,
+   "title": "core: kt.rs (Merkle/STH/pinned), share/{capability,state,ops,rotate,safety,invite}, X-Wing wraps v1-xw-d06 + draft KAT",
+   "state": "done",
+   "summary": "core lib tests 317 green incl. KATs; x-wing 0.1.1 via hpke 0.15.1 mlkem feature; deny/audit = baseline",
+   "commit_sha": "edd0419"
   },
-  "commits": [
-    {
-      "sha": "eb9f92b",
-      "message": "feat(core): health scoring (SPEC \u00a78) + breach lookup + signed site dataset",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/eb9f92b"
-    },
-    {
-      "sha": "732f273",
-      "message": "feat(core-wasm): health_report + hibp prefix/match wasm API",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/732f273"
-    },
-    {
-      "sha": "503464a",
-      "message": "feat(tools): build-sites signed dataset compiler + D-1002",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/503464a"
-    },
-    {
-      "sha": "2d9e3e0",
-      "message": "feat(health): encrypted HIBP cache + reqwest range client",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/2d9e3e0"
-    },
-    {
-      "sha": "73abdad",
-      "message": "feat(health): embedded signed dataset + health_report(breached) + hibp_parse_range",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/73abdad"
-    },
-    {
-      "sha": "f94f36b",
-      "message": "feat(extension): opt-in HIBP breach check in the background worker",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/f94f36b"
-    },
-    {
-      "sha": "88043b5",
-      "message": "feat(desktop): health_report command with opt-in HIBP + encrypted cache",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/88043b5"
-    },
-    {
-      "sha": "2dc7203",
-      "message": "feat(ui): health dashboard screens (desktop + extension popup) + HIBP toggle",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/2dc7203"
-    }
-  ],
-  "screenshots": [
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-light.png",
-      "caption": "Health dashboard, demo vault, light"
-    },
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-dark.png",
-      "caption": "Health dashboard, demo vault, dark"
-    },
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-breach-check-on-light.png",
-      "caption": "Breach check on, light"
-    },
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-empty-vault-light.png",
-      "caption": "Empty vault state"
-    },
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-hostile-title-light.png",
-      "caption": "Hostile imported title renders inert"
-    }
-  ],
-  "try_it": [
-    {
-      "label": "Storybook health stories",
-      "command_or_url": "pnpm --filter @studge/design storybook (http://127.0.0.1:6006) -> 'Phase 10 / Health dashboard'",
-      "expect": "Demo vault scores 48/100 with tiles, ranked actions, blast radius, passkey portability; hostile-title story shows escaped text"
-    },
-    {
-      "label": "Demo score breakdown (seed 10, 40 fake accounts)",
-      "command_or_url": "design/stories/Health.stories.tsx demoReport(10)",
-      "expect": "score 48 = round(100 * sum(w*p)/sum(w)); counts: breached 7, weak 7, reused 1, old 2, no-2fa 5, passkey-capable-password-only 2, fallback 1, passkey-elsewhere 1; roots: gmail 14, outlook 11, carrier 15"
-    },
-    {
-      "label": "Desktop Health screen",
-      "command_or_url": "pnpm --filter studge-desktop tauri dev, unlock, nav -> Health",
-      "expect": "score ring + tiles + actions; HIBP banner says off unless enabled in Settings"
-    },
-    {
-      "label": "Extension popup Health tab",
-      "command_or_url": "pnpm --filter studge-extension build:chrome, load dist/chrome unpacked",
-      "expect": "Health tab via shield icon; Settings toggle requests the pwnedpasswords permission only on enable"
-    }
-  ],
-  "risks": [
-    {
-      "title": "R-1002 dataset signed with dev key until founder's real key ships",
-      "severity": "medium",
-      "status": "open"
-    },
-    {
-      "title": "R-1005 extension sends browser UA (fetch forbids custom UA); Add-Padding mitigates",
-      "severity": "low",
-      "status": "accepted"
-    },
-    {
-      "title": "wasm size 2.64 -> 5.73 MiB (zxcvbn + dataset)",
-      "severity": "low",
-      "status": "accepted"
-    },
-    {
-      "title": "R-1008 breach check is one sequential request per unique prefix per manual refresh",
-      "severity": "low",
-      "status": "accepted"
-    }
-  ],
-  "links": [
-    {
-      "label": "Phase 10 prompt",
-      "url": "docs/planning/prompts/10-dashboard.md"
-    },
-    {
-      "label": "SPEC \u00a78",
-      "url": "docs/SPEC.md"
-    },
-    {
-      "label": "D-1001 / D-1002",
-      "url": "docs/DECISIONS.md"
-    }
-  ]
+  {
+   "n": 3,
+   "title": "relay: migration 0004, KT/invite/member routes, member-aware vault routes, log key from KT_LOG_KEY_PATH",
+   "state": "done",
+   "summary": "relay tests: 16 integration + 5 sharing HTTP tests green; fixed hex_bytes_max for variable-length CBOR and member-aware require_vault via vault_access",
+   "commit_sha": null
+  },
+  {
+   "n": 4,
+   "title": "cli share commands + core-wasm exports (wasm32 build green)",
+   "state": "done",
+   "summary": "cli/src/commands/share.rs; core-wasm Phase 11 block (7 exports)",
+   "commit_sha": null
+  },
+  {
+   "n": 5,
+   "title": "evil-relay/attack tests: sharing_attacks.rs (8 tests) + self-attack review (14 attacks)",
+   "state": "done",
+   "summary": "test-harness/tests/sharing_attacks.rs; THREAT_MODEL Phase 11 self-attack review",
+   "commit_sha": null
+  },
+  {
+   "n": 6,
+   "title": "full suite green: fmt, clippy -D warnings workspace, cargo test --workspace, deny, audit=baseline, wasm32 release",
+   "state": "done",
+   "summary": "see checks block",
+   "commit_sha": null
+  },
+  {
+   "n": 7,
+   "title": "push phase-11a-sharing-protocol and open PR (ASK FIRST)",
+   "state": "next",
+   "summary": "gh pr create --title 'Phase 11a: sharing protocol, capabilities and key transparency'",
+   "commit_sha": null
+  },
+  {
+   "n": 8,
+   "title": "Part B phase-11b-sharing-ui: desktop/extension sharing UI after Part A merges",
+   "state": "next",
+   "summary": "invite/safety-code/member management screens with @studge/design",
+   "commit_sha": null
+  }
+ ],
+ "checks": {
+  "fmt": "pass",
+  "clippy": "pass (--workspace --all-targets --all-features -D warnings)",
+  "tests": {
+   "passed": 448,
+   "failed": 0,
+   "ignored": 1,
+   "note": "core lib 316/1-ignored; relay integration 16 + sharing 5; harness evil-relay 18 + sharing_attacks 8; wasm 7; desktop 6; cli 11; sync 8"
+  },
+  "deny": "pass",
+  "audit": "2 known advisories, identical to main baseline (no new)",
+  "pnpm": "lint green; tests green (preview 46, design 64, desktop 11, extension 24); audit 0 findings",
+  "wasm32": "release build green; 6.20 MiB (was 5.73 MiB; +0.47 MiB from x-wing/mlkem)",
+  "updated_at": "2026-12-15"
+ },
+ "commits": [
+  {
+   "sha": "edd0419",
+   "msg": "feat(core): Phase 11a protocol foundations — X-Wing share-wraps, KT, capabilities, safety codes, invites"
+  }
+ ],
+ "screenshots": [
+  {
+   "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-light.png",
+   "caption": "Health dashboard, demo vault, light"
+  },
+  {
+   "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-dark.png",
+   "caption": "Health dashboard, demo vault, dark"
+  },
+  {
+   "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-breach-check-on-light.png",
+   "caption": "Breach check on, light"
+  },
+  {
+   "path": "screenshots/phase-10/phase-10-health-dashboard-empty-vault-light.png",
+   "caption": "Empty vault state"
+  },
+  {
+   "path": "screenshots/phase-10/phase-10-health-dashboard-hostile-title-light.png",
+   "caption": "Hostile imported title renders inert"
+  }
+ ],
+ "try_it": [
+  "cargo test -p studge-test-harness --test sharing_attacks  (8 adversarial tests)",
+  "cargo test -p studge-relay --test sharing  (5 HTTP tests: KT log, invites, members)",
+  "cargo test -p studge-core --lib share:: kt::  (KATs incl. draft-06 X-Wing vector, safety-code KAT)",
+  "studge share invite --vault <hex> --role editor   (CLI; prints link + 256-bit code)"
+ ],
+ "risks": [
+  {
+   "id": "R-1110",
+   "status": "accepted",
+   "note": "withheld ops/KT entries are detectable, never silent"
+  },
+  {
+   "id": "KT-LOG-KEY",
+   "status": "open",
+   "note": "KT_LOG_PUBLIC_KEY in core is a DEVELOPMENT key; founder must ship the real relay log pubkey before release"
+  },
+  {
+   "id": "R-1104",
+   "status": "mitigated",
+   "note": "a malicious viewer still reads (VK holder); rotation cuts them off (R-0105)"
+  }
+ ],
+ "links": [
+  {
+   "label": "SPEC §9",
+   "url": "docs/SPEC.md"
+  },
+  {
+   "label": "THREAT_MODEL R-1101..R-1112 + self-attack review",
+   "url": "docs/THREAT_MODEL.md"
+  },
+  {
+   "label": "PROGRESS.md Phase 11a",
+   "url": "docs/PROGRESS.md"
+  }
+ ]
 }
