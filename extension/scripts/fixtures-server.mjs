@@ -60,8 +60,10 @@ function readBody(req) {
   });
 }
 
-process.on("unhandledRejection", (e) => {
-  console.error("rp unhandledRejection:", String(e));
+process.on("unhandledRejection", () => {
+  // Static message only: never log the error text/stack (CodeQL
+  // js/stack-trace-exposure; this is a local test fixture).
+  console.error("rp unhandledRejection");
 });
 
 const rp = createServer(async (req, res) => {
@@ -136,10 +138,11 @@ const rp = createServer(async (req, res) => {
   }
   // static files (rp.html)
   return handler(req, res);
- } catch (e) {
-  console.error("rp handler error:", e && e.stack ? e.stack : String(e));
+ } catch {
+  // Static body only: never echo the error text/stack into the response
+  // (CodeQL js/stack-trace-exposure).
   res.writeHead(500, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: String(e) }));
+  res.end(JSON.stringify({ error: "internal fixture error" }));
  }
 });
 rp.listen(RP_PORT, "127.0.0.1", () => {
