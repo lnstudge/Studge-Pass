@@ -39,6 +39,10 @@ pub const RECOVERY_SHARE: &str = "studge/v1/recovery-share";
 /// Emergency-access grant context (Phase 12).
 pub const EMERGENCY_GRANT: &str = "studge/v1/emergency-grant";
 
+/// HIBP breach-cache encryption key derived from the VK (salt: vault id).
+/// Phase 10, D-1001.
+pub const HIBP_CACHE: &str = "studge/v1/hibp-cache";
+
 /// Key-transparency leaf context (Phase 11).
 pub const KT_ENTRY: &str = "studge/v1/kt-entry";
 

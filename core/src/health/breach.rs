@@ -10,7 +10,6 @@
 //! persisted or returned. Responses are parsed strictly and matched in
 //! constant time; padding entries (count 0) are ignored.
 
-use crate::crypto::error::{CryptoError, CryptoResult};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
@@ -27,7 +26,7 @@ pub const HIBP_RANGE_URL: &str = "https://api.pwnedpasswords.com/range/";
 pub trait BreachLookup {
     /// Fetch the suffix list for a 5-hex-char prefix. Implementations must send
     /// only the prefix, with `Add-Padding: true`, HTTPS only, and a timeout.
-    fn range(&self, prefix5: &str) -> CryptoResult<Vec<(String, u64)>>;
+    fn range(&self, prefix5: &str) -> Result<Vec<(String, u64)>, BreachError>;
 }
 
 /// Everything that can go wrong in a breach lookup. No variant carries the
@@ -119,14 +118,12 @@ pub fn password_in_range(suffixes: &[(String, u64)], password: &str) -> bool {
 }
 
 /// Convenience for trait users: prefix + lookup + match in one call.
-pub fn is_pwned(lookup: &dyn BreachLookup, password: &str) -> CryptoResult<bool> {
+pub fn is_pwned(lookup: &dyn BreachLookup, password: &str) -> Result<bool, BreachError> {
     let prefix = prefix5(password);
     if prefix.len() != 5 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(CryptoError::InvalidEncoding);
+        return Err(BreachError::BadPrefix);
     }
-    let suffixes = lookup
-        .range(&prefix)
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+    let suffixes = lookup.range(&prefix)?;
     Ok(password_in_range(&suffixes, password))
 }
 
@@ -142,9 +139,9 @@ impl StaticLookup {
 }
 
 impl BreachLookup for StaticLookup {
-    fn range(&self, prefix5: &str) -> CryptoResult<Vec<(String, u64)>> {
+    fn range(&self, prefix5: &str) -> Result<Vec<(String, u64)>, BreachError> {
         if prefix5.len() != 5 {
-            return Err(CryptoError::InvalidEncoding);
+            return Err(BreachError::BadPrefix);
         }
         Ok(self.map.get(prefix5).cloned().unwrap_or_default())
     }
@@ -178,7 +175,7 @@ mod tests {
         // A recording lookup captures what it was asked for.
         struct Recorder(std::cell::RefCell<Vec<String>>);
         impl BreachLookup for Recorder {
-            fn range(&self, prefix5: &str) -> CryptoResult<Vec<(String, u64)>> {
+            fn range(&self, prefix5: &str) -> Result<Vec<(String, u64)>, BreachError> {
                 self.0.borrow_mut().push(prefix5.to_string());
                 Ok(vec![])
             }

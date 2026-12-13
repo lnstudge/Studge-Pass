@@ -16,6 +16,7 @@
 //! - no `unwrap`/`expect`/`panic` on input; `#![forbid(unsafe_code)]` holds.
 
 pub mod breach;
+pub mod cache;
 pub mod sites;
 
 use crate::crypto::random;

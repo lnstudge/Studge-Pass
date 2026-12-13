@@ -1536,6 +1536,98 @@ pub fn hibp_match(suffixes_json: &str, password: &str) -> Result<bool, JsError> 
     hibp_match_inner(suffixes_json, password).map_err(JsError::from)
 }
 
+// ----- encrypted HIBP cache (SPEC §8.3, D-1001) -----
+//
+// One AEAD envelope (record type `hibp-cache`, vault-scoped) in the local
+// store's meta. Only 5-hex prefixes and public suffix lists are inside; the
+// password and full SHA-1 never touch the cache. Entries expire after 7
+// days; `hibp_cache_clear` wipes the blob (called when the user disables the
+// setting).
+
+fn hibp_cache_ctx(app: &mut App) -> WResult<([u8; 16], VaultKey)> {
+    let session = app.session.as_ref().ok_or(WasmError::Locked)?;
+    let account_key = session.account_key();
+    let vk_env = app
+        .store
+        .get_vault_key(&session.vault_id)
+        .map_err(WasmError::from)?
+        .ok_or(WasmError::NoAccount)?;
+    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(WasmError::from)?;
+    Ok((session.vault_id, vk))
+}
+
+/// Store cache entries: JSON array of {prefix, suffixes: [["SUFFIX", n]..],
+/// fetched_at_unix}. Replaces the whole cache.
+fn hibp_cache_put_inner(entries_json: &str) -> WResult<()> {
+    use studge_core::health::cache::{seal_cache, CacheEntry, HIBP_CACHE_META_KEY};
+    with_app(|app| {
+        let (vid, vk) = hibp_cache_ctx(app)?;
+        let entries: Vec<CacheEntry> =
+            serde_json::from_str(entries_json).map_err(|_| WasmError::InvalidRequest)?;
+        let env = seal_cache(&vk, &vid, &entries).map_err(WasmError::from)?;
+        let bytes = env.to_cbor().map_err(WasmError::from)?;
+        app.store
+            .put_meta(HIBP_CACHE_META_KEY, &bytes)
+            .map_err(WasmError::from)
+    })
+}
+
+/// Load live (non-expired) cache entries as the same JSON shape.
+/// Expired entries are pruned and the pruned cache is re-sealed.
+fn hibp_cache_get_inner(now_unix: u64) -> WResult<String> {
+    use studge_core::health::cache::{open_cache, seal_cache, HIBP_CACHE_META_KEY};
+    with_app(|app| {
+        let (vid, vk) = hibp_cache_ctx(app)?;
+        let Some(bytes) = app
+            .store
+            .get_meta(HIBP_CACHE_META_KEY)
+            .map_err(WasmError::from)?
+        else {
+            return Ok("[]".to_string());
+        };
+        let env =
+            studge_core::crypto::aead::Envelope::from_cbor(&bytes).map_err(WasmError::from)?;
+        let (fresh, pruned) = open_cache(&vk, &vid, &env, now_unix).map_err(WasmError::from)?;
+        if pruned {
+            let env2 = seal_cache(&vk, &vid, &fresh).map_err(WasmError::from)?;
+            let bytes2 = env2.to_cbor().map_err(WasmError::from)?;
+            app.store
+                .put_meta(HIBP_CACHE_META_KEY, &bytes2)
+                .map_err(WasmError::from)?;
+        }
+        serde_json::to_string(&fresh).map_err(|_| WasmError::Internal)
+    })
+}
+
+/// Wipe the cache entirely (HIBP disabled).
+fn hibp_cache_clear_inner() -> WResult<()> {
+    use studge_core::health::cache::HIBP_CACHE_META_KEY;
+    with_app(|app| {
+        let _ = hibp_cache_ctx(app)?; // must be unlocked
+        app.store
+            .delete_meta(HIBP_CACHE_META_KEY)
+            .map_err(WasmError::from)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_put(entries_json: &str) -> Result<(), JsError> {
+    hibp_cache_put_inner(entries_json).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_get(now_unix: u64) -> Result<String, JsError> {
+    hibp_cache_get_inner(now_unix).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_clear() -> Result<(), JsError> {
+    hibp_cache_clear_inner().map_err(JsError::from)
+}
+
 // ----- tests (native target; the wasm wrappers are exercised by the
 // extension's Playwright E2E) -----
 
@@ -1790,7 +1882,7 @@ mod tests {
         // the demo password is weak/reused-style: p must be 0.0, score 0
         assert_eq!(rep.items[0].protection, 0.0);
         assert_eq!(rep.score, 0);
-        assert!(rep.actions.len() >= 1);
+        assert!(!rep.actions.is_empty());
         // HIBP prefix: exactly 5 hex chars, never the full digest (R-1001)
         let pw = test_password();
         let prefix = hibp_prefix_inner(&pw);
@@ -1806,5 +1898,35 @@ mod tests {
         let suffix = &full[5..];
         let list = format!("[[\"{suffix}\", 7]]");
         assert!(hibp_match_inner(&list, &pw).expect("match"));
+    }
+
+    #[test]
+    fn hibp_cache_roundtrip_expiry_and_clear() {
+        let init = init_inner(&test_password()).expect("init");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        // empty cache reads as []
+        assert_eq!(hibp_cache_get_inner(1_000_000).expect("get"), "[]");
+        // put one fresh + one expired entry
+        let entries = r#"[{"prefix":"ABCDE","suffixes":[["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",3]],"fetched_at_unix":1000000},{"prefix":"F0F0F","suffixes":[],"fetched_at_unix":928000}]"#; // 6 days before base: fresh at +1h, expired at +8d
+        hibp_cache_put_inner(entries).expect("put");
+        let now = 1_000_000 + 3600; // 1h later: both entries still fresh
+        let got: serde_json::Value =
+            serde_json::from_str(&hibp_cache_get_inner(now).expect("get")).expect("json");
+        assert_eq!(got.as_array().expect("arr").len(), 2);
+        // 8 days later both expired -> pruned to []
+        let later = 1_000_000 + 8 * 24 * 3600;
+        let got: serde_json::Value =
+            serde_json::from_str(&hibp_cache_get_inner(later).expect("get")).expect("json");
+        assert_eq!(got.as_array().expect("arr").len(), 0);
+        // clear wipes it
+        hibp_cache_put_inner(entries).expect("put2");
+        hibp_cache_clear_inner().expect("clear");
+        assert_eq!(hibp_cache_get_inner(later).expect("get"), "[]");
+        // invalid prefix rejected
+        assert!(
+            hibp_cache_put_inner(r#"[{"prefix":"xyz","suffixes":[],"fetched_at_unix":1}]"#)
+                .is_err()
+        );
     }
 }

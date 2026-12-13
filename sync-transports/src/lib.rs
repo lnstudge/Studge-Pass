@@ -18,7 +18,9 @@
 #![forbid(unsafe_code)]
 
 pub mod folder;
+pub mod hibp;
 pub mod http;
 
 pub use folder::FolderTransport;
+pub use hibp::HibpLookup;
 pub use http::HttpRelayTransport;
