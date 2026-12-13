@@ -788,3 +788,31 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Options considered:** plaintext CXF JSON (unacceptable — it contains private keys and passwords), waiting for CXP (draft, no stable interop target), password-based encryption (reuses the master password — rejected: export files should be openable with the account key alone and never touch the password path).
 - **Why:** HPKE to the account key is already built, audited and wire-stable in v1; the envelope binds suite + account id in the AAD. When CXP stabilises, a CXP export can be added alongside without changing this one.
 - **Affects:** `core/src/export/cxf.rs`, `core/src/import/cxf.rs`, `core-wasm` export/import API. **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-1001 — Opt-in HIBP Pwned Passwords range lookup via an injected BreachLookup (Phase 10)
+
+- **Decision:** breach checks are offline-only by default (zxcvbn dictionaries +
+  keyed in-memory reuse scan). A user setting, OFF by default, enables
+  k-anonymity range queries to `https://api.pwnedpasswords.com/range/{prefix5}`
+  through a `BreachLookup` trait injected into core (same pattern as `Transport`),
+  so core still makes no network calls. Only the first 5 hex chars of the
+  password's SHA-1 leave the device (computed with the `sha1` crate, approved by
+  the founder for this single non-security format-matching use); `Add-Padding: true`;
+  fixed `User-Agent: studge-pass`; 10 s timeout; one request per unique prefix,
+  at most one in flight; encrypted 7-day cache in the vault store (AAD record
+  type `hibp-cache`, keyed by item id + password-version hash, never the
+  password). The full SHA-1 and the password are never logged, persisted or sent;
+  a unit test pins that only 5 hex chars cross the BreachLookup boundary. On
+  wasm32 the Rust trait cannot be implemented from JS, so the extension computes
+  the prefix via a pure core function and does the `fetch` in the background
+  worker, feeding the parsed suffixes back into core's matcher.
+- **Options considered:** always-on HIBP (rejected: network by default), offline
+  bundled hash list only (kept as the default; a static list drifts), full-hash
+  upload (never: defeats k-anonymity).
+- **Why:** SPEC §8.3 v1 said "no range queries in v1"; this amends it to opt-in per
+  product decision, with the trait keeping core network-free and the extension
+  using `optional_host_permissions` requested only while the setting is on.
+- **Affects:** `core/src/health/` (`BreachLookup`, prefix/match functions),
+  `sync-transports` (desktop reqwest impl), `extension/src/background.ts`
+  (fetch impl), `docs/SPEC.md` §8.3, THREAT_MODEL R-1001.
+  **Status:** Approved by founder (2026-12-13, with the SPEC diff shown first).

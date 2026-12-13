@@ -437,6 +437,8 @@ The following bugs were found in the PR review and fixed before merge:
 | R-0906 | CXF export file leaks plaintext credentials | high | Mitigated | Export is HPKE-sealed (X25519+ChaCha20-Poly1305) to the account identity key before leaving core; the CBOR envelope binds suite/record-type/account-id and the account id is in the HPKE AAD; import rejects envelopes for another account; tamper test flips a ciphertext byte and expects AEAD failure (D-0905) |
 | R-0907 | CXF import of a malicious file injects crafted items | medium | Mitigated | Strict JSON (`deny_unknown_fields`, closed credential-type set, version check, 64 MiB cap); passkey PKCS#8 keys are validated with p256 before entering the vault; everything maps through `ParsedItem` template validation (R-0114) |
 
+| R-1001 | HIBP range lookup leaks password info or metadata to the network | medium | Mitigated-if-enabled | Off by default in all settings and fixtures; only the 5-hex-char SHA-1 prefix leaves the device (k-anonymity), with `Add-Padding: true`, fixed `User-Agent: studge-pass`, no account id/URL/item data; the operator still learns prefix + timing + client IP, which is why it is opt-in with a pre-enable explanation; responses parsed strictly (hex `SUFFIX:COUNT` lines only, size cap, constant-time compare) and cached AEAD-encrypted for 7 days; the extension requests the `api.pwnedpasswords.com` host permission only while enabled; unit test pins that only 5 hex chars cross the BreachLookup boundary; full SHA-1 and password never logged or persisted |
+
 <!-- THREAT-END -->
 
 ## Phase 6 self-attack review
