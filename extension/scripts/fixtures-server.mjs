@@ -100,7 +100,7 @@ const rp = createServer(async (req, res) => {
         creds.set(username, credential);
       }
       return json({ verified: verification.verified });
-    } catch (e) {
+    } catch {
       return json({ verified: false, error: "verification failed" }, 400);
     }
   }
@@ -132,7 +132,7 @@ const rp = createServer(async (req, res) => {
         stored.counter = verification.authenticationInfo.newCounter;
       }
       return json({ verified: verification.verified });
-    } catch (e) {
+    } catch {
       return json({ verified: false, error: "verification failed" }, 400);
     }
   }
