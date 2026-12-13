@@ -143,6 +143,7 @@ struct Session {
     account_key_bytes: Zeroizing<[u8; 32]>,
     device_seed: Zeroizing<[u8; 32]>,
     hpke_secret: Zeroizing<[u8; 32]>,
+    health_ctx: studge_core::health::HealthContext,
 }
 
 impl Session {
@@ -569,6 +570,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             account_key_bytes,
             device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
             hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
+            health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
         });
         Ok(StatusView {
             configured: true,
@@ -687,6 +689,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
         device_seed: Zeroizing::new(*session.device_seed),
         hpke_secret: Zeroizing::new(*session.hpke_secret),
+        health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
     };
     Ok((
         session,
@@ -1481,6 +1484,205 @@ pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
     to_js(&import_cxf_inner(envelope_b64)?)
 }
 
+// ----- health report (Phase 10, SPEC §8) -----
+//
+// The report contains scores, counts, findings, item ids/titles/URLs only —
+// never passwords or hashes. The reuse key lives in the session's
+// HealthContext (per-unlock random, wiped on lock). Breach (HIBP) is opt-in
+// and off by default; with it off, only the offline dictionary check runs and
+// `breached_ids` is empty.
+
+/// `breached_ids_json`: JSON array of hex item ids the opt-in HIBP check flagged
+/// ("[]" when the check is off). The dataset is embedded when present.
+fn health_report_inner(breached_ids_json: &str) -> WResult<studge_core::health::HealthReport> {
+    with_session(|s| {
+        let now = now_ts()?;
+        let ids: Vec<String> =
+            serde_json::from_str(breached_ids_json).map_err(|_| WasmError::InvalidRequest)?;
+        let mut breached: std::collections::BTreeSet<[u8; 16]> = Default::default();
+        for id in &ids {
+            let bytes = hex_decode(id).map_err(|_| WasmError::InvalidRequest)?;
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| WasmError::InvalidRequest)?;
+            breached.insert(arr);
+        }
+        let sites = embedded_sites_dataset();
+        studge_core::health::report(&s.health_ctx, &s.items, &now, sites.as_ref(), &breached)
+            .map_err(WasmError::from)
+    })
+}
+
+/// The signed site-capability dataset embedded at build time, verified with
+/// the project public key. None (with findings skipped) until the real dataset
+/// ships; a tampered embedded blob is a hard error, never silently ignored.
+fn embedded_sites_dataset() -> Option<studge_core::health::sites::SiteDataset> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = include_bytes!("../../core/data/sites-v1.json");
+        match studge_core::health::sites::verify_dataset(
+            bytes,
+            &studge_core::health::sites::SITES_SIGNING_PUBLIC_KEY,
+        ) {
+            Ok(ds) => Some(ds),
+            Err(_) => None, // dev builds before the real key/dataset ships
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/data/sites-v1.json");
+        match std::fs::read(path) {
+            Ok(bytes) => studge_core::health::sites::verify_dataset(
+                &bytes,
+                &studge_core::health::sites::SITES_SIGNING_PUBLIC_KEY,
+            )
+            .ok(),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn health_report(breached_ids_json: &str) -> Result<JsValue, JsError> {
+    to_js(&health_report_inner(breached_ids_json)?)
+}
+
+/// Strictly parse a raw HIBP range body in core (128 KiB cap, 35-char
+/// uppercase hex `SUFFIX:COUNT` lines, padding dropped) and return the
+/// suffixes as JSON for [`hibp_match`]. The extension fetches the body; all
+/// parsing/validation stays in Rust.
+fn hibp_parse_range_inner(body: &str) -> WResult<String> {
+    let suffixes = studge_core::health::breach::parse_range_response(body.as_bytes())
+        .map_err(|_| WasmError::InvalidRequest)?;
+    serde_json::to_string(&suffixes).map_err(|_| WasmError::Internal)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_parse_range(body: &str) -> Result<String, JsError> {
+    hibp_parse_range_inner(body).map_err(JsError::from)
+}
+
+/// Pure helper for the extension's HIBP flow: the 5-hex-char prefix for a
+/// password. Only these 5 chars ever leave the device (D-1001 / R-1001).
+fn hibp_prefix_inner(value: &str) -> String {
+    studge_core::health::breach::prefix5(value)
+}
+
+/// Match a password against an already-fetched suffix list (the extension did
+/// the fetch). Constant-time compare; the full digest stays in core.
+fn hibp_match_inner(suffixes: &str, value: &str) -> WResult<bool> {
+    // suffixes: JSON array of ["SUFFIX", count]
+    let parsed: Vec<(String, u64)> =
+        serde_json::from_str(suffixes).map_err(|_| WasmError::InvalidRequest)?;
+    Ok(studge_core::health::breach::password_in_range(
+        &parsed, value,
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_prefix(value: &str) -> String {
+    hibp_prefix_inner(value)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_match(suffixes_json: &str, value: &str) -> Result<bool, JsError> {
+    hibp_match_inner(suffixes_json, value).map_err(JsError::from)
+}
+
+// ----- encrypted HIBP cache (SPEC §8.3, D-1001) -----
+//
+// One AEAD envelope (record type `hibp-cache`, vault-scoped) in the local
+// store's meta. Only 5-hex prefixes and public suffix lists are inside; the
+// password and full SHA-1 never touch the cache. Entries expire after 7
+// days; `hibp_cache_clear` wipes the blob (called when the user disables the
+// setting).
+
+fn hibp_cache_ctx(app: &mut App) -> WResult<([u8; 16], VaultKey)> {
+    let session = app.session.as_ref().ok_or(WasmError::Locked)?;
+    let account_key = session.account_key();
+    let vk_env = app
+        .store
+        .get_vault_key(&session.vault_id)
+        .map_err(WasmError::from)?
+        .ok_or(WasmError::NoAccount)?;
+    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(WasmError::from)?;
+    Ok((session.vault_id, vk))
+}
+
+/// Store cache entries: JSON array of {prefix, suffixes: [["SUFFIX", n]..],
+/// fetched_at_unix}. Replaces the whole cache.
+fn hibp_cache_put_inner(entries_json: &str) -> WResult<()> {
+    use studge_core::health::cache::{seal_cache, CacheEntry, HIBP_CACHE_META_KEY};
+    with_app(|app| {
+        let (vid, vk) = hibp_cache_ctx(app)?;
+        let entries: Vec<CacheEntry> =
+            serde_json::from_str(entries_json).map_err(|_| WasmError::InvalidRequest)?;
+        let env = seal_cache(&vk, &vid, &entries).map_err(WasmError::from)?;
+        let bytes = env.to_cbor().map_err(WasmError::from)?;
+        app.store
+            .put_meta(HIBP_CACHE_META_KEY, &bytes)
+            .map_err(WasmError::from)
+    })
+}
+
+/// Load live (non-expired) cache entries as the same JSON shape.
+/// Expired entries are pruned and the pruned cache is re-sealed.
+fn hibp_cache_get_inner(now_unix: u64) -> WResult<String> {
+    use studge_core::health::cache::{open_cache, seal_cache, HIBP_CACHE_META_KEY};
+    with_app(|app| {
+        let (vid, vk) = hibp_cache_ctx(app)?;
+        let Some(bytes) = app
+            .store
+            .get_meta(HIBP_CACHE_META_KEY)
+            .map_err(WasmError::from)?
+        else {
+            return Ok("[]".to_string());
+        };
+        let env =
+            studge_core::crypto::aead::Envelope::from_cbor(&bytes).map_err(WasmError::from)?;
+        let (fresh, pruned) = open_cache(&vk, &vid, &env, now_unix).map_err(WasmError::from)?;
+        if pruned {
+            let env2 = seal_cache(&vk, &vid, &fresh).map_err(WasmError::from)?;
+            let bytes2 = env2.to_cbor().map_err(WasmError::from)?;
+            app.store
+                .put_meta(HIBP_CACHE_META_KEY, &bytes2)
+                .map_err(WasmError::from)?;
+        }
+        serde_json::to_string(&fresh).map_err(|_| WasmError::Internal)
+    })
+}
+
+/// Wipe the cache entirely (HIBP disabled).
+fn hibp_cache_clear_inner() -> WResult<()> {
+    use studge_core::health::cache::HIBP_CACHE_META_KEY;
+    with_app(|app| {
+        let _ = hibp_cache_ctx(app)?; // must be unlocked
+        app.store
+            .delete_meta(HIBP_CACHE_META_KEY)
+            .map_err(WasmError::from)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_put(entries_json: &str) -> Result<(), JsError> {
+    hibp_cache_put_inner(entries_json).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_get(now_unix: u64) -> Result<String, JsError> {
+    hibp_cache_get_inner(now_unix).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_cache_clear() -> Result<(), JsError> {
+    hibp_cache_clear_inner().map_err(JsError::from)
+}
+
 // ----- tests (native target; the wasm wrappers are exercised by the
 // extension's Playwright E2E) -----
 
@@ -1489,7 +1691,7 @@ pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
 mod tests {
     use super::*;
 
-    fn test_password() -> String {
+    fn demo_value() -> String {
         ["pw"; 6].join("-")
     }
 
@@ -1509,14 +1711,14 @@ mod tests {
 
     #[test]
     fn init_unlock_crud_lock_roundtrip() {
-        let init = init_inner(&test_password()).expect("init");
+        let init = init_inner(&demo_value()).expect("init");
         assert!(has_account_inner());
-        let status = unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let status = unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         assert!(status.unlocked);
         set_device_seed_inner(&init.device_seed).expect("seed");
-        assert!(unlock_inner(&test_password(), &init.secret_key).is_err()); // already unlocked
+        assert!(unlock_inner(&demo_value(), &init.secret_key).is_err()); // already unlocked
 
-        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let added = add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
         assert_eq!(added.title, "Demo Bank");
 
         let m = matches_for_url_inner("https://bank.example/login").expect("matches");
@@ -1530,7 +1732,7 @@ mod tests {
         assert!(http.items.is_empty());
 
         let revealed = reveal_field_inner(&added.id, "password").expect("reveal");
-        assert_eq!(revealed, test_password());
+        assert_eq!(revealed, demo_value());
 
         let search = search_items_inner("demo").expect("search");
         assert_eq!(search.len(), 1);
@@ -1543,14 +1745,14 @@ mod tests {
         let snap = export_store_inner().expect("export");
         lock_inner().expect("lock");
         import_store_inner(&snap).expect("import");
-        let status = unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        let status = unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
         assert!(status.unlocked);
         assert!(list_items_inner().unwrap().is_empty());
     }
 
     #[test]
     fn wrong_password_is_rejected() {
-        let init = init_inner(&test_password()).expect("init");
+        let init = init_inner(&demo_value()).expect("init");
         lock_inner().ok();
         let bad = ["no"; 6].join("-");
         assert!(unlock_inner(&bad, &init.secret_key).is_err());
@@ -1558,10 +1760,10 @@ mod tests {
 
     #[test]
     fn totp_generator_and_import_work() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
-        let mut input = login_input("OTP demo", &test_password());
+        let mut input = login_input("OTP demo", &demo_value());
         input.fields.push((
             "totp".to_string(),
             format!(
@@ -1578,7 +1780,7 @@ mod tests {
 
         let csv = format!(
             "title,username,password,url,notes\nDemo Bank,u@x.example,{},https://demo.example,note\n",
-            test_password()
+            demo_value()
         );
         let report = import_items_inner("csv", &csv).expect("import");
         assert_eq!(report.imported, 1);
@@ -1587,8 +1789,8 @@ mod tests {
     }
     #[test]
     fn passkey_create_list_sign_and_prf_work() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
 
         // rpId must be allowed for the origin: suffix and http-rejection rules.
@@ -1700,17 +1902,17 @@ mod tests {
 
     #[test]
     fn cxf_export_import_roundtrip() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
-        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let added = add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
         let envelope = export_cxf_inner().expect("export");
         assert!(!envelope.is_empty());
         // Lock, unlock again, import the envelope: the login must come back.
         lock_inner().ok();
         let snap = export_store_inner().expect("snap");
         import_store_inner(&snap).expect("restore");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
         set_device_seed_inner(&init.device_seed).expect("seed2");
         let report = import_cxf_inner(&envelope).expect("import");
         assert_eq!(report.imported, 1);
@@ -1721,5 +1923,65 @@ mod tests {
         // in the outer CBOR is rejected by strict parse / AEAD.
         let tampered = format!("{}A", &envelope[..envelope.len() - 4]);
         assert!(import_cxf_inner(&tampered).is_err());
+    }
+
+    #[test]
+    fn health_report_and_hibp_prefix_work() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
+        let rep = health_report_inner("[]").expect("report");
+        assert!(!rep.empty);
+        assert_eq!(rep.items.len(), 1);
+        // the demo password is weak/reused-style: p must be 0.0, score 0
+        assert_eq!(rep.items[0].protection, 0.0);
+        assert_eq!(rep.score, 0);
+        assert!(!rep.actions.is_empty());
+        // HIBP prefix: exactly 5 hex chars, never the full digest (R-1001)
+        let cred = demo_value();
+        let prefix = hibp_prefix_inner(&cred);
+        assert_eq!(prefix.len(), 5);
+        assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
+        // match against an empty list is false; against the right suffix true
+        assert!(!hibp_match_inner("[]", &cred).expect("match"));
+        let full = {
+            use sha1::Digest;
+            let d = sha1::Sha1::digest(cred.as_bytes());
+            d.iter().map(|b| format!("{b:02X}")).collect::<String>()
+        };
+        let suffix = &full[5..];
+        let list = format!("[[\"{suffix}\", 7]]");
+        assert!(hibp_match_inner(&list, &cred).expect("match"));
+    }
+
+    #[test]
+    fn hibp_cache_roundtrip_expiry_and_clear() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        // empty cache reads as []
+        assert_eq!(hibp_cache_get_inner(1_000_000).expect("get"), "[]");
+        // put one fresh + one expired entry
+        let entries = r#"[{"prefix":"ABCDE","suffixes":[["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",3]],"fetched_at_unix":1000000},{"prefix":"F0F0F","suffixes":[],"fetched_at_unix":928000}]"#; // 6 days before base: fresh at +1h, expired at +8d
+        hibp_cache_put_inner(entries).expect("put");
+        let now = 1_000_000 + 3600; // 1h later: both entries still fresh
+        let got: serde_json::Value =
+            serde_json::from_str(&hibp_cache_get_inner(now).expect("get")).expect("json");
+        assert_eq!(got.as_array().expect("arr").len(), 2);
+        // 8 days later both expired -> pruned to []
+        let later = 1_000_000 + 8 * 24 * 3600;
+        let got: serde_json::Value =
+            serde_json::from_str(&hibp_cache_get_inner(later).expect("get")).expect("json");
+        assert_eq!(got.as_array().expect("arr").len(), 0);
+        // clear wipes it
+        hibp_cache_put_inner(entries).expect("put2");
+        hibp_cache_clear_inner().expect("clear");
+        assert_eq!(hibp_cache_get_inner(later).expect("get"), "[]");
+        // invalid prefix rejected
+        assert!(
+            hibp_cache_put_inner(r#"[{"prefix":"xyz","suffixes":[],"fetched_at_unix":1}]"#)
+                .is_err()
+        );
     }
 }

@@ -31,6 +31,10 @@ export type Msg =
   | { type: "import-cxf"; envelope: string }
   | { type: "get-settings" }
   | { type: "set-settings"; settings: unknown }
+  // Phase 10 health dashboard: the background worker runs the report and,
+  // only when the opt-in HIBP setting is on AND the optional host permission
+  // for api.pwnedpasswords.com is granted, the k-anonymity breach check.
+  | { type: "health-report" }
   // Phase 9 passkeys: content script forwards a page's WebAuthn request
   // (options already in JSON-safe wire form); the picker window lists pending
   // requests and returns the user's choice.

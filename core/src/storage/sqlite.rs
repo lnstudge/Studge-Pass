@@ -295,6 +295,16 @@ impl LocalStore for SqliteStore {
             .map_err(|_| CoreError::StorageFailure)
     }
 
+    fn delete_meta(&mut self, key: &str) -> CoreResult<()> {
+        if key == META_SCHEMA_VERSION {
+            return Err(CoreError::StorageFailure);
+        }
+        self.connection
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
+
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()> {
         for table in ["ops", "heads", "vault_keys"] {
             self.connection

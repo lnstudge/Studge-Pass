@@ -237,6 +237,11 @@ fn cxf_item_to_parsed(item: &CxfItem) -> Result<ParsedItem, SkipReason> {
             }
         }
     }
+    if parsed.kind == ItemKind::Passkey && !parsed.tags.iter().any(|t| t == "source:cxf-import") {
+        // Non-secret import metadata: the health dashboard's "passkey came
+        // from another manager" finding reads this tag.
+        parsed.tags.push("source:cxf-import".to_string());
+    }
     if parsed.fields.iter().all(|(n, _)| n != "title") {
         return Err(SkipReason::MissingTitle);
     }

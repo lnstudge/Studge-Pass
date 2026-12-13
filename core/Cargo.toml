@@ -18,6 +18,10 @@ getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hkdf = "0.13.0"
 hpke = { version = "0.15.1", default-features = false, features = ["x25519", "chacha", "getrandom", "alloc"] }
 sha2 = "0.11.1"
+# Phase 10 (D-1001): SHA-1 is used ONLY to compute the 5-hex-char HIBP range
+# prefix (format compatibility, not a security use — approved by the founder).
+# The full digest never leaves the process: never logged, persisted or sent.
+sha1 = "0.11.0"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
@@ -42,6 +46,8 @@ sha2_kex = { version = "0.10.9", package = "sha2" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std", "otpauth", "zeroize"] }
+# Phase 10 health scoring (SPEC §8): zxcvbn is on the AGENTS.md approved list.
+zxcvbn = "3.1.2"
 psl = "2.1.276"
 
 # SQLite is native-only: the browser extension builds core for

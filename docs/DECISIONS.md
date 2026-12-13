@@ -788,3 +788,70 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Options considered:** plaintext CXF JSON (unacceptable — it contains private keys and passwords), waiting for CXP (draft, no stable interop target), password-based encryption (reuses the master password — rejected: export files should be openable with the account key alone and never touch the password path).
 - **Why:** HPKE to the account key is already built, audited and wire-stable in v1; the envelope binds suite + account id in the AAD. When CXP stabilises, a CXP export can be added alongside without changing this one.
 - **Affects:** `core/src/export/cxf.rs`, `core/src/import/cxf.rs`, `core-wasm` export/import API. **Status:** Approved by founder (Phase 9 plan, 2026-12-11).
+
+## D-1001 — Opt-in HIBP Pwned Passwords range lookup via an injected BreachLookup (Phase 10)
+
+- **Decision:** breach checks are offline-only by default (zxcvbn dictionaries +
+  keyed in-memory reuse scan). A user setting, OFF by default, enables
+  k-anonymity range queries to `https://api.pwnedpasswords.com/range/{prefix5}`
+  through a `BreachLookup` trait injected into core (same pattern as `Transport`),
+  so core still makes no network calls. Only the first 5 hex chars of the
+  password's SHA-1 leave the device (computed with the `sha1` crate, approved by
+  the founder for this single non-security format-matching use); `Add-Padding: true`;
+  fixed `User-Agent: studge-pass`; 10 s timeout; one request per unique prefix,
+  at most one in flight; encrypted 7-day cache in the vault store (AAD record
+  type `hibp-cache`, keyed by item id + password-version hash, never the
+  password). The full SHA-1 and the password are never logged, persisted or sent;
+  a unit test pins that only 5 hex chars cross the BreachLookup boundary. On
+  wasm32 the Rust trait cannot be implemented from JS, so the extension computes
+  the prefix via a pure core function and does the `fetch` in the background
+  worker, feeding the parsed suffixes back into core's matcher.
+- **Options considered:** always-on HIBP (rejected: network by default), offline
+  bundled hash list only (kept as the default; a static list drifts), full-hash
+  upload (never: defeats k-anonymity).
+- **Why:** SPEC §8.3 v1 said "no range queries in v1"; this amends it to opt-in per
+  product decision, with the trait keeping core network-free and the extension
+  using `optional_host_permissions` requested only while the setting is on.
+- **Affects:** `core/src/health/` (`BreachLookup`, prefix/match functions),
+  `sync-transports` (desktop reqwest impl), `extension/src/background.ts`
+  (fetch impl), `docs/SPEC.md` §8.3, THREAT_MODEL R-1001.
+  **Status:** Approved by founder (2026-12-13, with the SPEC diff shown first).
+
+## D-1002 — Signed site-capability dataset built from 2factorauth/twofactorauth (Phase 10)
+
+- **Decision:** ship a compact, signed site-capability dataset compiled by
+  `tools/build-sites.mjs` from a pinned checkout of
+  `2factorauth/twofactorauth` @ `04cbdd2a85a47086890b6f939be5d3042ca4a822`
+  (2577 entries at that SHA). Source licence: **MIT** (LICENSE.md, © 2021-
+  2factorauth and Contributors) — permissive, compatible with GPL/AGPL
+  distribution; the licence text stays in the source repo and is cited here.
+  Upstream schema: `entries/<letter>/<domain>.json`, each
+  `{ "<Name>": { "domain": ..., "tfa": ["totp", ...], ... } }`; `tfa` is
+  absent for sites with no known 2FA (treated as `[]`).
+- **Mapping (v1):** `domain` (lowercased, ASCII-only enforced so JS sort ==
+  UTF-8 byte order == Rust `BTreeMap`) → `{ passkey, twofa, change_password_url }`.
+  Upstream has **no passkey field**, so `passkey = tfa includes "u2f" or
+  "webauthn"` — a documented heuristic (security-key support implies WebAuthn
+  on the major sites); upstream has **no change-password URL field**, so
+  `change_password_url` is omitted (null) in v1. `twofa` is the normalised
+  upstream `tfa` list.
+- **Signing:** the canonical JSON `{"version":1,"sites":{...}}` (compact,
+  sorted domains, site fields in declaration order) is signed with the
+  project Ed25519 key (context `studge/v1/sites-dataset` handled by the
+  signing key usage; the signed bytes are the canonical JSON itself). The
+  private key lives only in `STUDGE_SITES_SIGNING_KEY` outside the repo; the
+  public key is the constant `SITES_SIGNING_PUBLIC_KEY` in
+  `core/src/health/sites.rs`. The signed dataset is embedded at
+  `core/data/sites-v1.json` and verified on load with a hard error on any
+  failure — the UI shows "capability data unavailable", never unsigned data.
+  A unit test pins the exact canonical bytes so the Node tool and Rust stay
+  byte-compatible; `cargo test` verifies the embedded file against the
+  constant, which is the CI tamper check (CI has no private key and cannot
+  re-sign).
+- **Options considered:** per-site network lookups (rejected by SPEC §8:
+  no per-site lookups, device-side only), bundling upstream raw files
+  (rejected: 2577 files vs one 210 KB signed file), trusting unsigned data
+  (never).
+- **Affects:** `tools/build-sites.mjs`, `core/src/health/sites.rs`,
+  `core/data/sites-v1.json`, extension/desktop dataset loading.
+  **Status:** Proposed (Phase 10).

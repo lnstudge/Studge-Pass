@@ -110,6 +110,11 @@ impl LocalStore for MemoryStore {
         Ok(self.meta.get(key).cloned())
     }
 
+    fn delete_meta(&mut self, key: &str) -> CoreResult<()> {
+        self.meta.remove(key);
+        Ok(())
+    }
+
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()> {
         self.ops.retain(|(id, _), _| id != vault_id);
         self.heads.remove(vault_id);

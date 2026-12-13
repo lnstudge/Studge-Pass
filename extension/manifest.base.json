@@ -24,6 +24,9 @@
     "activeTab",
     "idle"
   ],
+  "optional_host_permissions": [
+    "https://api.pwnedpasswords.com/*"
+  ],
   "content_scripts": [
     {
       "matches": [

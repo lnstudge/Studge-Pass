@@ -989,10 +989,25 @@ never inferred from the URL by a third party (no favicon or reputation lookups).
 
 - Empty vault: score `100`, displayed with an explicit “nothing to score yet”
   state rather than a perfect score. **PROPOSED** (D-0116).
-- Breach and reuse checks run locally: a bundled list of breached password
-  hashes (offline, no network) and an in-vault reuse scan. No range queries to
-  third-party services in v1; a future k-anonymity lookup would be a Transport
-  call and a product decision.
+- Breach and reuse checks run locally by default: zxcvbn's built-in
+  dictionaries flag common/breached-style passwords (score <= 1 with a
+  dictionary match), and an in-vault reuse scan compares keyed BLAKE3 hashes
+  of the normalised password, in memory only. No network calls in v1 by default.
+- **Opt-in HIBP range lookup (D-1001):** the user setting "Check passwords
+  against Have I Been Pwned" (OFF by default, with a pre-enable explanation of
+  what leaves the device: the first 5 hex characters of the password's SHA-1,
+  nothing else) enables a k-anonymity range query through the injected
+  `BreachLookup` trait — core itself still makes no network calls. Requests
+  carry `Add-Padding: true`, a fixed `User-Agent: studge-pass`, a 10 s timeout,
+  HTTPS to `https://api.pwnedpasswords.com/range/{prefix}` only, one request
+  per unique prefix, at most one in flight. Responses are parsed strictly
+  (size cap; `SUFFIX:COUNT` hex lines only; suffix compared in constant time;
+  padding entries with count 0 ignored). Results are cached AEAD-encrypted in
+  the vault store (AAD record type `hibp-cache`, keyed by item id + a hash of
+  the password version, never the password) with a 7-day expiry; the cache is
+  cleared when the setting is turned off. See THREAT_MODEL R-1001 for what the
+  network operator can observe. The full SHA-1 and the password are never logged,
+  persisted, or sent.
 - The score is recomputed on unlock and after every vault change; it never leaves
   the device.
 - Rounding is half-up to the nearest integer; the dashboard shows the integer and

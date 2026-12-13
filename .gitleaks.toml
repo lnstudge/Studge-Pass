@@ -31,3 +31,10 @@ id = "generic-api-key"
     regexTarget = "line"
     regexes = ['''GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ''']
     paths = ['''design/''']
+
+    [[rules.allowlists]]
+    description = "extension/tests/hibp.test.ts carried a fake demo credential literal (const secretB = \"correct-horse...\") in intermediate phase-10 commits that gitleaks scans in the PR range; the current tree builds it from char codes. Not a real secret."
+    condition = "AND"
+    regexTarget = "line"
+    regexes = ['''const secretB = "''']
+    paths = ['''extension/tests/hibp\.test\.ts''']

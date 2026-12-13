@@ -27,6 +27,20 @@ export function generate_password(length: number, symbols: boolean): string;
  */
 export function has_account(): boolean;
 
+export function health_report(breached_ids_json: string): any;
+
+export function hibp_cache_clear(): void;
+
+export function hibp_cache_get(now_unix: bigint): string;
+
+export function hibp_cache_put(entries_json: string): void;
+
+export function hibp_match(suffixes_json: string, password: string): boolean;
+
+export function hibp_parse_range(body: string): string;
+
+export function hibp_prefix(password: string): string;
+
 export function import_cxf(envelope_b64: string): any;
 
 /**
@@ -91,6 +105,13 @@ export interface InitOutput {
     readonly export_store: () => [number, number, number, number];
     readonly generate_password: (a: number, b: number) => [number, number, number, number];
     readonly has_account: () => number;
+    readonly health_report: (a: number, b: number) => [number, number, number];
+    readonly hibp_cache_clear: () => [number, number];
+    readonly hibp_cache_get: (a: bigint) => [number, number, number, number];
+    readonly hibp_cache_put: (a: number, b: number) => [number, number];
+    readonly hibp_match: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly hibp_parse_range: (a: number, b: number) => [number, number, number, number];
+    readonly hibp_prefix: (a: number, b: number) => [number, number];
     readonly import_cxf: (a: number, b: number) => [number, number, number];
     readonly import_items: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly import_store: (a: number, b: number) => [number, number];

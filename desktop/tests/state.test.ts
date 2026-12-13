@@ -84,7 +84,7 @@ describe("phase 7 flows", () => {
   it("copied uses the configured clipboard seconds", () => {
     const withSettings = reducer(initialState, {
       type: "settings",
-      settings: { auto_lock_minutes: 5, clipboard_seconds: 10, theme: "system", language: "en" },
+      settings: { auto_lock_minutes: 5, clipboard_seconds: 10, theme: "system", language: "en", hibp_enabled: false },
     });
     const s = reducer(withSettings, { type: "copied", value: "v", field: "password" });
     expect(s.clipboard?.secondsLeft).toBe(10);

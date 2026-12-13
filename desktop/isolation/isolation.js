@@ -27,6 +27,7 @@
     "templates",
     "get_settings",
     "set_settings",
+    "health_report",
   ];
 
   window.__TAURI_ISOLATION_HOOK__ = function (payload) {

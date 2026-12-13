@@ -17,6 +17,7 @@ import {
   type Settings,
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
+import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
 import {
   allowCredentialIds,
   b64urlEncode,
@@ -132,6 +133,10 @@ async function fillIntoFrame(req: FillRequest, itemId: string): Promise<{ ok: bo
     // Best-effort clear of the locals (JS strings cannot be zeroized).
     void payload;
   }
+}
+
+async function hibpPermissionGranted(): Promise<boolean> {
+  return browser.permissions.contains(HIBP_PERMISSION);
 }
 
 async function handleCommand(command: string): Promise<void> {
@@ -727,13 +732,40 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         await persistStore();
         return { type: "import-report", report };
       }
+      case "health-report": {
+        // (permission check helper lives here; lib/hibp stays polyfill-free)
+        const st = settings ?? (await loadSettings());
+        let breached: string[] = [];
+        let hibpState: "off" | "denied" | "ran" = "off";
+        if (st.hibpEnabled) {
+          if (await hibpPermissionGranted()) {
+            hibpState = "ran";
+            breached = await runBreachCheck(c, persistStore);
+          } else {
+            hibpState = "denied";
+          }
+        }
+        const report = c.health_report(JSON.stringify(breached)) as unknown as Record<string, unknown> & { hibp?: string };
+        report.hibp = hibpState;
+        return { type: "health-report", report };
+      }
       case "get-settings":
         settings = await loadSettings();
         return { type: "settings", settings };
       case "set-settings": {
         const { settings: next } = msg as unknown as { settings: Settings };
+        const prev = settings ?? (await loadSettings());
         settings = sanitizeSettings(next);
         await saveSettings(settings);
+        // Switching the breach check off wipes the encrypted cache.
+        if (prev.hibpEnabled && !settings.hibpEnabled) {
+          try {
+            c.hibp_cache_clear();
+            await persistStore();
+          } catch {
+            // locked or no cache: nothing to wipe
+          }
+        }
         return { type: "settings", settings };
       }
       case "webauthn-request": {
@@ -782,6 +814,7 @@ function sanitizeSettings(s: Settings): Settings {
     autoLockMinutes: Math.min(1440, Math.max(0, Math.floor(s.autoLockMinutes))),
     rememberKeys: s.rememberKeys === true,
     theme: s.theme === "dark" || s.theme === "light" ? s.theme : "system",
+    hibpEnabled: s.hibpEnabled === true,
   };
 }
 

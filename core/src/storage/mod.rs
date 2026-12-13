@@ -72,6 +72,9 @@ pub trait LocalStore {
     /// Reads non-secret metadata.
     fn get_meta(&self, key: &str) -> CoreResult<Option<Vec<u8>>>;
 
+    /// Deletes one metadata key (e.g. clearing the HIBP cache on disable).
+    fn delete_meta(&mut self, key: &str) -> CoreResult<()>;
+
     /// Removes every record of one vault (ops, head, wrapped key).
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()>;
 }

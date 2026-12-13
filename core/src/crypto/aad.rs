@@ -91,6 +91,9 @@ pub enum RecordType {
     EmergencyGrant,
     /// A key-transparency leaf (Phase 11).
     KtEntry,
+    /// The encrypted HIBP breach-cache blob (Phase 10, D-1001). Vault-scoped,
+    /// no item, no field.
+    HibpCache,
 }
 
 impl RecordType {
@@ -112,6 +115,7 @@ impl RecordType {
             Self::RecoveryShare => "recovery-share".to_string(),
             Self::EmergencyGrant => "emergency-grant".to_string(),
             Self::KtEntry => "kt-entry".to_string(),
+            Self::HibpCache => "hibp-cache".to_string(),
         }
     }
 

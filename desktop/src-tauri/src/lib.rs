@@ -32,6 +32,7 @@ pub fn run() {
             commands::templates,
             commands::get_settings,
             commands::set_settings,
+            commands::health_report,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

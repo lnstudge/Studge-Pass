@@ -29,6 +29,7 @@ js-sys = "0.3.106"
 serde-wasm-bindgen = "0.6.5"
 
 [dev-dependencies]
+sha1 = "0.11.0"  # test-only: expected HIBP prefix/suffix values
 # Only for the native unit tests (verifying assertion signatures); the wasm
 # build never sees these.
 p256 = { version = "0.14.0", features = ["pkcs8"] }

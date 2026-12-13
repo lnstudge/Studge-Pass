@@ -23,12 +23,17 @@ export interface Settings {
   autoLockMinutes: number;
   rememberKeys: boolean;
   theme: "light" | "dark" | "system";
+  /// Opt-in HIBP Pwned Passwords check (SPEC §8.3, D-1001). OFF by
+  /// default; when off, no network request is ever made and the encrypted
+  /// cache is cleared.
+  hibpEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   autoLockMinutes: 5,
   rememberKeys: true,
   theme: "system",
+  hibpEnabled: false,
 };
 
 export async function loadStoreSnapshot(): Promise<string | null> {
