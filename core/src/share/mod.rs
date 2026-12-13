@@ -12,6 +12,7 @@
 
 pub mod capability;
 pub mod invite;
+pub mod ops;
 pub mod rotate;
 pub mod safety;
 pub mod state;

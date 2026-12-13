@@ -317,6 +317,12 @@ impl UnlockedAccount {
         &self.kem_public
     }
 
+    /// The stored ML-KEM seed (64 bytes, SPEC §4.6). Handle like a secret:
+    /// derive keys from it on demand, never log or serialise it.
+    pub fn kem_seed(&self) -> &[u8; 64] {
+        &self.kem_seed
+    }
+
     /// The account's X-Wing seed, derived from the ML-KEM seed (SPEC §9.2,
     /// D-1101). Never stored separately.
     pub fn xwing_seed(&self) -> CoreResult<Zeroizing<[u8; 32]>> {
@@ -530,6 +536,75 @@ pub fn device_registry_from_bundle(
     Ok(devices)
 }
 
+/// The X25519 public key for a stored 32-byte identity encryption secret.
+pub fn identity_encryption_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
+    let static_secret = x25519_dalek::StaticSecret::from(*secret);
+    x25519_dalek::PublicKey::from(&static_secret).to_bytes()
+}
+
+/// Reads the identity signing key from the AK-encrypted bundle (session-level
+/// access without the password; used by the CLI's share commands).
+pub fn identity_signing_from_bundle(
+    account_key: &crate::crypto::keys::AccountKey,
+    bundle: &AccountBundle,
+) -> CoreResult<SigningKeyPair> {
+    let key = key_bundle_key(account_key, &bundle.account_id)?;
+    let envelope = bundle
+        .entry(BundleEntry::IdentitySigning)
+        .ok_or(CoreError::InvalidBundle)?;
+    let aad = Aad::builder(RecordType::Bundle(BundleEntry::IdentitySigning))
+        .account(bundle.account_id)
+        .build()?;
+    let signing_bytes = aead::open(&key, &aad, envelope)?;
+    if signing_bytes.len() != 32 {
+        return Err(CoreError::InvalidLength {
+            expected: 32,
+            actual: signing_bytes.len(),
+        });
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&signing_bytes);
+    Ok(SigningKeyPair::from_seed(seed))
+}
+
+/// The identity KEM seed (64 bytes) and identity encryption secret (32
+/// bytes), as read from the encrypted account bundle.
+pub type IdentitySecrets = (Zeroizing<[u8; 64]>, Zeroizing<[u8; 32]>);
+
+/// Reads the identity KEM seed and encryption secret from the bundle.
+pub fn identity_secrets_from_bundle(
+    account_key: &crate::crypto::keys::AccountKey,
+    bundle: &AccountBundle,
+) -> CoreResult<IdentitySecrets> {
+    let key = key_bundle_key(account_key, &bundle.account_id)?;
+    let open_entry = |entry: BundleEntry| -> CoreResult<Zeroizing<Vec<u8>>> {
+        let envelope = bundle.entry(entry).ok_or(CoreError::InvalidBundle)?;
+        let aad = Aad::builder(RecordType::Bundle(entry))
+            .account(bundle.account_id)
+            .build()?;
+        Ok(aead::open(&key, &aad, envelope)?)
+    };
+    let kem = open_entry(BundleEntry::IdentityKem)?;
+    if kem.len() != 64 {
+        return Err(CoreError::InvalidLength {
+            expected: 64,
+            actual: kem.len(),
+        });
+    }
+    let mut kem_seed = Zeroizing::new([0u8; 64]);
+    kem_seed.copy_from_slice(&kem);
+    let enc = open_entry(BundleEntry::IdentityEncryption)?;
+    if enc.len() != 32 {
+        return Err(CoreError::InvalidLength {
+            expected: 32,
+            actual: enc.len(),
+        });
+    }
+    let mut enc_secret = Zeroizing::new([0u8; 32]);
+    enc_secret.copy_from_slice(&enc);
+    Ok((kem_seed, enc_secret))
+}
+
 pub fn unlock(
     password: &str,
     secret_key: &SecretKey,
@@ -675,7 +750,8 @@ fn generate_kem_key() -> CoreResult<(Zeroizing<[u8; 64]>, Vec<u8>)> {
     Ok((seed, public))
 }
 
-fn kem_public_from_seed(seed: &[u8; 64]) -> CoreResult<Vec<u8>> {
+/// The ML-KEM-768 encapsulation key for a stored 64-byte seed (SPEC §4.6).
+pub fn kem_public_from_seed(seed: &[u8; 64]) -> CoreResult<Vec<u8>> {
     use ml_kem::kem::KeyExport;
     use ml_kem::DecapsulationKey768;
     let key = DecapsulationKey768::from_seed((*seed).into());

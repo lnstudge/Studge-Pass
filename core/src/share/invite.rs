@@ -279,6 +279,12 @@ impl InviteCode {
         Ok(Self(Zeroizing::new(random::array::<CODE_BYTES>()?)))
     }
 
+    /// Rebuilds a code from its 32 raw bytes (e.g. after the user pasted the
+    /// display form back). The bytes are the code; handle like the code.
+    pub fn from_bytes(bytes: [u8; CODE_BYTES]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
     /// The raw code bytes (for the MAC computation only — never logged/sent
     /// to the relay).
     pub fn as_bytes(&self) -> &[u8; CODE_BYTES] {
@@ -315,6 +321,48 @@ impl InviteCode {
         }
         out
     }
+
+    /// Parses the display form back into a code (SPEC §9.6). Accepts upper or
+    /// lower case and ignores whitespace; the trailing padding bits must be
+    /// zero, anything else is rejected.
+    pub fn from_display(display: &str) -> CoreResult<Self> {
+        let compact: String = display
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_uppercase())
+            .collect();
+        // 256 bits -> ceil(256/5) = 52 base32 chars.
+        if compact.len() != 52 {
+            return Err(CoreError::InvalidLength {
+                expected: 52,
+                actual: compact.len(),
+            });
+        }
+        let mut out = [0u8; CODE_BYTES];
+        let mut bitbuf: u64 = 0;
+        let mut bits = 0usize;
+        let mut pos = 0usize;
+        for ch in compact.bytes() {
+            let idx = B32
+                .iter()
+                .position(|&b| b == ch)
+                .ok_or(CoreError::MalformedPayload)? as u64;
+            bitbuf = (bitbuf << 5) | idx;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out[pos] = ((bitbuf >> bits) & 0xff) as u8;
+                pos += 1;
+            }
+        }
+        // 52*5 - 256 = 4 leftover bits; they are the zero padding of the last
+        // char and must be zero. (bitbuf wraps mod 2^64, which preserves the
+        // low bits we test here.)
+        if pos != CODE_BYTES || (bitbuf & ((1u64 << bits) - 1)) != 0 {
+            return Err(CoreError::MalformedPayload);
+        }
+        Ok(Self(Zeroizing::new(out)))
+    }
 }
 
 /// The acceptance the invitee sends to the relay (SPEC §9.6). Contains no
@@ -346,7 +394,7 @@ impl Acceptance {
             mac: [0u8; 32],
         };
         let msg = partial.to_cbor_without_mac()?;
-        let mac = acceptance_mac(code.as_bytes(), invite_id, &msg);
+        let mac = acceptance_mac(code.as_bytes(), invite_id, &msg)?;
         Ok(Acceptance { mac, ..partial })
     }
 
@@ -430,20 +478,29 @@ impl Acceptance {
 
 /// `HMAC-SHA256(HKDF-SHA256(ikm = code, salt = invite_id, info =
 /// "studge/v1/invite-accept", L = 32), message)` (SPEC §9.6).
-pub fn acceptance_mac(code: &[u8; CODE_BYTES], invite_id: &[u8; 16], message: &[u8]) -> [u8; 32] {
+pub fn acceptance_mac(
+    code: &[u8; CODE_BYTES],
+    invite_id: &[u8; 16],
+    message: &[u8],
+) -> CoreResult<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(invite_id), code);
     let mut key = Zeroizing::new([0u8; 32]);
     // HKDF-Expand with the label as info; 32 bytes always fits SHA-256.
     hk.expand(INVITE_ACCEPT.as_bytes(), key.as_mut())
-        .expect("HKDF-SHA256 expand of 32 bytes cannot fail");
-    hmac_sha256(&key[..], message)
+        .map_err(|_| {
+            CoreError::Crypto(CryptoError::InvalidLength {
+                expected: 32,
+                actual: 0,
+            })
+        })?;
+    Ok(hmac_sha256(&key[..], message))
 }
 
 /// Verifies an acceptance MAC in constant time. Called only by the owner's
 /// client (SPEC §9.6).
 pub fn verify_acceptance(acceptance: &Acceptance, code: &InviteCode) -> CoreResult<()> {
     let msg = acceptance.to_cbor_without_mac()?;
-    let expected = acceptance_mac(code.as_bytes(), &acceptance.invite_id, &msg);
+    let expected = acceptance_mac(code.as_bytes(), &acceptance.invite_id, &msg)?;
     if bool::from(expected.ct_eq(&acceptance.mac)) {
         Ok(())
     } else {
@@ -494,6 +551,24 @@ mod tests {
         // Groups of 4: 13 groups for 52 chars.
         assert_eq!(display.split(' ').count(), 13);
         assert!(display.split(' ').all(|g| g.len() == 4));
+
+        // Display round-trips through from_display, case-insensitively.
+        let parsed = InviteCode::from_display(&display).expect("parse display");
+        assert_eq!(parsed.as_bytes(), code.as_bytes());
+        let lower = display.to_lowercase();
+        assert_eq!(
+            InviteCode::from_display(&lower)
+                .expect("parse lower")
+                .as_bytes(),
+            code.as_bytes()
+        );
+        // Bad length, bad char and non-zero padding are rejected.
+        assert!(InviteCode::from_display("AAAA").is_err());
+        assert!(InviteCode::from_display(&"A!".repeat(26)).is_err());
+        let mut bad = compact.clone().into_bytes();
+        *bad.last_mut().expect("last") = b'Z'; // flips padding bits to non-zero
+        let bad = String::from_utf8(bad).expect("utf8");
+        assert!(InviteCode::from_display(&bad).is_err());
     }
 
     #[test]
@@ -524,8 +599,8 @@ mod tests {
         let code = InviteCode::generate().expect("gen");
         let acc = Acceptance::create(&[0x07; 16], &code, [0x08; 16], [0x09; 32]).expect("acc");
         let msg = acc.to_cbor_without_mac().expect("msg");
-        let mac_a = acceptance_mac(code.as_bytes(), &[0x07; 16], &msg);
-        let mac_b = acceptance_mac(code.as_bytes(), &[0x06; 16], &msg);
+        let mac_a = acceptance_mac(code.as_bytes(), &[0x07; 16], &msg).expect("mac");
+        let mac_b = acceptance_mac(code.as_bytes(), &[0x06; 16], &msg).expect("mac");
         assert_ne!(mac_a, mac_b);
     }
 }

@@ -72,6 +72,11 @@ impl MembershipView {
         self.key_epoch
     }
 
+    /// Advances the key epoch after an accepted rotation (D-1103).
+    pub fn set_key_epoch(&mut self, epoch: u64) {
+        self.key_epoch = epoch;
+    }
+
     /// The members, ordered by account id.
     pub fn members(&self) -> &BTreeMap<[u8; 16], MemberEntry> {
         &self.members
