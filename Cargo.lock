@@ -4972,6 +4972,7 @@ dependencies = [
  "serde",
  "serde_json",
  "studge-core",
+ "studge-sync-transports",
  "tauri",
  "tauri-build",
  "tempfile",
