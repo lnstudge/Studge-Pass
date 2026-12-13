@@ -1046,3 +1046,14 @@ Applied in response to founder review of PR #54:
   must generate the real relay log key and ship its pubkey with clients
   before release (same pattern as the sites dataset key, D-1002).
 - R-1110 (withheld ops/entries) stays Accepted: detectable, never silent.
+
+## Pre-release checklist (founder, private keys — never in the repo)
+
+- [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
+  genkey`, keep `STUDGE_SITES_SIGNING_KEY` private, rebuild `core/data/sites-v1.json`
+  and replace the marked `SITES_SIGNING_PUBLIC_KEY` constant (D-1002).
+- [ ] KT log key: generate the relay log key outside the repo, deploy it to the
+  relay as `KT_LOG_KEY_PATH`, and replace the marked DEVELOPMENT
+  `KT_LOG_PUBLIC_KEY` constant in `core/src/kt.rs` with its public key so
+  clients verify STH signatures against the real log (D-1105, R-1101).
+
