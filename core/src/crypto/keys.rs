@@ -152,6 +152,18 @@ pub fn op_payload_key(vk: &VaultKey, vault_id: &[u8; 16]) -> CryptoResult<AeadKe
     derive_subkey(vk.as_bytes(), Some(vault_id), labels::OP_PAYLOAD)
 }
 
+/// Derives the account's X-Wing seed from the stored 64-byte ML-KEM seed
+/// (SPEC §9.2, D-1101): `HKDF-SHA256(ikm = kem_seed, salt = account_id, info =
+/// "studge/v1/xwing-seed", L = 32)`. The seed is the whole X-Wing private
+/// key; it is derived on demand, never stored separately.
+pub fn derive_xwing_seed(
+    kem_seed: &[u8; 64],
+    account_id: &[u8; 16],
+) -> CryptoResult<Zeroizing<[u8; 32]>> {
+    let key = derive_subkey(kem_seed, Some(account_id), labels::XWING_SEED)?;
+    Ok(Zeroizing::new(*key.as_bytes()))
+}
+
 fn key_from_plaintext(plaintext: &[u8]) -> CryptoResult<[u8; KEY_BYTES]> {
     if plaintext.len() != KEY_BYTES {
         return Err(CryptoError::InvalidLength {

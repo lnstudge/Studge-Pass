@@ -317,6 +317,27 @@ impl UnlockedAccount {
         &self.kem_public
     }
 
+    /// The account's X-Wing seed, derived from the ML-KEM seed (SPEC §9.2,
+    /// D-1101). Never stored separately.
+    pub fn xwing_seed(&self) -> CoreResult<Zeroizing<[u8; 32]>> {
+        crate::crypto::keys::derive_xwing_seed(&self.kem_seed, &self.account_id)
+            .map_err(CoreError::Crypto)
+    }
+
+    /// The X-Wing recipient for share-wraps (SPEC §9.2).
+    pub fn xwing_recipient(&self) -> CoreResult<crate::crypto::hpke::XwingRecipient> {
+        Ok(crate::crypto::hpke::XwingRecipient::from_seed(
+            *self.xwing_seed()?,
+        ))
+    }
+
+    /// The X-Wing public key (1216 bytes) published in the KT log (SPEC §9.3).
+    pub fn xwing_public(&self) -> CoreResult<Vec<u8>> {
+        self.xwing_recipient()?
+            .public_bytes()
+            .map_err(CoreError::Crypto)
+    }
+
     /// The certified devices.
     pub fn devices(&self) -> &DeviceRegistry {
         &self.devices
