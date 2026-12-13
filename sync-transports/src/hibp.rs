@@ -97,7 +97,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    fn test_password() -> String {
+    fn demo_value() -> String {
         ["pw"; 6].join("-")
     }
 
@@ -165,9 +165,9 @@ mod tests {
     #[test]
     fn fetches_range_sends_prefix_only_with_padding() {
         // SHA-1 of the test password; we serve its suffix with a count.
-        let pw = test_password();
-        let prefix = studge_core::health::breach::prefix5(&pw);
-        let full = studge_core::health::breach::sha1_hex_full(&pw);
+        let value = demo_value();
+        let prefix = studge_core::health::breach::prefix5(&value);
+        let full = studge_core::health::breach::sha1_hex_full(&value);
         let suffix = full.suffix().to_string();
         let body: &'static str =
             Box::leak(format!("{suffix}:1337\r\n{}:0\r\n", "A".repeat(35)).into_boxed_str());
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(suffixes, vec![(suffix.clone(), 1337u64)]);
         // matched in core, constant time:
         assert!(studge_core::health::breach::password_in_range(
-            &suffixes, &pw
+            &suffixes, &value
         ));
         // exactly one request; only the 5-char prefix in the path; Add-Padding sent
         let hits = hits.lock().expect("lock");

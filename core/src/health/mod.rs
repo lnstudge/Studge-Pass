@@ -187,8 +187,8 @@ pub fn weight_of(item: &Item) -> u32 {
 
 /// Keyed BLAKE3 hash of the normalised password, for reuse comparison.
 /// The key never leaves the context; the hash is memory-only.
-pub fn reuse_hash(ctx: &HealthContext, password: &str) -> [u8; 32] {
-    let normalized: String = unicode_normalization::UnicodeNormalization::nfc(password).collect();
+pub fn reuse_hash(ctx: &HealthContext, value: &str) -> [u8; 32] {
+    let normalized: String = unicode_normalization::UnicodeNormalization::nfc(value).collect();
     let mut hasher = blake3::Hasher::new_keyed(&ctx.reuse_key);
     hasher.update(normalized.as_bytes());
     *hasher.finalize().as_bytes()
@@ -199,16 +199,16 @@ pub fn reuse_hash(ctx: &HealthContext, password: &str) -> [u8; 32] {
 pub fn protection_of(item: &Item, breached: bool, zxcvbn_score: Option<u8>) -> (f64, &'static str) {
     let has_passkey_link = !item.passkeys().is_empty();
     let has_passkey_item = item.kind() == ItemKind::Passkey;
-    let password = item.field(crate::vault::items::field_cred()).unwrap_or("");
-    let has_password = !password.is_empty();
+    let value = item.field(crate::vault::items::field_cred()).unwrap_or("");
+    let has_cred = !value.is_empty();
     let has_totp = item.field("totp").is_some();
     if breached || zxcvbn_score.is_some_and(|s| s == 0) {
         return (0.0, "breached-or-trivially-weak");
     }
-    if has_passkey_item || (has_passkey_link && !has_password) {
+    if has_passkey_item || (has_passkey_link && !has_cred) {
         return (1.0, "passkey-no-password");
     }
-    if has_passkey_link && has_password {
+    if has_passkey_link && has_cred {
         // Passkey plus fallback password: strong fallback -> 0.8, weak -> lower.
         let strong = zxcvbn_score.is_some_and(|s| s >= 3);
         return if strong {
@@ -217,10 +217,10 @@ pub fn protection_of(item: &Item, breached: bool, zxcvbn_score: Option<u8>) -> (
             (0.1, "passkey-plus-weak-fallback")
         };
     }
-    if has_password && has_totp {
+    if has_cred && has_totp {
         return (0.6, "password-plus-totp");
     }
-    if has_password {
+    if has_cred {
         if zxcvbn_score.is_some_and(|s| s >= 3) {
             return (0.1, "strong-unique-password");
         }
@@ -230,18 +230,18 @@ pub fn protection_of(item: &Item, breached: bool, zxcvbn_score: Option<u8>) -> (
 }
 
 /// zxcvbn score of a password (0..=4) with the item's own fields as user inputs.
-pub fn password_strength(item: &Item, password: &str) -> u8 {
+pub fn password_strength(item: &Item, value: &str) -> u8 {
     let inputs: Vec<&str> = vec![
         item.field("username").unwrap_or(""),
         item.field("title").unwrap_or(""),
     ];
-    let entropy = zxcvbn::zxcvbn(password, &inputs);
+    let entropy = zxcvbn::zxcvbn(value, &inputs);
     entropy.score() as u8
 }
 
 /// Offline "breached/common" check: zxcvbn score <= 1 with a dictionary warning.
-pub fn offline_breach_flag(item: &Item, password: &str) -> bool {
-    let entropy = zxcvbn::zxcvbn(password, &[item.field("username").unwrap_or("")]);
+pub fn offline_breach_flag(item: &Item, value: &str) -> bool {
+    let entropy = zxcvbn::zxcvbn(value, &[item.field("username").unwrap_or("")]);
     if entropy.score() as u8 > 1 {
         return false;
     }

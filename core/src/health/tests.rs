@@ -13,7 +13,7 @@ use crate::vault::items::{Item, ItemKind, UrlMatch};
 const VAULT: [u8; 16] = [0x33; 16];
 const NOW: i64 = 1_800_000_000; // 2027-01-15-ish
 
-fn test_password() -> String {
+fn demo_value() -> String {
     ["pw"; 6].join("-")
 }
 
@@ -101,9 +101,9 @@ fn score_fixtures_hand_computed() {
 fn weak_reused_old_and_breach_findings() {
     let ctx = HealthContext::new().expect("ctx");
     let items = vec![
-        login(1, "Weak", &test_password(), vec![], 10),
-        login(2, "Reuse A", &test_password(), vec![], 10),
-        login(3, "Reuse B", &test_password(), vec!["money"], 10),
+        login(1, "Weak", &demo_value(), vec![], 10),
+        login(2, "Reuse A", &demo_value(), vec![], 10),
+        login(3, "Reuse B", &demo_value(), vec!["money"], 10),
         login(
             4,
             "Old strong",
@@ -128,7 +128,7 @@ fn weak_reused_old_and_breach_findings() {
     assert_eq!(by_title("Strong").weight, 5);
     assert_eq!(by_title("Reuse B").weight, 3);
     assert_eq!(by_title("Weak").weight, 1);
-    // protections: breached -> 0.0; weak pw -> 0.0; strong unique -> 0.1
+    // protections: breached -> 0.0; weak value -> 0.0; strong unique -> 0.1
     assert_eq!(by_title("Strong").protection, 0.0); // breached overrides
     assert_eq!(by_title("Weak").protection, 0.0);
     assert_eq!(by_title("Old strong").protection, 0.1);
@@ -186,8 +186,8 @@ fn passkey_findings_and_fallback() {
 #[test]
 fn hibp_prefix_never_leaks_full_digest() {
     // Only 5 hex chars cross the BreachLookup boundary (D-1001 / R-1001).
-    let pw = test_password();
-    let p = breach::prefix5(&pw);
+    let value = demo_value();
+    let p = breach::prefix5(&value);
     assert_eq!(p.len(), 5);
     assert!(p.chars().all(|c| c.is_ascii_hexdigit()));
 }

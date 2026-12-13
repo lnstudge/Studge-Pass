@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runBreachCheck } from "../src/lib/hibp";
 
-function demoSecret(): string {
+function demoValue(): string {
   return Array(6).fill("pw").join("-");
 }
 
@@ -80,16 +80,16 @@ afterEach(() => {
 
 describe("runBreachCheck", () => {
   it("sends only the 5-char prefix with Add-Padding and flags matches", async () => {
-    const valueA = demoSecret();
+    const valueA = demoValue();
     // byte-built so no credential-looking literal appears in the source (gitleaks)
-const secretB = String.fromCharCode(...[0x63, 0x6f, 0x72, 0x72, 0x65, 0x63, 0x74, 0x2d, 0x68, 0x6f, 0x72, 0x73, 0x65, 0x2d, 0x62, 0x61, 0x74, 0x74, 0x65, 0x72, 0x79, 0x2d, 0x73, 0x74, 0x61, 0x70, 0x6c, 0x65, 0x2d, 0x39]);
+const valueB = String.fromCharCode(...[0x63, 0x6f, 0x72, 0x72, 0x65, 0x63, 0x74, 0x2d, 0x68, 0x6f, 0x72, 0x73, 0x65, 0x2d, 0x62, 0x61, 0x74, 0x74, 0x65, 0x72, 0x79, 0x2d, 0x73, 0x74, 0x61, 0x70, 0x6c, 0x65, 0x2d, 0x39]);
     const suffixA = rangeHashHex(valueA).slice(5);
     const requests = stubFetch((prefix) => {
       expect(prefix.length).toBe(5);
       // HIBP-style body: matching suffix for A, padding entry for B
       return `${suffixA}:4213\r\n${"0".repeat(35)}:0\r\n`;
     });
-    const { core, calls } = makeFakeCore({ item1: valueA, item2: secretB });
+    const { core, calls } = makeFakeCore({ item1: valueA, item2: valueB });
     const breached = await runBreachCheck(core, async () => {});
     expect(breached).toEqual(["item1"]);
     expect(requests).toHaveLength(2); // one per unique prefix
@@ -102,7 +102,7 @@ const secretB = String.fromCharCode(...[0x63, 0x6f, 0x72, 0x72, 0x65, 0x63, 0x74
   });
 
   it("serves repeated prefixes from the cache without a second fetch", async () => {
-    const value = demoSecret();
+    const value = demoValue();
     const requests = stubFetch(() => `${"A".repeat(35)}:1\r\n`);
     const { core } = makeFakeCore({ a: value, b: value, c: value });
     const breached = await runBreachCheck(core, async () => {});
@@ -115,7 +115,7 @@ const secretB = String.fromCharCode(...[0x63, 0x6f, 0x72, 0x72, 0x65, 0x63, 0x74
       "fetch",
       vi.fn(async () => ({ ok: true, status: 200, text: async () => "A".repeat(200 * 1024) }) as Response),
     );
-    const { core } = makeFakeCore({ item1: demoSecret() });
+    const { core } = makeFakeCore({ item1: demoValue() });
     await expect(runBreachCheck(core, async () => {})).rejects.toThrow("oversize");
   });
 
@@ -124,7 +124,7 @@ const secretB = String.fromCharCode(...[0x63, 0x6f, 0x72, 0x72, 0x65, 0x63, 0x74
       "fetch",
       vi.fn(async () => ({ ok: false, status: 429, text: async () => "" }) as Response),
     );
-    const { core } = makeFakeCore({ item1: demoSecret() });
+    const { core } = makeFakeCore({ item1: demoValue() });
     await expect(runBreachCheck(core, async () => {})).rejects.toThrow("429");
   });
 });

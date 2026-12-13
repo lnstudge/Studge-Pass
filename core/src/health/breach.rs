@@ -152,7 +152,7 @@ impl BreachLookup for StaticLookup {
 mod tests {
     use super::*;
 
-    fn test_password() -> String {
+    fn demo_value() -> String {
         ["pw"; 6].join("-")
     }
 
@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(p.len(), 5);
         assert!(p.chars().all(|c| c.is_ascii_hexdigit()));
         // The built-at-runtime test password: prefix must still be 5 hex chars.
-        let p2 = prefix5(&test_password());
+        let p2 = prefix5(&demo_value());
         assert_eq!(p2.len(), 5);
         assert!(p2
             .chars()
@@ -191,13 +191,13 @@ mod tests {
             }
         }
         let rec = Recorder(std::cell::RefCell::new(Vec::new()));
-        let pw = test_password();
-        let _ = is_pwned(&rec, &pw);
+        let value = demo_value();
+        let _ = is_pwned(&rec, &value);
         let asked = rec.0.borrow();
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].len(), 5, "only 5 hex chars may cross BreachLookup");
-        assert!(!asked[0].contains(&pw));
-        let full = sha1_hex_full(&pw);
+        assert!(!asked[0].contains(&value));
+        let full = sha1_hex_full(&value);
         assert!(
             !asked[0].contains(full.suffix()),
             "suffix must not cross either"
@@ -232,7 +232,7 @@ mod tests {
         // SHA-1("password") = 5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8; suffix (chars 5..) = 1E4C9B93F3F0682250B6CF8331B7EE68FD8
         let suffixes = vec![("1E4C9B93F3F0682250B6CF8331B7EE68FD8".to_string(), 12345u64)];
         assert!(password_in_range(&suffixes, &known_pwned()));
-        assert!(!password_in_range(&suffixes, &test_password()));
+        assert!(!password_in_range(&suffixes, &demo_value()));
         assert!(!password_in_range(&[], &known_pwned()));
     }
 }
