@@ -4999,6 +4999,7 @@ name = "studge-relay"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "ciborium",
  "opaque-ke",
  "rand 0.8.8",

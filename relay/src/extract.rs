@@ -109,6 +109,24 @@ pub fn hex_bytes(value: &str, expected: usize) -> Result<Vec<u8>, ApiError> {
         .collect()
 }
 
+/// Decodes a hex field of at most `max_bytes` bytes (variable-length CBOR
+/// blobs such as KT entries and invites). Odd length, non-hex characters and
+/// over-long input are all rejected.
+pub fn hex_bytes_max(value: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    if !value.len().is_multiple_of(2)
+        || value.len() > max_bytes * 2
+        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ApiError::InvalidRequest);
+    }
+    (0..value.len() / 2)
+        .map(|index| {
+            u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+                .map_err(|_| ApiError::InvalidRequest)
+        })
+        .collect()
+}
+
 /// A 16-byte id sent as 32 hex characters.
 pub fn hex_id16(value: &str) -> Result<[u8; 16], ApiError> {
     let bytes = hex_bytes(value, 16)?;
@@ -430,7 +448,8 @@ mod tests {
             crate::config::RelayConfig::default(),
             store,
             studge_core::crypto::opaque::ServerSetupKey::generate().expect("setup"),
-        );
+        )
+        .expect("state");
         for token in ["", "abc", &"z".repeat(64), &"A".repeat(63)] {
             let mut parts = parts_with_auth(token);
             assert_eq!(

@@ -130,6 +130,14 @@ pub struct RelayConfig {
     pub request_timeout_seconds: u64,
     /// How long a half-finished OPAQUE login state lives before it expires.
     pub login_state_ttl_seconds: u64,
+    /// KT log signing key file (32-byte Ed25519 seed; never committed, never
+    /// in the database). Phase 11, D-1105: the relay fails to start in a
+    /// non-test build when the file is missing.
+    pub kt_log_key_path: PathBuf,
+    /// KT entry appends per hour per account.
+    pub kt_write_per_account_hour: u32,
+    /// Invite acceptance attempts per hour per IP.
+    pub invite_accept_per_ip_hour: u32,
 }
 
 impl Default for RelayConfig {
@@ -155,6 +163,9 @@ impl Default for RelayConfig {
             log_json: false,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
             login_state_ttl_seconds: DEFAULT_LOGIN_STATE_TTL_SECONDS,
+            kt_log_key_path: PathBuf::from("kt-log-key.bin"),
+            kt_write_per_account_hour: 10,
+            invite_accept_per_ip_hour: 30,
         }
     }
 }
@@ -340,6 +351,15 @@ impl RelayConfig {
                     self.login_state_ttl_seconds =
                         value.parse().map_err(|_| ConfigError::Invalid)?
                 }
+                "KT_LOG_KEY_PATH" => self.kt_log_key_path = PathBuf::from(value),
+                "KT_WRITE_PER_ACCOUNT_HOUR" => {
+                    self.kt_write_per_account_hour =
+                        value.parse().map_err(|_| ConfigError::Invalid)?
+                }
+                "INVITE_ACCEPT_PER_IP_HOUR" => {
+                    self.invite_accept_per_ip_hour =
+                        value.parse().map_err(|_| ConfigError::Invalid)?
+                }
                 _ => return Err(ConfigError::UnknownVariable),
             }
         }
@@ -357,6 +377,8 @@ impl RelayConfig {
             || self.request_timeout_seconds > 600
             || self.login_state_ttl_seconds < 60
             || self.login_state_ttl_seconds > 86_400
+            || self.kt_write_per_account_hour == 0
+            || self.invite_accept_per_ip_hour == 0
         {
             return Err(ConfigError::OutOfRange);
         }

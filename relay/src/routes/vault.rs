@@ -57,14 +57,17 @@ pub async fn push_ops(
     // vault owned by someone else answers the same 404 as a vault that does not
     // exist, and nothing is written.
     require_vault_available(&state, &session, &vault_id).await?;
+    // Phase 11 (D-1104): members push under the owner's account id.
+    let effective_account = resolve_effective_account(&state, &session, &vault_id).await?;
 
     let ops = parse_ops(&body, state.config().max_ops_per_push)?;
 
-    // Quota: the stored bytes of this account must stay under the limit.
+    // Quota: the stored bytes of the vault's owner account must stay under the
+    // limit (shared vaults bill the owner).
     let incoming: i64 = ops.iter().map(|op| op.body.len() as i64).sum();
     let used = state
         .store()
-        .account_storage_bytes(&session.account_id)
+        .account_storage_bytes(&effective_account)
         .await?;
     if used + incoming > state.config().storage_quota_bytes {
         tracing::warn!("storage quota exceeded");
@@ -95,7 +98,7 @@ pub async fn push_ops(
         }
         match state
             .store()
-            .op_hash_for_id(&session.account_id, &vault_id, &hex_to_bytes(&op.op_id)?)
+            .op_hash_for_id(&effective_account, &vault_id, &hex_to_bytes(&op.op_id)?)
             .await?
         {
             Some(existing) if existing == hex_to_bytes(&op.op_hash)? => {
@@ -121,11 +124,14 @@ pub async fn push_ops(
     }
     // The authoritative ownership check, in the same store call that creates
     // the row: a racing push from another account cannot slip between the check
-    // above and this insert, and the account that loses writes nothing.
-    if !state
-        .store()
-        .claim_vault(&session.account_id, &vault_id)
-        .await?
+    // above and this insert, and the account that loses writes nothing. Only
+    // the first push of a brand-new vault claims it; members write under the
+    // owner's account id (D-1104).
+    if state.store().vault_owner(&vault_id).await?.is_none()
+        && !state
+            .store()
+            .claim_vault(&session.account_id, &vault_id)
+            .await?
     {
         return Err(ApiError::NotFound);
     }
@@ -133,7 +139,7 @@ pub async fn push_ops(
         let inserted = state
             .store()
             .insert_ops(
-                &session.account_id,
+                &effective_account,
                 &vault_id,
                 &rows,
                 max_lamport,
@@ -144,7 +150,7 @@ pub async fn push_ops(
     }
     let vault = state
         .store()
-        .vault(&session.account_id, &vault_id)
+        .vault(&effective_account, &vault_id)
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(json!({
@@ -168,6 +174,8 @@ pub async fn fetch_ops(
 ) -> ApiResult<Response> {
     let vault_id = hex_id16(&vault_hex)?;
     require_vault(&state, &session, &vault_id).await?;
+    // Shared vaults read under the owner's account id (D-1104).
+    let effective_account = resolve_effective_account(&state, &session, &vault_id).await?;
     let identity = hex(&session.account_id);
     state
         .check_rate(
@@ -185,7 +193,7 @@ pub async fn fetch_ops(
             let hash = hex_hash32(hash_hex)?;
             let position = state
                 .store()
-                .op_position(&session.account_id, &vault_id, &hash)
+                .op_position(&effective_account, &vault_id, &hash)
                 .await?
                 .ok_or(ApiError::InvalidRequest)?;
             Some(position)
@@ -193,7 +201,7 @@ pub async fn fetch_ops(
     };
     let rows = state
         .store()
-        .ops_after(&session.account_id, &vault_id, cursor, limit)
+        .ops_after(&effective_account, &vault_id, cursor, limit)
         .await?;
     let mut body = Vec::new();
     // A CBOR array of the stored op bytes, exactly as they arrived.
@@ -233,9 +241,10 @@ pub async fn get_head(
 ) -> ApiResult<Json<serde_json::Value>> {
     let vault_id = hex_id16(&vault_hex)?;
     require_vault(&state, &session, &vault_id).await?;
+    let effective_account = resolve_effective_account(&state, &session, &vault_id).await?;
     let vault = state
         .store()
-        .vault(&session.account_id, &vault_id)
+        .vault(&effective_account, &vault_id)
         .await?
         .ok_or(ApiError::NotFound)?;
     match (vault.head, vault.head_hash) {
@@ -258,6 +267,7 @@ pub async fn put_head(
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let vault_id = hex_id16(&vault_hex)?;
     require_vault(&state, &session, &vault_id).await?;
+    let effective_account = resolve_effective_account(&state, &session, &vault_id).await?;
     require_media_type(&headers, "application/cbor")?;
 
     // SPEC §6.11: a head is at most 16 KiB.
@@ -281,7 +291,7 @@ pub async fn put_head(
     let swapped = state
         .store()
         .compare_and_swap_head(
-            &session.account_id,
+            &effective_account,
             &vault_id,
             expected.as_ref().map(|h| h.as_ref()),
             &body,
@@ -301,15 +311,40 @@ pub async fn put_head(
     ))
 }
 
+/// The account whose row space a vault op stream lives in: the owner
+/// (D-1104), or the session account for a brand-new vault.
+async fn resolve_effective_account(
+    state: &RelayState,
+    session: &Session,
+    vault_id: &[u8; 16],
+) -> Result<[u8; 16], ApiError> {
+    match state.store().vault_owner(vault_id).await? {
+        Some(owner) => {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&owner);
+            Ok(id)
+        }
+        None => Ok(session.account_id),
+    }
+}
+
 async fn require_vault(
     state: &RelayState,
     session: &Session,
     vault_id: &[u8; 16],
 ) -> Result<(), ApiError> {
-    // §7.8: 404 covers both "no such vault" and "not yours".
-    match state.store().vault(&session.account_id, vault_id).await? {
-        Some(_) => Ok(()),
-        None => Err(ApiError::NotFound),
+    // §7.8: 404 covers both "no such vault" and "not accessible to you" — the
+    // vault must exist and the session must be its owner or a listed member
+    // (D-1104; the member list is access control only, never membership
+    // truth — clients derive that from verified ops).
+    if state
+        .store()
+        .vault_access(&session.account_id, vault_id)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
     }
 }
 
@@ -320,9 +355,12 @@ async fn require_vault_available(
     session: &Session,
     vault_id: &[u8; 16],
 ) -> Result<(), ApiError> {
+    // A brand-new vault id may be claimed by this session; an existing one must
+    // be accessible to it (owner or listed member, D-1104). Both failure shapes
+    // answer 404 (SPEC §7.8, R-0601).
     match state.store().vault_owner(vault_id).await? {
-        Some(owner) if owner.as_slice() != session.account_id.as_slice() => Err(ApiError::NotFound),
-        _ => Ok(()),
+        Some(_) => require_vault(state, session, vault_id).await,
+        None => Ok(()),
     }
 }
 

@@ -33,6 +33,8 @@ pub enum ApiError {
     QuotaExceeded,
     /// Rate limit hit.
     RateLimited,
+    /// The resource is gone (expired or consumed invite, SPEC §9.6).
+    Gone,
     /// Something failed on our side. Details go to the log, never the client.
     Unavailable,
 }
@@ -49,6 +51,7 @@ impl ApiError {
             Self::TooLarge => "too_large",
             Self::QuotaExceeded => "quota_exceeded",
             Self::RateLimited => "rate_limited",
+            Self::Gone => "gone",
             Self::Unavailable => "unavailable",
         }
     }
@@ -64,6 +67,7 @@ impl ApiError {
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::Gone => StatusCode::GONE,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }

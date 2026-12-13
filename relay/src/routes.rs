@@ -8,7 +8,10 @@ use axum::{Json, Router};
 use serde::Serialize;
 
 pub mod account;
+pub mod invites;
+pub mod kt;
 pub mod login;
+pub mod members;
 pub mod register;
 pub mod shared;
 pub mod vault;
@@ -31,7 +34,7 @@ async fn health() -> Json<Health> {
 /// The security headers live here so every route — including fallbacks —
 /// carries them.
 pub fn router(state: RelayState) -> Router {
-    use crate::routes::{account, login, register, vault};
+    use crate::routes::{account, invites, kt, login, members, register, vault};
     Router::new()
         .route("/health", get(health))
         .route("/v1/register/start", post(register::start))
@@ -48,6 +51,9 @@ pub fn router(state: RelayState) -> Router {
         .route("/v1/vaults/{vault_id}/ops", get(vault::fetch_ops))
         .route("/v1/vaults/{vault_id}/head", get(vault::get_head))
         .route("/v1/vaults/{vault_id}/head", put(vault::put_head))
+        .route("/v1/vaults/{vault_id}/members", put(members::put_members))
+        .merge(kt::routes())
+        .merge(invites::routes())
         .fallback(|| async { ApiError::NotFound })
         .layer(axum::middleware::from_fn(crate::security_headers))
         .layer(axum::middleware::from_fn_with_state(
