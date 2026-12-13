@@ -171,6 +171,32 @@ mod tests {
     }
 
     #[test]
+    fn canonical_bytes_match_build_sites_tool() {
+        // Pinned byte-for-byte: tools/build-sites.mjs must produce the same
+        // canonical JSON or signatures will not verify cross-language.
+        let mut sites = BTreeMap::new();
+        sites.insert(
+            "example.com".to_string(),
+            SiteInfo {
+                passkey: true,
+                twofa: vec!["totp".to_string()],
+                change_password_url: Some("https://example.com/security".to_string()),
+            },
+        );
+        sites.insert(
+            "shop.example".to_string(),
+            SiteInfo {
+                passkey: false,
+                twofa: vec!["sms".to_string()],
+                change_password_url: None,
+            },
+        );
+        let canonical = canonical_sites_json(1, &sites).expect("canonical");
+        let expected = br#"{"version":1,"sites":{"example.com":{"passkey":true,"twofa":["totp"],"change_password_url":"https://example.com/security"},"shop.example":{"passkey":false,"twofa":["sms"]}}}"#;
+        assert_eq!(canonical, expected);
+    }
+
+    #[test]
     fn verifies_good_dataset_and_lookup_works() {
         let (key, bytes) = test_dataset();
         let ds = verify_dataset(&bytes, &key.verifying_key().to_bytes()).expect("verify");

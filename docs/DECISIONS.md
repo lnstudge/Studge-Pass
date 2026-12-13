@@ -816,3 +816,42 @@ with the approved SPEC; the founder approves them by merging PR #47.
   `sync-transports` (desktop reqwest impl), `extension/src/background.ts`
   (fetch impl), `docs/SPEC.md` §8.3, THREAT_MODEL R-1001.
   **Status:** Approved by founder (2026-12-13, with the SPEC diff shown first).
+
+## D-1002 — Signed site-capability dataset built from 2factorauth/twofactorauth (Phase 10)
+
+- **Decision:** ship a compact, signed site-capability dataset compiled by
+  `tools/build-sites.mjs` from a pinned checkout of
+  `2factorauth/twofactorauth` @ `04cbdd2a85a47086890b6f939be5d3042ca4a822`
+  (2577 entries at that SHA). Source licence: **MIT** (LICENSE.md, © 2021-
+  2factorauth and Contributors) — permissive, compatible with GPL/AGPL
+  distribution; the licence text stays in the source repo and is cited here.
+  Upstream schema: `entries/<letter>/<domain>.json`, each
+  `{ "<Name>": { "domain": ..., "tfa": ["totp", ...], ... } }`; `tfa` is
+  absent for sites with no known 2FA (treated as `[]`).
+- **Mapping (v1):** `domain` (lowercased, ASCII-only enforced so JS sort ==
+  UTF-8 byte order == Rust `BTreeMap`) → `{ passkey, twofa, change_password_url }`.
+  Upstream has **no passkey field**, so `passkey = tfa includes "u2f" or
+  "webauthn"` — a documented heuristic (security-key support implies WebAuthn
+  on the major sites); upstream has **no change-password URL field**, so
+  `change_password_url` is omitted (null) in v1. `twofa` is the normalised
+  upstream `tfa` list.
+- **Signing:** the canonical JSON `{"version":1,"sites":{...}}` (compact,
+  sorted domains, site fields in declaration order) is signed with the
+  project Ed25519 key (context `studge/v1/sites-dataset` handled by the
+  signing key usage; the signed bytes are the canonical JSON itself). The
+  private key lives only in `STUDGE_SITES_SIGNING_KEY` outside the repo; the
+  public key is the constant `SITES_SIGNING_PUBLIC_KEY` in
+  `core/src/health/sites.rs`. The signed dataset is embedded at
+  `core/data/sites-v1.json` and verified on load with a hard error on any
+  failure — the UI shows "capability data unavailable", never unsigned data.
+  A unit test pins the exact canonical bytes so the Node tool and Rust stay
+  byte-compatible; `cargo test` verifies the embedded file against the
+  constant, which is the CI tamper check (CI has no private key and cannot
+  re-sign).
+- **Options considered:** per-site network lookups (rejected by SPEC §8:
+  no per-site lookups, device-side only), bundling upstream raw files
+  (rejected: 2577 files vs one 210 KB signed file), trusting unsigned data
+  (never).
+- **Affects:** `tools/build-sites.mjs`, `core/src/health/sites.rs`,
+  `core/data/sites-v1.json`, extension/desktop dataset loading.
+  **Status:** Proposed (Phase 10).
