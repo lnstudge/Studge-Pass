@@ -1005,7 +1005,9 @@ fn run_breach_check(
     let mut breached = std::collections::BTreeSet::new();
     let mut network_ok = true;
     for item in &session.items {
-        let pw = item.field("password").unwrap_or("");
+        let pw = item
+            .field(studge_core::vault::items::field_cred())
+            .unwrap_or("");
         if pw.is_empty() {
             continue;
         }

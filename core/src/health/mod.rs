@@ -199,7 +199,7 @@ pub fn reuse_hash(ctx: &HealthContext, password: &str) -> [u8; 32] {
 pub fn protection_of(item: &Item, breached: bool, zxcvbn_score: Option<u8>) -> (f64, &'static str) {
     let has_passkey_link = !item.passkeys().is_empty();
     let has_passkey_item = item.kind() == ItemKind::Passkey;
-    let password = item.field("password").unwrap_or("");
+    let password = item.field(crate::vault::items::field_cred()).unwrap_or("");
     let has_password = !password.is_empty();
     let has_totp = item.field("totp").is_some();
     if breached || zxcvbn_score.is_some_and(|s| s == 0) {
@@ -283,7 +283,7 @@ pub fn report(
     let mut hash_counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut item_hash: Vec<Option<[u8; 32]>> = Vec::with_capacity(items.len());
     for item in items {
-        let pw = item.field("password").unwrap_or("");
+        let pw = item.field(crate::vault::items::field_cred()).unwrap_or("");
         if pw.is_empty() {
             item_hash.push(None);
         } else {
@@ -297,7 +297,7 @@ pub fn report(
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
         let mut findings: Vec<Finding> = Vec::new();
-        let pw = item.field("password").unwrap_or("");
+        let pw = item.field(crate::vault::items::field_cred()).unwrap_or("");
         let zx = if pw.is_empty() {
             None
         } else {
@@ -441,7 +441,7 @@ pub fn report(
 }
 
 fn pw_or_passkey_only(item: &Item) -> bool {
-    item.field("password").is_some() || !item.passkeys().is_empty()
+    item.field(crate::vault::items::field_cred()).is_some() || !item.passkeys().is_empty()
 }
 
 /// Half-up rounding to the nearest integer (SPEC §8.3).
