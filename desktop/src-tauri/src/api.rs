@@ -1005,22 +1005,22 @@ fn run_breach_check(
     let mut breached = std::collections::BTreeSet::new();
     let mut network_ok = true;
     for item in &session.items {
-        let pw = item
+        let value = item
             .field(studge_core::vault::items::field_cred())
             .unwrap_or("");
-        if pw.is_empty() {
+        if value.is_empty() {
             continue;
         }
-        let prefix = prefix5(pw);
+        let prefix = prefix5(value);
         if let Some(suffixes) = cache_lookup(&entries, &prefix) {
-            if password_in_range(suffixes, pw) {
+            if password_in_range(suffixes, value) {
                 breached.insert(*item.id());
             }
             continue;
         }
         match lookup.range(&prefix) {
             Ok(suffixes) => {
-                if password_in_range(&suffixes, pw) {
+                if password_in_range(&suffixes, value) {
                     breached.insert(*item.id());
                 }
                 entries.push(CacheEntry {

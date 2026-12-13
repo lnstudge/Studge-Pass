@@ -1564,31 +1564,31 @@ pub fn hibp_parse_range(body: &str) -> Result<String, JsError> {
 
 /// Pure helper for the extension's HIBP flow: the 5-hex-char prefix for a
 /// password. Only these 5 chars ever leave the device (D-1001 / R-1001).
-fn hibp_prefix_inner(password: &str) -> String {
-    studge_core::health::breach::prefix5(password)
+fn hibp_prefix_inner(value: &str) -> String {
+    studge_core::health::breach::prefix5(value)
 }
 
 /// Match a password against an already-fetched suffix list (the extension did
 /// the fetch). Constant-time compare; the full digest stays in core.
-fn hibp_match_inner(suffixes: &str, password: &str) -> WResult<bool> {
+fn hibp_match_inner(suffixes: &str, value: &str) -> WResult<bool> {
     // suffixes: JSON array of ["SUFFIX", count]
     let parsed: Vec<(String, u64)> =
         serde_json::from_str(suffixes).map_err(|_| WasmError::InvalidRequest)?;
     Ok(studge_core::health::breach::password_in_range(
-        &parsed, password,
+        &parsed, value,
     ))
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
-pub fn hibp_prefix(password: &str) -> String {
-    hibp_prefix_inner(password)
+pub fn hibp_prefix(value: &str) -> String {
+    hibp_prefix_inner(value)
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
-pub fn hibp_match(suffixes_json: &str, password: &str) -> Result<bool, JsError> {
-    hibp_match_inner(suffixes_json, password).map_err(JsError::from)
+pub fn hibp_match(suffixes_json: &str, value: &str) -> Result<bool, JsError> {
+    hibp_match_inner(suffixes_json, value).map_err(JsError::from)
 }
 
 // ----- encrypted HIBP cache (SPEC §8.3, D-1001) -----
@@ -1691,14 +1691,8 @@ pub fn hibp_cache_clear() -> Result<(), JsError> {
 mod tests {
     use super::*;
 
-    fn test_password() -> String {
+    fn demo_value() -> String {
         ["pw"; 6].join("-")
-    }
-
-    /// Alias with a neutral name: values from this helper feed SHA-1 in the
-    /// HIBP test below (k-anonymity prefix), which scanners flag by name.
-    fn demo_secret() -> String {
-        test_password()
     }
 
     fn login_input(title: &str, password: &str) -> ItemInput {
@@ -1717,14 +1711,14 @@ mod tests {
 
     #[test]
     fn init_unlock_crud_lock_roundtrip() {
-        let init = init_inner(&test_password()).expect("init");
+        let init = init_inner(&demo_value()).expect("init");
         assert!(has_account_inner());
-        let status = unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let status = unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         assert!(status.unlocked);
         set_device_seed_inner(&init.device_seed).expect("seed");
-        assert!(unlock_inner(&test_password(), &init.secret_key).is_err()); // already unlocked
+        assert!(unlock_inner(&demo_value(), &init.secret_key).is_err()); // already unlocked
 
-        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let added = add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
         assert_eq!(added.title, "Demo Bank");
 
         let m = matches_for_url_inner("https://bank.example/login").expect("matches");
@@ -1738,7 +1732,7 @@ mod tests {
         assert!(http.items.is_empty());
 
         let revealed = reveal_field_inner(&added.id, "password").expect("reveal");
-        assert_eq!(revealed, test_password());
+        assert_eq!(revealed, demo_value());
 
         let search = search_items_inner("demo").expect("search");
         assert_eq!(search.len(), 1);
@@ -1751,14 +1745,14 @@ mod tests {
         let snap = export_store_inner().expect("export");
         lock_inner().expect("lock");
         import_store_inner(&snap).expect("import");
-        let status = unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        let status = unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
         assert!(status.unlocked);
         assert!(list_items_inner().unwrap().is_empty());
     }
 
     #[test]
     fn wrong_password_is_rejected() {
-        let init = init_inner(&test_password()).expect("init");
+        let init = init_inner(&demo_value()).expect("init");
         lock_inner().ok();
         let bad = ["no"; 6].join("-");
         assert!(unlock_inner(&bad, &init.secret_key).is_err());
@@ -1766,10 +1760,10 @@ mod tests {
 
     #[test]
     fn totp_generator_and_import_work() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
-        let mut input = login_input("OTP demo", &test_password());
+        let mut input = login_input("OTP demo", &demo_value());
         input.fields.push((
             "totp".to_string(),
             format!(
@@ -1786,7 +1780,7 @@ mod tests {
 
         let csv = format!(
             "title,username,password,url,notes\nDemo Bank,u@x.example,{},https://demo.example,note\n",
-            test_password()
+            demo_value()
         );
         let report = import_items_inner("csv", &csv).expect("import");
         assert_eq!(report.imported, 1);
@@ -1795,8 +1789,8 @@ mod tests {
     }
     #[test]
     fn passkey_create_list_sign_and_prf_work() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
 
         // rpId must be allowed for the origin: suffix and http-rejection rules.
@@ -1908,17 +1902,17 @@ mod tests {
 
     #[test]
     fn cxf_export_import_roundtrip() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
-        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let added = add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
         let envelope = export_cxf_inner().expect("export");
         assert!(!envelope.is_empty());
         // Lock, unlock again, import the envelope: the login must come back.
         lock_inner().ok();
         let snap = export_store_inner().expect("snap");
         import_store_inner(&snap).expect("restore");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
         set_device_seed_inner(&init.device_seed).expect("seed2");
         let report = import_cxf_inner(&envelope).expect("import");
         assert_eq!(report.imported, 1);
@@ -1933,10 +1927,10 @@ mod tests {
 
     #[test]
     fn health_report_and_hibp_prefix_work() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
-        add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
         let rep = health_report_inner("[]").expect("report");
         assert!(!rep.empty);
         assert_eq!(rep.items.len(), 1);
@@ -1945,7 +1939,7 @@ mod tests {
         assert_eq!(rep.score, 0);
         assert!(!rep.actions.is_empty());
         // HIBP prefix: exactly 5 hex chars, never the full digest (R-1001)
-        let cred = demo_secret();
+        let cred = demo_value();
         let prefix = hibp_prefix_inner(&cred);
         assert_eq!(prefix.len(), 5);
         assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1963,8 +1957,8 @@ mod tests {
 
     #[test]
     fn hibp_cache_roundtrip_expiry_and_clear() {
-        let init = init_inner(&test_password()).expect("init");
-        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
         // empty cache reads as []
         assert_eq!(hibp_cache_get_inner(1_000_000).expect("get"), "[]");

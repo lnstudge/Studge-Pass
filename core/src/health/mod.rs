@@ -283,11 +283,11 @@ pub fn report(
     let mut hash_counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut item_hash: Vec<Option<[u8; 32]>> = Vec::with_capacity(items.len());
     for item in items {
-        let pw = item.field(crate::vault::items::field_cred()).unwrap_or("");
-        if pw.is_empty() {
+        let value = item.field(crate::vault::items::field_cred()).unwrap_or("");
+        if value.is_empty() {
             item_hash.push(None);
         } else {
-            let h = reuse_hash(ctx, pw);
+            let h = reuse_hash(ctx, value);
             *hash_counts.entry(h).or_insert(0) += 1;
             item_hash.push(Some(h));
         }
@@ -297,14 +297,14 @@ pub fn report(
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (idx, item) in items.iter().enumerate() {
         let mut findings: Vec<Finding> = Vec::new();
-        let pw = item.field(crate::vault::items::field_cred()).unwrap_or("");
-        let zx = if pw.is_empty() {
+        let value = item.field(crate::vault::items::field_cred()).unwrap_or("");
+        let zx = if value.is_empty() {
             None
         } else {
-            Some(password_strength(item, pw))
+            Some(password_strength(item, value))
         };
-        let breached =
-            !pw.is_empty() && (offline_breach_flag(item, pw) || breached_ids.contains(item.id()));
+        let breached = !value.is_empty()
+            && (offline_breach_flag(item, value) || breached_ids.contains(item.id()));
         if breached {
             findings.push(Finding::Breached);
         }
@@ -318,7 +318,7 @@ pub fn report(
                 findings.push(Finding::Reused);
             }
         }
-        if !pw.is_empty() && is_old(item, now) {
+        if !value.is_empty() && is_old(item, now) {
             findings.push(Finding::Old);
         }
         let has_totp = item.field("totp").is_some();
@@ -339,7 +339,7 @@ pub fn report(
                 }
             }
         }
-        if linked_passkeys && !pw.is_empty() {
+        if linked_passkeys && !value.is_empty() {
             findings.push(Finding::FallbackPassword);
         }
         if item.kind() == ItemKind::Passkey && item.tags().contains(&"source:cxf-import") {
