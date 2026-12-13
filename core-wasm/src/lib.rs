@@ -1492,19 +1492,74 @@ pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
 // and off by default; with it off, only the offline dictionary check runs and
 // `breached_ids` is empty.
 
-fn health_report_inner() -> WResult<studge_core::health::HealthReport> {
+/// `breached_ids_json`: JSON array of hex item ids the opt-in HIBP check flagged
+/// ("[]" when the check is off). The dataset is embedded when present.
+fn health_report_inner(breached_ids_json: &str) -> WResult<studge_core::health::HealthReport> {
     with_session(|s| {
         let now = now_ts()?;
-        let breached: std::collections::BTreeSet<[u8; 16]> = Default::default();
-        studge_core::health::report(&s.health_ctx, &s.items, &now, None, &breached)
+        let ids: Vec<String> =
+            serde_json::from_str(breached_ids_json).map_err(|_| WasmError::InvalidRequest)?;
+        let mut breached: std::collections::BTreeSet<[u8; 16]> = Default::default();
+        for id in &ids {
+            let bytes = hex_decode(id).map_err(|_| WasmError::InvalidRequest)?;
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| WasmError::InvalidRequest)?;
+            breached.insert(arr);
+        }
+        let sites = embedded_sites_dataset();
+        studge_core::health::report(&s.health_ctx, &s.items, &now, sites.as_ref(), &breached)
             .map_err(WasmError::from)
     })
 }
 
+/// The signed site-capability dataset embedded at build time, verified with
+/// the project public key. None (with findings skipped) until the real dataset
+/// ships; a tampered embedded blob is a hard error, never silently ignored.
+fn embedded_sites_dataset() -> Option<studge_core::health::sites::SiteDataset> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = include_bytes!("../../core/data/sites-v1.json");
+        match studge_core::health::sites::verify_dataset(
+            bytes,
+            &studge_core::health::sites::SITES_SIGNING_PUBLIC_KEY,
+        ) {
+            Ok(ds) => Some(ds),
+            Err(_) => None, // dev builds before the real key/dataset ships
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/data/sites-v1.json");
+        match std::fs::read(path) {
+            Ok(bytes) => studge_core::health::sites::verify_dataset(
+                &bytes,
+                &studge_core::health::sites::SITES_SIGNING_PUBLIC_KEY,
+            )
+            .ok(),
+            Err(_) => None,
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
-pub fn health_report() -> Result<JsValue, JsError> {
-    to_js(&health_report_inner()?)
+pub fn health_report(breached_ids_json: &str) -> Result<JsValue, JsError> {
+    to_js(&health_report_inner(breached_ids_json)?)
+}
+
+/// Strictly parse a raw HIBP range body in core (128 KiB cap, 35-char
+/// uppercase hex `SUFFIX:COUNT` lines, padding dropped) and return the
+/// suffixes as JSON for [`hibp_match`]. The extension fetches the body; all
+/// parsing/validation stays in Rust.
+fn hibp_parse_range_inner(body: &str) -> WResult<String> {
+    let suffixes = studge_core::health::breach::parse_range_response(body.as_bytes())
+        .map_err(|_| WasmError::InvalidRequest)?;
+    serde_json::to_string(&suffixes).map_err(|_| WasmError::Internal)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_parse_range(body: &str) -> Result<String, JsError> {
+    hibp_parse_range_inner(body).map_err(JsError::from)
 }
 
 /// Pure helper for the extension's HIBP flow: the 5-hex-char prefix for a
@@ -1876,7 +1931,7 @@ mod tests {
         unlock_inner(&test_password(), &init.secret_key).expect("unlock");
         set_device_seed_inner(&init.device_seed).expect("seed");
         add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
-        let rep = health_report_inner().expect("report");
+        let rep = health_report_inner("[]").expect("report");
         assert!(!rep.empty);
         assert_eq!(rep.items.len(), 1);
         // the demo password is weak/reused-style: p must be 0.0, score 0

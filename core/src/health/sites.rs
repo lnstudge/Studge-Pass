@@ -23,9 +23,12 @@ pub const SITES_SIGNING_CONTEXT: &[u8] = b"studge/v1/sites-dataset";
 /// The project dataset-signing public key. Replaced by the founder's real key
 /// when the real dataset is generated (see Phase 10 plan); until then this is
 /// the development key and the shipped dataset is signed with it.
+/// The project dataset-signing public key. CURRENTLY THE DEVELOPMENT KEY
+/// (clearly marked; the founder's real key replaces it together with the
+/// real signed core/data/sites-v1.json — see Phase 10 plan / D-1002).
 pub const SITES_SIGNING_PUBLIC_KEY: [u8; 32] = [
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x59, 0xe8, 0x83, 0x5a, 0xd1, 0x4a, 0x78, 0xc5, 0x54, 0x20, 0x7c, 0x83, 0xb6, 0x4c, 0x54, 0xa9,
+    0x7e, 0x72, 0xeb, 0x3e, 0x55, 0x54, 0x0e, 0xe1, 0xb5, 0xb1, 0x31, 0x59, 0x0b, 0x37, 0xca, 0x65,
 ];
 
 /// One site's capabilities.
@@ -194,6 +197,16 @@ mod tests {
         let canonical = canonical_sites_json(1, &sites).expect("canonical");
         let expected = br#"{"version":1,"sites":{"example.com":{"passkey":true,"twofa":["totp"],"change_password_url":"https://example.com/security"},"shop.example":{"passkey":false,"twofa":["sms"]}}}"#;
         assert_eq!(canonical, expected);
+    }
+
+    #[test]
+    fn embedded_dataset_verifies_against_constant() {
+        // CI tamper check: the shipped core/data/sites-v1.json must verify
+        // under SITES_SIGNING_PUBLIC_KEY (CI has no private key).
+        let bytes = include_bytes!("../../data/sites-v1.json");
+        let ds = verify_dataset(bytes, &SITES_SIGNING_PUBLIC_KEY).expect("embedded dataset");
+        assert!(ds.len() > 2000, "dataset looks truncated: {}", ds.len());
+        assert!(ds.get("github.com").map(|s| s.passkey).unwrap_or(false));
     }
 
     #[test]
