@@ -101,7 +101,7 @@ const rp = createServer(async (req, res) => {
       }
       return json({ verified: verification.verified });
     } catch (e) {
-      return json({ verified: false, error: String(e) }, 400);
+      return json({ verified: false, error: "verification failed" }, 400);
     }
   }
   if (url.pathname === "/rp/login/options" && req.method === "POST") {
@@ -133,7 +133,7 @@ const rp = createServer(async (req, res) => {
       }
       return json({ verified: verification.verified });
     } catch (e) {
-      return json({ verified: false, error: String(e) }, 400);
+      return json({ verified: false, error: "verification failed" }, 400);
     }
   }
   // static files (rp.html)
