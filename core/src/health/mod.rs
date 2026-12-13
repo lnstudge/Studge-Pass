@@ -22,6 +22,7 @@ use crate::crypto::random;
 use crate::crypto::signing::Timestamp;
 use crate::error::CoreResult;
 use crate::vault::items::{Item, ItemKind};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -29,7 +30,7 @@ use zeroize::Zeroizing;
 pub const OLD_AFTER_SECONDS: i64 = 2 * 365 * 24 * 60 * 60;
 
 /// One finding on one item. Order is the severity order used for tie-breaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Finding {
     /// Breached / common password (offline dictionary or opt-in HIBP).
     Breached,
@@ -66,7 +67,7 @@ impl Finding {
 }
 
 /// Per-item health result. Never contains a password or a password hash.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ItemHealth {
     /// Item id, hex.
     pub item_id: String,
@@ -87,7 +88,7 @@ pub struct ItemHealth {
 }
 
 /// One ranked next-best action.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Action {
     /// Item id, hex.
     pub item_id: String,
@@ -101,7 +102,7 @@ pub struct Action {
     pub action: ActionKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ActionKind {
     FixPassword,
     AddSecondFactor,
@@ -123,7 +124,7 @@ impl ActionKind {
 }
 
 /// A recovery root: items sharing one email/phone in their username field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecoveryRoot {
     /// Normalised root identifier (email or E.164-ish phone).
     pub root: String,
@@ -134,7 +135,7 @@ pub struct RecoveryRoot {
 }
 
 /// The whole health report. Scores, counts, findings, ids/titles/URLs only.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HealthReport {
     /// SPEC §8 score, 0..=100, half-up rounded.
     pub score: u32,

@@ -143,6 +143,7 @@ struct Session {
     account_key_bytes: Zeroizing<[u8; 32]>,
     device_seed: Zeroizing<[u8; 32]>,
     hpke_secret: Zeroizing<[u8; 32]>,
+    health_ctx: studge_core::health::HealthContext,
 }
 
 impl Session {
@@ -569,6 +570,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             account_key_bytes,
             device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
             hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
+            health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
         });
         Ok(StatusView {
             configured: true,
@@ -687,6 +689,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
         device_seed: Zeroizing::new(*session.device_seed),
         hpke_secret: Zeroizing::new(*session.hpke_secret),
+        health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
     };
     Ok((
         session,
@@ -1481,6 +1484,58 @@ pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
     to_js(&import_cxf_inner(envelope_b64)?)
 }
 
+// ----- health report (Phase 10, SPEC §8) -----
+//
+// The report contains scores, counts, findings, item ids/titles/URLs only —
+// never passwords or hashes. The reuse key lives in the session's
+// HealthContext (per-unlock random, wiped on lock). Breach (HIBP) is opt-in
+// and off by default; with it off, only the offline dictionary check runs and
+// `breached_ids` is empty.
+
+fn health_report_inner() -> WResult<studge_core::health::HealthReport> {
+    with_session(|s| {
+        let now = now_ts()?;
+        let breached: std::collections::BTreeSet<[u8; 16]> = Default::default();
+        studge_core::health::report(&s.health_ctx, &s.items, &now, None, &breached)
+            .map_err(WasmError::from)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn health_report() -> Result<JsValue, JsError> {
+    to_js(&health_report_inner()?)
+}
+
+/// Pure helper for the extension's HIBP flow: the 5-hex-char prefix for a
+/// password. Only these 5 chars ever leave the device (D-1001 / R-1001).
+fn hibp_prefix_inner(password: &str) -> String {
+    studge_core::health::breach::prefix5(password)
+}
+
+/// Match a password against an already-fetched suffix list (the extension did
+/// the fetch). Constant-time compare; the full digest stays in core.
+fn hibp_match_inner(suffixes: &str, password: &str) -> WResult<bool> {
+    // suffixes: JSON array of ["SUFFIX", count]
+    let parsed: Vec<(String, u64)> =
+        serde_json::from_str(suffixes).map_err(|_| WasmError::InvalidRequest)?;
+    Ok(studge_core::health::breach::password_in_range(
+        &parsed, password,
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_prefix(password: &str) -> String {
+    hibp_prefix_inner(password)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn hibp_match(suffixes_json: &str, password: &str) -> Result<bool, JsError> {
+    hibp_match_inner(suffixes_json, password).map_err(JsError::from)
+}
+
 // ----- tests (native target; the wasm wrappers are exercised by the
 // extension's Playwright E2E) -----
 
@@ -1721,5 +1776,35 @@ mod tests {
         // in the outer CBOR is rejected by strict parse / AEAD.
         let tampered = format!("{}A", &envelope[..envelope.len() - 4]);
         assert!(import_cxf_inner(&tampered).is_err());
+    }
+
+    #[test]
+    fn health_report_and_hibp_prefix_work() {
+        let init = init_inner(&test_password()).expect("init");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let rep = health_report_inner().expect("report");
+        assert!(!rep.empty);
+        assert_eq!(rep.items.len(), 1);
+        // the demo password is weak/reused-style: p must be 0.0, score 0
+        assert_eq!(rep.items[0].protection, 0.0);
+        assert_eq!(rep.score, 0);
+        assert!(rep.actions.len() >= 1);
+        // HIBP prefix: exactly 5 hex chars, never the full digest (R-1001)
+        let pw = test_password();
+        let prefix = hibp_prefix_inner(&pw);
+        assert_eq!(prefix.len(), 5);
+        assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
+        // match against an empty list is false; against the right suffix true
+        assert!(!hibp_match_inner("[]", &pw).expect("match"));
+        let full = {
+            use sha1::Digest;
+            let d = sha1::Sha1::digest(pw.as_bytes());
+            d.iter().map(|b| format!("{b:02X}")).collect::<String>()
+        };
+        let suffix = &full[5..];
+        let list = format!("[[\"{suffix}\", 7]]");
+        assert!(hibp_match_inner(&list, &pw).expect("match"));
     }
 }

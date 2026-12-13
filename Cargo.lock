@@ -4956,6 +4956,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "sha1",
  "studge-core",
  "wasm-bindgen",
  "zeroize",
