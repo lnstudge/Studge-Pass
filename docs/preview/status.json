@@ -1,58 +1,79 @@
 {
   "phase": {
-    "id": "9",
-    "name": "Passkeys in the extension + FIDO CXF import/export",
-    "branch": "phase-09-passkeys-cxf",
+    "id": 10,
+    "name": "Passkey-aware security dashboard (SPEC \u00a78)",
+    "branch": "phase-10-health-dashboard",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "core webauthn module: ES256, authenticatorData, COSE, none attestation, assertions + vectors; AAGUID in DECISIONS",
-      "state": "in_progress",
-      "summary": "core/src/webauthn.rs using p256/ciborium/sha2 (all approved); unit tests vs known vectors.",
-      "commit_sha": null
+      "title": "core health scoring (SPEC \u00a78): findings, weights, protection p, action queue, recovery roots; zxcvbn strength, keyed-BLAKE3 reuse hashes",
+      "state": "done",
+      "summary": "core/src/health/{mod,breach,sites}.rs; 16 health unit tests; sha1 0.11.0 added solely for the 5-hex HIBP prefix (D-1001, founder-approved)",
+      "commit_sha": "eb9f92b"
     },
     {
       "n": 2,
-      "title": "core-wasm passkey API: create_passkey / sign_assertion / passkeys_for_rp",
-      "state": "pending",
-      "summary": "*_inner + wasm wrappers over the existing Passkey item template.",
-      "commit_sha": null
+      "title": "core-wasm health API: health_report(breached_ids), hibp_prefix, hibp_match",
+      "state": "done",
+      "summary": "wasm exposes the report + pure HIBP helpers; test pins 5-char prefix",
+      "commit_sha": "732f273"
     },
     {
       "n": 3,
-      "title": "extension interception: MAIN-world credentials wrapper, background clientDataJSON + rpId/PSL validation, picker popup, conditional mediation, native fallback",
-      "state": "pending",
-      "summary": "origin only from sender info; http: rejected except localhost; unlocked vault + user approval required.",
-      "commit_sha": null
+      "title": "tools/build-sites signed dataset compiler + D-1002",
+      "state": "done",
+      "summary": "2factorauth @ 04cbdd2 (MIT, 2577 sites) -> 210 KB Ed25519-signed JSON; canonical bytes pinned cross-language; verified in Rust against a dev keypair",
+      "commit_sha": "503464a"
     },
     {
       "n": 4,
-      "title": "CXF v1.0 import/export in core, HPKE-sealed export; PRF/hmac-secret per-credential design doc",
-      "state": "pending",
-      "summary": "core/src/export/cxf.rs + core/src/import/cxf.rs.",
-      "commit_sha": null
+      "title": "encrypted HIBP cache + reqwest range client",
+      "state": "done",
+      "summary": "RecordType hibp-cache + label studge/v1/hibp-cache; AEAD envelope in LocalStore meta, 7-day TTL, delete_meta added; sync-transports HibpLookup (HTTPS-only, Add-Padding, UA studge-pass, 10s, 128 KiB) with mock-server tests",
+      "commit_sha": "2d9e3e0"
     },
     {
       "n": 5,
-      "title": "Playwright E2E vs local test RP (@simplewebauthn/server): register/sign-in, wrong origin, rpId mismatch",
-      "state": "pending",
-      "summary": "new fixture port; plus unit vectors.",
-      "commit_sha": null
+      "title": "embedded signed dataset + health_report(breached) + hibp_parse_range in wasm",
+      "state": "done",
+      "summary": "core/data/sites-v1.json shipped (dev key, marked); core test verifies it in CI; wasm 2.64 -> 5.73 MiB (zxcvbn lists + dataset)",
+      "commit_sha": "73abdad"
     },
     {
       "n": 6,
-      "title": "preview Passkeys section + screenshots phase-09; THREAT_MODEL R-09xx + self-attack; PROGRESS.md",
-      "state": "pending",
-      "summary": "decoded clientDataJSON/authenticatorData view on test RP page.",
-      "commit_sha": null
+      "title": "extension background HIBP flow + settings + optional_host_permissions",
+      "state": "done",
+      "summary": "lib/hibp.ts (polyfill-free, vitest-covered): prefix-only fetch, cache dedup, oversize/429 rejection; permission-gated; cache cleared on disable",
+      "commit_sha": "f94f36b"
     },
     {
       "n": 7,
-      "title": "full suite green + commits; ask before push/PR",
-      "state": "pending",
-      "summary": "fmt, clippy -D warnings, cargo test, deny, pnpm lint/test/audit, Playwright.",
+      "title": "desktop health_report command + isolation allowlist (19) + tests",
+      "state": "done",
+      "summary": "api::health_report with on-device report + opt-in breach check; shell tests: scoring/dataset findings, HIBP default off, cache wipe on toggle",
+      "commit_sha": "88043b5"
+    },
+    {
+      "n": 8,
+      "title": "UI: shared HealthDashboard in @studge/design + desktop Health screen + extension Health tab + i18n en/hi + HIBP toggles",
+      "state": "done",
+      "summary": "Storybook demo vault (~40 fake accounts, fixed seed); XSS vitest; Playwright 9/9 with screenshots in docs/screenshots/phase-10/",
+      "commit_sha": "2dc7203"
+    },
+    {
+      "n": 9,
+      "title": "docs: THREAT_MODEL R-1002..R-1008 + Phase 10 self-attack review; PROGRESS.md; status.json",
+      "state": "done",
+      "summary": "R-0711 allowlist count updated to 19",
+      "commit_sha": null
+    },
+    {
+      "n": 10,
+      "title": "founder generates the real dataset signing key (outside the repo) and the real sites-v1.json replaces the dev one",
+      "state": "next",
+      "summary": "node tools/build-sites.mjs genkey -> store STUDGE_SITES_SIGNING_KEY privately; build with --expect-sha 04cbdd2...; public key replaces SITES_SIGNING_PUBLIC_KEY",
       "commit_sha": null
     }
   ],
@@ -60,61 +81,133 @@
     "fmt": "pass",
     "clippy": "pass",
     "tests": {
-      "passed": null,
-      "failed": null,
-      "ignored": null
+      "passed": 287,
+      "failed": 0,
+      "ignored": 1
     },
     "deny": "pass",
-    "updated_at": "2026-12-11T23:30:00.000Z"
+    "updated_at": "2026-12-13"
   },
-  "commits": [],
+  "commits": [
+    {
+      "sha": "eb9f92b",
+      "message": "feat(core): health scoring (SPEC \u00a78) + breach lookup + signed site dataset",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/eb9f92b"
+    },
+    {
+      "sha": "732f273",
+      "message": "feat(core-wasm): health_report + hibp prefix/match wasm API",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/732f273"
+    },
+    {
+      "sha": "503464a",
+      "message": "feat(tools): build-sites signed dataset compiler + D-1002",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/503464a"
+    },
+    {
+      "sha": "2d9e3e0",
+      "message": "feat(health): encrypted HIBP cache + reqwest range client",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/2d9e3e0"
+    },
+    {
+      "sha": "73abdad",
+      "message": "feat(health): embedded signed dataset + health_report(breached) + hibp_parse_range",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/73abdad"
+    },
+    {
+      "sha": "f94f36b",
+      "message": "feat(extension): opt-in HIBP breach check in the background worker",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/f94f36b"
+    },
+    {
+      "sha": "88043b5",
+      "message": "feat(desktop): health_report command with opt-in HIBP + encrypted cache",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/88043b5"
+    },
+    {
+      "sha": "2dc7203",
+      "message": "feat(ui): health dashboard screens (desktop + extension popup) + HIBP toggle",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/2dc7203"
+    }
+  ],
   "screenshots": [
     {
-      "path": "screenshots/phase-09/passkey-picker-create.png",
-      "caption": "Passkey creation picker (extension-owned window) naming origin + rpId"
+      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-light.png",
+      "caption": "Health dashboard, demo vault, light"
     },
     {
-      "path": "screenshots/phase-09/passkey-picker-signin.png",
-      "caption": "Passkey sign-in picker listing the stored credential for the rpId"
+      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-dark.png",
+      "caption": "Health dashboard, demo vault, dark"
     },
     {
-      "path": "screenshots/phase-09/rp-decoded-log.png",
-      "caption": "Test RP page decoding each WebAuthn request/response (clientDataJSON, authenticatorData flags, rpIdHash)"
+      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-breach-check-on-light.png",
+      "caption": "Breach check on, light"
+    },
+    {
+      "path": "screenshots/phase-10/phase-10-health-dashboard-empty-vault-light.png",
+      "caption": "Empty vault state"
+    },
+    {
+      "path": "screenshots/phase-10/phase-10-health-dashboard-hostile-title-light.png",
+      "caption": "Hostile imported title renders inert"
     }
   ],
   "try_it": [
     {
-      "label": "Core + wasm tests",
-      "command_or_url": "cargo +stable-x86_64-pc-windows-gnu test -p studge-core -p studge-core-wasm",
-      "expect": "all pass, incl. 9 webauthn vector tests"
+      "label": "Storybook health stories",
+      "command_or_url": "pnpm --filter @studge/design storybook (http://127.0.0.1:6006) -> 'Phase 10 / Health dashboard'",
+      "expect": "Demo vault scores 48/100 with tiles, ranked actions, blast radius, passkey portability; hostile-title story shows escaped text"
     },
     {
-      "label": "Extension unit tests",
-      "command_or_url": "pnpm --filter studge-extension test",
-      "expect": "20 pass"
+      "label": "Demo score breakdown (seed 10, 40 fake accounts)",
+      "command_or_url": "design/stories/Health.stories.tsx demoReport(10)",
+      "expect": "score 48 = round(100 * sum(w*p)/sum(w)); counts: breached 7, weak 7, reused 1, old 2, no-2fa 5, passkey-capable-password-only 2, fallback 1, passkey-elsewhere 1; roots: gmail 14, outlook 11, carrier 15"
     },
     {
-      "label": "Passkey E2E vs local test RP",
-      "command_or_url": "pnpm --filter studge-extension build:chrome && pnpm --filter studge-extension exec playwright test visual/",
-      "expect": "7 pass: register/sign-in via picker, phishing rpId rejected, screenshots"
+      "label": "Desktop Health screen",
+      "command_or_url": "pnpm --filter studge-desktop tauri dev, unlock, nav -> Health",
+      "expect": "score ring + tiles + actions; HIBP banner says off unless enabled in Settings"
     },
     {
-      "label": "Try the test RP by hand",
-      "command_or_url": "node extension/scripts/fixtures-server.mjs  then  http://127.0.0.1:8903/rp.html",
-      "expect": "page decodes each WebAuthn request/response; Register opens the extension picker"
+      "label": "Extension popup Health tab",
+      "command_or_url": "pnpm --filter studge-extension build:chrome, load dist/chrome unpacked",
+      "expect": "Health tab via shield icon; Settings toggle requests the pwnedpasswords permission only on enable"
     }
   ],
   "risks": [
     {
-      "id": "R-09xx",
-      "title": "Phase 9 passkey risks tracked in THREAT_MODEL.md",
+      "title": "R-1002 dataset signed with dev key until founder's real key ships",
+      "severity": "medium",
       "status": "open"
+    },
+    {
+      "title": "R-1005 extension sends browser UA (fetch forbids custom UA); Add-Padding mitigates",
+      "severity": "low",
+      "status": "accepted"
+    },
+    {
+      "title": "wasm size 2.64 -> 5.73 MiB (zxcvbn + dataset)",
+      "severity": "low",
+      "status": "accepted"
+    },
+    {
+      "title": "R-1008 breach check is one sequential request per unique prefix per manual refresh",
+      "severity": "low",
+      "status": "accepted"
     }
   ],
-  "links": {
-    "pr": null,
-    "issue": null,
-    "notion": null,
-    "storybook": null
-  }
+  "links": [
+    {
+      "label": "Phase 10 prompt",
+      "url": "docs/planning/prompts/10-dashboard.md"
+    },
+    {
+      "label": "SPEC \u00a78",
+      "url": "docs/SPEC.md"
+    },
+    {
+      "label": "D-1001 / D-1002",
+      "url": "docs/DECISIONS.md"
+    }
+  ]
 }

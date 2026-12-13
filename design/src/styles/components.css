@@ -300,6 +300,7 @@
 .sd-banner--warning { border-color: var(--color-warning); background: var(--color-accent-subtle); }
 .sd-banner--critical { border-color: var(--color-critical); }
 .sd-banner-icon { flex: none; margin-top: 2px; }
+.sd-banner strong { display: block; margin-bottom: 2px; }
 .sd-banner--info .sd-banner-icon { color: var(--color-accent); }
 .sd-banner--warning .sd-banner-icon { color: var(--color-warning); }
 .sd-banner--critical .sd-banner-icon { color: var(--color-critical); }

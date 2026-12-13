@@ -63,6 +63,6 @@ describe("Health screen XSS", () => {
     const html = renderToStaticMarkup(
       createElement(Health, { view, loading: false, onOpenItem: () => {}, onRefresh: () => {} }),
     );
-    expect(html).toContain("health.emptyTitle");
+    expect(html).toContain("Nothing to score yet");
   });
 });
