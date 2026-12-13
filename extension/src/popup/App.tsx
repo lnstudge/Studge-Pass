@@ -14,6 +14,7 @@ import {
   VaultListRow,
 } from "@studge/design";
 import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon } from "lucide-react";
+import PasskeyPicker from "./PasskeyPicker";
 
 // All vault access goes through the background worker via runtime messages;
 // the popup never loads the wasm module and never receives the submitted
@@ -52,6 +53,15 @@ async function call<T = Record<string, unknown>>(msg: Record<string, unknown>): 
 }
 
 export default function App() {
+  // The background opens popup.html?picker=1 as a standalone window for
+  // WebAuthn user approval (Phase 9); render only the picker there.
+  if (new URLSearchParams(location.search).get("picker") === "1") {
+    return <PasskeyPicker />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
   const [context, setContext] = useState<{
     tab: { tabId: number; url: string; origin: string } | null;
@@ -520,7 +530,7 @@ function Settings({ onBack }: { onBack: () => void }) {
           { value: "dark", label: "Dark" },
         ]}
       />
-      <div className="sd-row" style={{ gap: 8 }}>
+      <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
         <Button
           variant="primary"
           size="sm"
@@ -531,6 +541,47 @@ function Settings({ onBack }: { onBack: () => void }) {
         >
           Save
         </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={async () => {
+            // CXF export is HPKE-sealed to this account's key (D-0905); the
+            // file is ciphertext only.
+            const res = await call<{ envelope: string }>({ type: "export-cxf" });
+            const blob = new Blob([res.envelope], { type: "application/octet-stream" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "studge-pass-export.cxf";
+            a.click();
+            URL.revokeObjectURL(a.href);
+          }}
+        >
+          Export CXF
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => document.getElementById("cxf-import-input")?.click()}
+        >
+          Import CXF
+        </Button>
+        <input
+          id="cxf-import-input"
+          type="file"
+          accept=".cxf,.txt,application/octet-stream"
+          style={{ display: "none" }}
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            const text = await f.text();
+            const res = await call<{ report: { imported: number; skipped: number } }>({
+              type: "import-cxf",
+              envelope: text.trim(),
+            });
+            onBack();
+            void res;
+          }}
+        />
         <Button size="sm" variant="ghost" onClick={onBack}>
           Back
         </Button>

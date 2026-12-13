@@ -28,6 +28,7 @@ use std::cell::RefCell;
 
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
+use studge_core::codec::{base64url_decode, base64url_encode};
 use studge_core::crypto::keys::{unwrap_vault_key, AccountKey, VaultKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
@@ -89,6 +90,7 @@ enum WasmError {
     WrongCredentials,
     NoItem,
     NoField,
+    InvalidRequest,
     Internal,
     InternalWith(String),
 }
@@ -103,6 +105,7 @@ impl From<WasmError> for JsError {
             WasmError::WrongCredentials => "wrong master password or secret key",
             WasmError::NoItem => "item not found",
             WasmError::NoField => "field not found",
+            WasmError::InvalidRequest => "request rejected (origin/rpId/credential mismatch)",
             WasmError::Internal => "internal error",
             WasmError::InternalWith(m) => return JsError::new(&format!("internal error: {m}")),
         })
@@ -139,6 +142,7 @@ struct Session {
     device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
     device_seed: Zeroizing<[u8; 32]>,
+    hpke_secret: Zeroizing<[u8; 32]>,
 }
 
 impl Session {
@@ -564,6 +568,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             device_id,
             account_key_bytes,
             device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
+            hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
         });
         Ok(StatusView {
             configured: true,
@@ -681,6 +686,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         device_id: session.device_id,
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
         device_seed: Zeroizing::new(*session.device_seed),
+        hpke_secret: Zeroizing::new(*session.hpke_secret),
     };
     Ok((
         session,
@@ -1096,6 +1102,385 @@ pub fn import_items(format: &str, content: &str) -> Result<JsValue, JsError> {
     to_js(&import_items_inner(format, content)?)
 }
 
+// ----- passkeys (Phase 9, WebAuthn) -----
+//
+// SECURITY: the extension background builds clientDataJSON itself from the
+// browser-reported tab origin and passes it here; core re-validates that the
+// requested rpId is allowed for that origin (webauthn::rp_id_allowed) before
+// any key is used. Private keys and PRF secrets never leave this module as
+// anything but base64url inside the returned views; the vault fields stay
+// encrypted at rest.
+
+#[derive(Serialize, Deserialize)]
+struct PasskeySummary {
+    id: String,
+    title: String,
+    rp_id: String,
+    user_name: String,
+    credential_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CreatedPasskeyView {
+    item_id: String,
+    credential_id: String,
+    attestation_object: String,
+    rp_id: String,
+    user_handle: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AssertionView {
+    credential_id: String,
+    user_handle: String,
+    authenticator_data: String,
+    signature: String,
+    prf: Option<String>,
+}
+
+/// Is `rp_id` an allowed WebAuthn relying-party id for `origin_url`? The
+/// origin must come from the browser's sender info, never from page data.
+fn rp_id_allowed_inner(origin_url: &str, rp_id: &str) -> bool {
+    studge_core::webauthn::rp_id_allowed(origin_url, rp_id)
+}
+
+/// All passkeys stored for exactly this rpId.
+fn passkeys_for_rp_inner(rp_id: &str) -> WResult<Vec<PasskeySummary>> {
+    with_session(|s| {
+        Ok(s.items
+            .iter()
+            .filter(|i| i.kind() == ItemKind::Passkey && i.field("rp_id") == Some(rp_id))
+            .map(|i| PasskeySummary {
+                id: hex(i.id()),
+                title: i.field("title").unwrap_or("").to_string(),
+                rp_id: rp_id.to_string(),
+                user_name: i.field("user_name").unwrap_or("").to_string(),
+                credential_id: i.field("credential_id").unwrap_or("").to_string(),
+            })
+            .collect())
+    })
+}
+
+/// Create a passkey for `rp_id` (validated against `origin_url`), store it as
+/// an encrypted Passkey item and optionally link it to a Login item.
+fn create_passkey_inner(
+    origin_url: &str,
+    rp_id: &str,
+    user_handle_b64: &str,
+    user_name: &str,
+    display_name: &str,
+    link_login_id_hex: Option<String>,
+) -> WResult<CreatedPasskeyView> {
+    if !rp_id_allowed_inner(origin_url, rp_id) {
+        return Err(WasmError::InvalidRequest);
+    }
+    with_app(|app| {
+        let (session, mut ctx) = open_vault(app)?;
+        let user_handle = if user_handle_b64.is_empty() {
+            let bytes: [u8; 32] = studge_core::crypto::random::array().map_err(WasmError::from)?;
+            base64url_encode(&bytes)
+        } else {
+            let bytes = base64url_decode(user_handle_b64).map_err(WasmError::from)?;
+            if bytes.is_empty() || bytes.len() > 64 {
+                return Err(WasmError::InvalidRequest);
+            }
+            user_handle_b64.to_string()
+        };
+        let user_handle_bytes = base64url_decode(&user_handle).map_err(WasmError::from)?;
+        let created = studge_core::webauthn::create_passkey(rp_id, &user_handle_bytes)
+            .map_err(WasmError::from)?;
+        let prf_secret: [u8; 32] = studge_core::crypto::random::array().map_err(WasmError::from)?;
+        let now = now_ts()?;
+        let item_id: [u8; 16] = studge_core::crypto::random::array().map_err(WasmError::from)?;
+        let mut item = Item::new(item_id, ctx.vault_id, ItemKind::Passkey, now.clone())
+            .map_err(WasmError::from)?;
+        let title = if user_name.is_empty() {
+            rp_id.to_string()
+        } else {
+            user_name.to_string()
+        };
+        item.set_field("title", &title, &now)
+            .map_err(WasmError::from)?;
+        item.set_field(
+            "credential_id",
+            &base64url_encode(&created.credential_id),
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        item.set_field("rp_id", rp_id, &now)
+            .map_err(WasmError::from)?;
+        item.set_field("user_handle", &user_handle, &now)
+            .map_err(WasmError::from)?;
+        item.set_field("user_name", user_name, &now)
+            .map_err(WasmError::from)?;
+        item.set_field("display_name", display_name, &now)
+            .map_err(WasmError::from)?;
+        item.set_field(
+            "private_key_pkcs8",
+            &base64url_encode(&created.private_key_pkcs8),
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        item.set_field("prf_secret", &base64url_encode(&prf_secret), &now)
+            .map_err(WasmError::from)?;
+        item.set_field("sign_count", "0", &now)
+            .map_err(WasmError::from)?;
+        item.set_field("backup_eligible", "true", &now)
+            .map_err(WasmError::from)?;
+        item.set_field("backup_state", "true", &now)
+            .map_err(WasmError::from)?;
+        item.set_field("created_at", now.as_str(), &now)
+            .map_err(WasmError::from)?;
+        let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+        commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+        if let Some(login_hex) = link_login_id_hex {
+            let login_id: [u8; 16] = hex_decode(&login_hex)?
+                .try_into()
+                .map_err(|_| WasmError::NoItem)?;
+            let login = app
+                .session
+                .as_ref()
+                .ok_or(WasmError::Locked)?
+                .items
+                .iter()
+                .find(|i| *i.id() == login_id && i.kind() == ItemKind::Login)
+                .ok_or(WasmError::NoItem)?
+                .clone();
+            let mut login = login;
+            login
+                .add_passkey(&created.credential_id, &now)
+                .map_err(WasmError::from)?;
+            let login_payload = login.to_payload_bytes().map_err(WasmError::from)?;
+            commit_op(
+                app,
+                &mut ctx,
+                &session,
+                OpKind::Update,
+                login_id,
+                &login_payload,
+            )?;
+        }
+        Ok(CreatedPasskeyView {
+            item_id: hex(&item_id),
+            credential_id: base64url_encode(&created.credential_id),
+            attestation_object: base64url_encode(&created.attestation_object),
+            rp_id: rp_id.to_string(),
+            user_handle,
+        })
+    })
+}
+
+/// Sign a WebAuthn assertion with the stored passkey. `client_data_json` is
+/// the exact JSON the background built from the browser-reported origin.
+fn sign_assertion_inner(
+    item_id_hex: &str,
+    rp_id: &str,
+    origin_url: &str,
+    client_data_json: &str,
+    user_verification: bool,
+    want_prf: bool,
+    prf_salt_b64: Option<String>,
+) -> WResult<AssertionView> {
+    if !rp_id_allowed_inner(origin_url, rp_id) {
+        return Err(WasmError::InvalidRequest);
+    }
+    with_session(|s| {
+        let id: [u8; 16] = hex_decode(item_id_hex)?
+            .try_into()
+            .map_err(|_| WasmError::NoItem)?;
+        let item = s
+            .items
+            .iter()
+            .find(|i| *i.id() == id && i.kind() == ItemKind::Passkey)
+            .ok_or(WasmError::NoItem)?;
+        // The stored rpId must equal the requested one exactly; suffix matching
+        // is only for choosing which credentials to offer.
+        if item.field("rp_id") != Some(rp_id) {
+            return Err(WasmError::InvalidRequest);
+        }
+        let der = base64url_decode(item.field("private_key_pkcs8").ok_or(WasmError::NoField)?)
+            .map_err(WasmError::from)?;
+        let key =
+            studge_core::webauthn::PasskeyKeyPair::from_pkcs8_der(&der).map_err(WasmError::from)?;
+        let sign_count = item
+            .field("sign_count")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let mut assertion = studge_core::webauthn::sign_assertion(
+            &key,
+            rp_id,
+            client_data_json.as_bytes(),
+            user_verification,
+            sign_count,
+        )
+        .map_err(WasmError::from)?;
+        assertion.user_handle =
+            base64url_decode(item.field("user_handle").unwrap_or("")).map_err(WasmError::from)?;
+        let prf = if want_prf {
+            let secret_b64 = item.field("prf_secret").ok_or(WasmError::NoField)?;
+            let secret_bytes = base64url_decode(secret_b64).map_err(WasmError::from)?;
+            let secret: [u8; 32] = secret_bytes
+                .try_into()
+                .map_err(|_| WasmError::InvalidRequest)?;
+            let salt: Option<[u8; 32]> = match &prf_salt_b64 {
+                Some(b64) => Some(
+                    base64url_decode(b64)
+                        .map_err(WasmError::from)?
+                        .try_into()
+                        .map_err(|_| WasmError::InvalidRequest)?,
+                ),
+                None => None,
+            };
+            let out = studge_core::webauthn::prf_eval(
+                &secret,
+                client_data_json.as_bytes(),
+                salt.as_ref(),
+            );
+            Some(base64url_encode(&out))
+        } else {
+            None
+        };
+        Ok(AssertionView {
+            credential_id: base64url_encode(&id_to_credential_id(item)),
+            user_handle: base64url_encode(&assertion.user_handle),
+            authenticator_data: base64url_encode(&assertion.authenticator_data),
+            signature: base64url_encode(&assertion.signature),
+            prf,
+        })
+    })
+}
+
+fn id_to_credential_id(item: &Item) -> Vec<u8> {
+    base64url_decode(item.field("credential_id").unwrap_or("")).unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn rp_id_allowed(origin_url: &str, rp_id: &str) -> bool {
+    rp_id_allowed_inner(origin_url, rp_id)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn passkeys_for_rp(rp_id: &str) -> Result<JsValue, JsError> {
+    to_js(&passkeys_for_rp_inner(rp_id)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn create_passkey(
+    origin_url: &str,
+    rp_id: &str,
+    user_handle_b64: &str,
+    user_name: &str,
+    display_name: &str,
+    link_login_id_hex: JsValue,
+) -> Result<JsValue, JsError> {
+    let link: Option<String> = serde_wasm_bindgen::from_value(link_login_id_hex)
+        .map_err(|_| JsError::new("bad link id"))?;
+    to_js(&create_passkey_inner(
+        origin_url,
+        rp_id,
+        user_handle_b64,
+        user_name,
+        display_name,
+        link,
+    )?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn sign_assertion(
+    item_id_hex: &str,
+    rp_id: &str,
+    origin_url: &str,
+    client_data_json: &str,
+    user_verification: bool,
+    want_prf: bool,
+    prf_salt_b64: JsValue,
+) -> Result<JsValue, JsError> {
+    let salt: Option<String> =
+        serde_wasm_bindgen::from_value(prf_salt_b64).map_err(|_| JsError::new("bad prf salt"))?;
+    to_js(&sign_assertion_inner(
+        item_id_hex,
+        rp_id,
+        origin_url,
+        client_data_json,
+        user_verification,
+        want_prf,
+        salt,
+    )?)
+}
+
+// ----- CXF export/import (Phase 9, D-0905) -----
+//
+// The CXF v1.0 document is HPKE-sealed to the account's identity encryption
+// key; the envelope binds suite + record type + account id. Export needs the
+// unlocked session (decrypted items); import opens the envelope with the
+// session's recipient key and commits one Create op per parsed item.
+
+/// Sealed CXF envelope (base64url) of the whole vault. Requires unlock.
+fn export_cxf_inner() -> WResult<String> {
+    with_session(|s| {
+        let recipient = studge_core::crypto::hpke::HpkeRecipient::from_bytes(*s.hpke_secret);
+        let aid: [u8; 16] = hex_decode(&s.account_id_hex)?
+            .try_into()
+            .map_err(|_| WasmError::Internal)?;
+        let now = now_ts()?;
+        let envelope = studge_core::export::cxf::export_cxf_envelope(
+            &s.items,
+            &aid,
+            &recipient.public_bytes(),
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        Ok(base64url_encode(&envelope))
+    })
+}
+
+/// Import a sealed CXF envelope (base64url). Requires unlock; the envelope
+/// must be sealed to THIS account's identity key.
+fn import_cxf_inner(envelope_b64: &str) -> WResult<ImportReportView> {
+    with_app(|app| {
+        let (session, mut ctx) = open_vault(app)?;
+        let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
+            .try_into()
+            .map_err(|_| WasmError::Internal)?;
+        let recipient = studge_core::crypto::hpke::HpkeRecipient::from_bytes(*session.hpke_secret);
+        let outcome = studge_core::import::cxf::import_cxf_envelope(&recipient, &aid, envelope_b64)
+            .map_err(WasmError::from)?;
+        let now = now_ts()?;
+        let mut imported = 0usize;
+        for parsed in &outcome.items {
+            let item_id: [u8; 16] =
+                studge_core::crypto::random::array().map_err(WasmError::from)?;
+            let item = parsed
+                .clone()
+                .into_item(ctx.vault_id, item_id, &now)
+                .map_err(WasmError::from)?;
+            let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+            commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+            imported += 1;
+        }
+        Ok(ImportReportView {
+            imported,
+            skipped: outcome.report.skipped_count(),
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn export_cxf() -> Result<String, JsError> {
+    export_cxf_inner().map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn import_cxf(envelope_b64: &str) -> Result<JsValue, JsError> {
+    to_js(&import_cxf_inner(envelope_b64)?)
+}
+
 // ----- tests (native target; the wasm wrappers are exercised by the
 // extension's Playwright E2E) -----
 
@@ -1199,5 +1584,142 @@ mod tests {
         assert_eq!(report.imported, 1);
         assert_eq!(report.skipped, 0);
         assert_eq!(list_items_inner().unwrap().len(), 2);
+    }
+    #[test]
+    fn passkey_create_list_sign_and_prf_work() {
+        let init = init_inner(&test_password()).expect("init");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+
+        // rpId must be allowed for the origin: suffix and http-rejection rules.
+        assert!(rp_id_allowed_inner(
+            "https://login.example.com/",
+            "example.com"
+        ));
+        assert!(!rp_id_allowed_inner(
+            "https://example.com.evil.io/",
+            "example.com"
+        ));
+        assert!(!rp_id_allowed_inner("http://example.com/", "example.com"));
+        assert!(create_passkey_inner(
+            "https://example.com.evil.io/",
+            "example.com",
+            "",
+            "alice",
+            "Alice",
+            None
+        )
+        .is_err());
+
+        let created = create_passkey_inner(
+            "https://login.example.com/",
+            "example.com",
+            "",
+            "alice",
+            "Alice",
+            None,
+        )
+        .expect("create");
+        assert_eq!(created.rp_id, "example.com");
+        assert!(!created.credential_id.is_empty());
+        assert!(!created.attestation_object.is_empty());
+
+        let list = passkeys_for_rp_inner("example.com").expect("list");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, created.item_id);
+        assert!(passkeys_for_rp_inner("other.example")
+            .expect("list")
+            .is_empty());
+
+        let client_data =
+            r#"{"type":"webauthn.get","challenge":"dGVzdA","origin":"https://login.example.com"}"#;
+        let assertion = sign_assertion_inner(
+            &created.item_id,
+            "example.com",
+            "https://login.example.com/",
+            client_data,
+            true,
+            true,
+            None,
+        )
+        .expect("sign");
+        assert!(!assertion.authenticator_data.is_empty());
+        assert!(!assertion.signature.is_empty());
+        assert!(assertion.prf.is_some());
+
+        // Wrong origin or wrong rpId for the stored credential is rejected.
+        assert!(sign_assertion_inner(
+            &created.item_id,
+            "example.com",
+            "https://evil.io/",
+            client_data,
+            true,
+            false,
+            None
+        )
+        .is_err());
+        assert!(sign_assertion_inner(
+            &created.item_id,
+            "other.example",
+            "https://other.example/",
+            client_data,
+            true,
+            false,
+            None
+        )
+        .is_err());
+
+        // The stored key verifies the assertion: decode and check in core.
+        let items = list_items_inner().expect("items");
+        let pk = items.iter().find(|i| i.id == created.item_id).expect("pk");
+        assert_eq!(pk.kind, "passkey");
+        let view = item_view_inner(&pk.id).expect("view");
+        let key_field = view
+            .fields
+            .iter()
+            .find(|f| f.name == "private_key_pkcs8")
+            .expect("key field");
+        assert!(key_field.secret);
+        // reveal_field exposes it only on explicit request (the vault keeps it
+        // encrypted at rest; here we just check reveal works for tests).
+        let der_b64 = reveal_field_inner(&pk.id, "private_key_pkcs8").expect("reveal");
+        let der = base64url_decode(&der_b64).expect("b64");
+        let key = studge_core::webauthn::PasskeyKeyPair::from_pkcs8_der(&der).expect("key");
+        use p256::ecdsa::signature::Verifier;
+        let auth_data = base64url_decode(&assertion.authenticator_data).expect("b64");
+        let sig_der = base64url_decode(&assertion.signature).expect("b64");
+        let sig = p256::ecdsa::Signature::from_der(&sig_der).expect("der sig");
+        let mut message = auth_data.clone();
+        let cdj_hash = studge_core::webauthn::client_data_hash(client_data.as_bytes());
+        message.extend_from_slice(&cdj_hash);
+        key.verifying_key()
+            .expect("vk")
+            .verify(&message, &sig)
+            .expect("assertion signature verifies");
+    }
+
+    #[test]
+    fn cxf_export_import_roundtrip() {
+        let init = init_inner(&test_password()).expect("init");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let added = add_item_inner(&login_input("Demo Bank", &test_password())).expect("add");
+        let envelope = export_cxf_inner().expect("export");
+        assert!(!envelope.is_empty());
+        // Lock, unlock again, import the envelope: the login must come back.
+        lock_inner().ok();
+        let snap = export_store_inner().expect("snap");
+        import_store_inner(&snap).expect("restore");
+        unlock_inner(&test_password(), &init.secret_key).expect("unlock2");
+        set_device_seed_inner(&init.device_seed).expect("seed2");
+        let report = import_cxf_inner(&envelope).expect("import");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 0);
+        let items = list_items_inner().expect("items");
+        assert!(items.iter().any(|i| i.id != added.id && i.kind == "login"));
+        // An envelope for a different account must not open: corrupt account id
+        // in the outer CBOR is rejected by strict parse / AEAD.
+        let tampered = format!("{}A", &envelope[..envelope.len() - 4]);
+        assert!(import_cxf_inner(&tampered).is_err());
     }
 }

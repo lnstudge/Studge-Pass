@@ -9,6 +9,7 @@
 
 pub mod backup;
 pub mod csv;
+pub mod cxf;
 pub mod json;
 pub mod keepass;
 

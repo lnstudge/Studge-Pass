@@ -6,10 +6,14 @@
  */
 export function add_item(input: any): any;
 
+export function create_passkey(origin_url: string, rp_id: string, user_handle_b64: string, user_name: string, display_name: string, link_login_id_hex: any): any;
+
 /**
  * Delete an item and commit a Delete op.
  */
 export function delete_item(id_hex: string): void;
+
+export function export_cxf(): string;
 
 export function export_store(): string;
 
@@ -22,6 +26,8 @@ export function generate_password(length: number, symbols: boolean): string;
  * Is an account configured (encrypted bundle present)?
  */
 export function has_account(): boolean;
+
+export function import_cxf(envelope_b64: string): any;
 
 /**
  * Parse an untrusted import and commit one Create op per item.
@@ -46,7 +52,11 @@ export function lock(): any;
 
 export function matches_for_url(page_url: string): any;
 
+export function passkeys_for_rp(rp_id: string): any;
+
 export function reveal_field(id_hex: string, field: string): string;
+
+export function rp_id_allowed(origin_url: string, rp_id: string): boolean;
 
 /**
  * Case-insensitive substring search over title/username/urls/tags.
@@ -54,6 +64,8 @@ export function reveal_field(id_hex: string, field: string): string;
 export function search_items(query: string): any;
 
 export function set_device_seed(seed_hex: string): void;
+
+export function sign_assertion(item_id_hex: string, rp_id: string, origin_url: string, client_data_json: string, user_verification: boolean, want_prf: boolean, prf_salt_b64: any): any;
 
 export function status(): any;
 
@@ -73,10 +85,13 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly add_item: (a: any) => [number, number, number];
+    readonly create_passkey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => [number, number, number];
     readonly delete_item: (a: number, b: number) => [number, number];
+    readonly export_cxf: () => [number, number, number, number];
     readonly export_store: () => [number, number, number, number];
     readonly generate_password: (a: number, b: number) => [number, number, number, number];
     readonly has_account: () => number;
+    readonly import_cxf: (a: number, b: number) => [number, number, number];
     readonly import_items: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly import_store: (a: number, b: number) => [number, number];
     readonly init: (a: number, b: number) => [number, number, number];
@@ -84,9 +99,12 @@ export interface InitOutput {
     readonly list_items: () => [number, number, number];
     readonly lock: () => [number, number, number];
     readonly matches_for_url: (a: number, b: number) => [number, number, number];
+    readonly passkeys_for_rp: (a: number, b: number) => [number, number, number];
     readonly reveal_field: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly rp_id_allowed: (a: number, b: number, c: number, d: number) => number;
     readonly search_items: (a: number, b: number) => [number, number, number];
     readonly set_device_seed: (a: number, b: number) => [number, number];
+    readonly sign_assertion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => [number, number, number];
     readonly status: () => [number, number, number];
     readonly totp_code: (a: number, b: number) => [number, number, number];
     readonly unlock: (a: number, b: number, c: number, d: number) => [number, number, number];

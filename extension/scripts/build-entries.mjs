@@ -7,7 +7,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const ext = join(here, "..");
 const mode = process.argv[2] === "firefox" ? "firefox" : "chrome";
 
-for (const entry of ["background", "content", "popup"]) {
+for (const entry of ["background", "content", "injected", "popup"]) {
   execFileSync(
     process.execPath,
     [join(ext, "node_modules", "vite", "bin", "vite.js"), "build", "--mode", mode],

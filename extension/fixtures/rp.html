@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Studge Pass test RP (WebAuthn)</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 720px; margin: 24px auto; }
+  button { font-size: 15px; padding: 8px 14px; margin-right: 8px; }
+  pre { background: #111; color: #0f0; padding: 12px; border-radius: 8px; overflow: auto; white-space: pre-wrap; }
+  #status { font-weight: 600; }
+</style>
+</head>
+<body>
+  <h1>Test relying party</h1>
+  <p>Origin <code>http://127.0.0.1:8903</code>, rpId <code>127.0.0.1</code> (loopback: http allowed).</p>
+  <label>Username <input id="username" value="alice"></label>
+  <button id="register">Register passkey</button>
+  <button id="login">Sign in with passkey</button>
+  <button id="evil">Evil: ask for rpId "localhost"</button>
+  <p id="status"></p>
+  <h2>Readable request/response log</h2>
+  <pre id="log">—</pre>
+  <script>
+    // Minimal base64url <-> ArrayBuffer helpers (the page side of WebAuthn).
+    const b64u = {
+      enc(buf) { const b = new Uint8Array(buf); let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s).replaceAll("+","-").replaceAll("/","_").replaceAll("=",""); },
+      dec(s) { const b = s.replaceAll("-","+").replaceAll("_","/"); const bin = atob(b + "=".repeat((4 - b.length % 4) % 4)); const o = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) o[i]=bin.charCodeAt(i); return o.buffer; },
+    };
+    const logEl = document.getElementById("log");
+    function log(obj) { logEl.textContent += "\n" + JSON.stringify(obj, null, 1); }
+    function decodeClientData(buf) { try { return JSON.parse(new TextDecoder().decode(buf)); } catch { return "<unparseable>"; } }
+    function decodeAuthData(buf) {
+      const b = new Uint8Array(buf);
+      const rpIdHash = [...b.slice(0,32)].map(x=>x.toString(16).padStart(2,"0")).join("");
+      const flags = b[32];
+      const names = []; if (flags & 0x01) names.push("UP"); if (flags & 0x04) names.push("UV"); if (flags & 0x08) names.push("BE"); if (flags & 0x10) names.push("BS"); if (flags & 0x40) names.push("AT");
+      return { rpIdHash: rpIdHash.slice(0,16) + "…", flags: "0x" + flags.toString(16), flagNames: names, signCount: new DataView(buf).getUint32(33), length: b.length };
+    }
+    // @simplewebauthn/server returns the *contents* of publicKey; wrap them.
+    function toPublicKeyCredentialCreationOptions(o) {
+      return { publicKey: { ...o, challenge: b64u.dec(o.challenge),
+        user: { ...o.user, id: b64u.dec(o.user.id) },
+        excludeCredentials: (o.excludeCredentials||[]).map(c=>({...c, id: b64u.dec(c.id)})) } };
+    }
+    function toPublicKeyCredentialRequestOptions(o) {
+      return { publicKey: { ...o, challenge: b64u.dec(o.challenge),
+        allowCredentials: (o.allowCredentials||[]).map(c=>({...c, id: b64u.dec(c.id)})) } };
+    }
+    async function post(path, body) { const r = await fetch(path, {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)}); return r.json(); }
+    document.getElementById("register").onclick = async () => {
+      const username = document.getElementById("username").value;
+      document.getElementById("status").textContent = "registering…";
+      try {
+        const opts = await post("/rp/register/options", { username });
+        log({ request: "create", options: opts });
+        const cred = await navigator.credentials.create(toPublicKeyCredentialCreationOptions(opts));
+        log({ response: { type: cred.type, id: cred.id, clientDataJSON: decodeClientData(cred.response.clientDataJSON), attestationObjectBytes: new Uint8Array(cred.response.attestationObject).length } });
+        const result = await post("/rp/register/verify", { username, response: serialize(cred) });
+        document.getElementById("status").textContent = "registered: " + result.verified;
+        log({ verify: result });
+      } catch (e) { document.getElementById("status").textContent = "rejected: " + e.name; log({ error: String(e), name: e.name, stack: String(e.stack).slice(0, 300) }); }
+    };
+    function parseAttestation(buf) { return { attestationObjectBytes: new Uint8Array(buf).length }; }
+    function serialize(cred) {
+      return { id: cred.id, rawId: b64u.enc(cred.rawId), type: "public-key",
+        response: { clientDataJSON: b64u.enc(cred.response.clientDataJSON), attestationObject: b64u.enc(cred.response.attestationObject), transports: cred.response.getTransports ? cred.response.getTransports() : [] } };
+    }
+    document.getElementById("login").onclick = async () => {
+      const username = document.getElementById("username").value;
+      document.getElementById("status").textContent = "signing in…";
+      try {
+        const opts = await post("/rp/login/options", { username });
+        log({ request: "get", options: opts });
+        const cred = await navigator.credentials.get(toPublicKeyCredentialRequestOptions(opts));
+        log({ response: { type: cred.type, id: cred.id, clientDataJSON: decodeClientData(cred.response.clientDataJSON), authenticatorData: decodeAuthData(cred.response.authenticatorData), userHandle: cred.response.userHandle ? b64u.enc(cred.response.userHandle) : null, extensions: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {} } });
+        const result = await post("/rp/login/verify", { username, response: { id: cred.id, rawId: b64u.enc(cred.rawId), type: "public-key", response: { clientDataJSON: b64u.enc(cred.response.clientDataJSON), authenticatorData: b64u.enc(cred.response.authenticatorData), signature: b64u.enc(cred.response.signature), userHandle: cred.response.userHandle ? b64u.enc(cred.response.userHandle) : null } } });
+        document.getElementById("status").textContent = "verified: " + result.verified;
+        log({ verify: result });
+      } catch (e) { document.getElementById("status").textContent = "rejected: " + e.name; log({ error: String(e), name: e.name, stack: String(e.stack).slice(0, 300) }); }
+    };
+    // Phishing fixture: ask for a credential with rpId "localhost" while the
+    // page origin is 127.0.0.1 — the extension must reject (rpId not allowed).
+    document.getElementById("evil").onclick = async () => {
+      document.getElementById("status").textContent = "evil request…";
+      try {
+        await navigator.credentials.get({ publicKey: { challenge: b64u.dec(b64u.enc(new TextEncoder().encode("evil"))), rpId: "localhost", timeout: 5000 } });
+        document.getElementById("status").textContent = "EVIL SUCCEEDED (bad)";
+        log({ evil: "unexpectedly allowed" });
+      } catch (e) { document.getElementById("status").textContent = "evil rejected: " + e.name; log({ evil: "rejected", name: e.name }); }
+    };
+  </script>
+</body>
+</html>

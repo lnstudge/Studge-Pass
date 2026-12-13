@@ -68,6 +68,7 @@ const PASSKEY_FIELDS: &[FieldSpec] = &[
     field("user_name", "User name", false),
     field("display_name", "Display name", false),
     field("private_key_pkcs8", "Private key", true),
+    field("prf_secret", "PRF secret", true),
     field("sign_count", "Signature counter", false),
     field("backup_eligible", "Backup eligible", false),
     field("backup_state", "Backed up", false),

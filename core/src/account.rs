@@ -300,6 +300,12 @@ impl UnlockedAccount {
         &self.identity_public
     }
 
+    /// The HPKE recipient key for the account identity encryption key (CXF
+    /// export sealing / opening, D-0905).
+    pub fn hpke_recipient(&self) -> crate::crypto::hpke::HpkeRecipient {
+        crate::crypto::hpke::HpkeRecipient::from_bytes(*self.identity_encryption)
+    }
+
     /// The X25519 identity public key (HPKE recipient for sharing).
     pub fn identity_encryption_public(&self) -> [u8; 32] {
         let secret = x25519_dalek::StaticSecret::from(*self.identity_encryption);

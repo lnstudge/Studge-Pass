@@ -16,19 +16,48 @@
       "128": "icons/icon-128.png"
     }
   },
-  "permissions": ["storage", "alarms", "contextMenus", "commands", "activeTab", "idle"],
+  "permissions": [
+    "storage",
+    "alarms",
+    "contextMenus",
+    "commands",
+    "activeTab",
+    "idle"
+  ],
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "injected.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["icons/*"],
-      "matches": ["http://*/*", "https://*/*"]
+      "resources": [
+        "icons/*"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
     }
   ],
   "content_security_policy": {

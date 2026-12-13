@@ -78,3 +78,53 @@ test("popup screenshots light+dark", async ({ ext }) => {
   await p.screenshot({ path: join(gallery, "popup-item-detail-light.png") });
   await p.close();
 });
+
+// Phase 9 screenshots: the passkey picker window and the test RP page with
+// its decoded WebAuthn log, into docs/screenshots/phase-09/.
+const gallery9 = resolve(here, "..", "..", "docs", "screenshots", "phase-09");
+const RP = "http://127.0.0.1:8903";
+
+test("passkey picker + test RP screenshots", async ({ ext }) => {
+  mkdirSync(gallery9, { recursive: true });
+  const { context, extId } = ext;
+
+  // onboard + unlock
+  const popup = await context.newPage();
+  await popup.goto(`chrome-extension://${extId}/popup.html?theme=light`);
+  await popup.getByLabel(/Master password/i).first().fill(test_password());
+  await popup.getByLabel(/Repeat password/i).fill(test_password());
+  await popup.getByRole("button", { name: "Create vault" }).click();
+  await expect(popup.getByText("No items yet")).toBeVisible({ timeout: 60_000 });
+  await popup.close();
+
+  const page = await context.newPage();
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.goto(`${RP}/rp.html`);
+  await page.locator("#username").fill("alice");
+
+  const pickerPromise = context.waitForEvent("page", {
+    predicate: (p) => p.url().includes("picker=1"),
+    timeout: 60_000,
+  });
+  await page.locator("#register").click();
+  const picker = await pickerPromise;
+  await picker.waitForLoadState("load");
+  await expect(picker.getByText(/Create a passkey/i)).toBeVisible({ timeout: 30_000 });
+  await picker.screenshot({ path: join(gallery9, "passkey-picker-create.png") });
+  await picker.getByRole("button", { name: "Create passkey" }).click();
+  await expect(page.locator("#status")).toHaveText("registered: true", { timeout: 30_000 });
+
+  // sign-in picker listing the stored passkey
+  const picker2Promise = context.waitForEvent("page", {
+    predicate: (p) => p.url().includes("picker=1"),
+    timeout: 60_000,
+  });
+  await page.locator("#login").click();
+  const picker2 = await picker2Promise;
+  await picker2.waitForLoadState("load");
+  await expect(picker2.getByText(/Choose a passkey/i)).toBeVisible({ timeout: 30_000 });
+  await picker2.screenshot({ path: join(gallery9, "passkey-picker-signin.png") });
+  await picker2.getByRole("button", { name: /alice|127\.0\.0\.1/i }).first().click();
+  await expect(page.locator("#status")).toHaveText("verified: true", { timeout: 30_000 });
+  await page.screenshot({ path: join(gallery9, "rp-decoded-log.png") });
+});

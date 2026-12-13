@@ -870,3 +870,41 @@ Applied in response to founder review of PR #54:
   inline extension-origin iframe menu (off in Phase 8 per plan);
   passkeys/CXF are Phase 9; Firefox E2E not automated (chrome-only
   Playwright); no store listing yet.
+
+## Phase 9 — passkeys in the extension + FIDO CXF (branch phase-09-passkeys-cxf)
+
+- `core/src/webauthn.rs`: ES256 (p256) authenticator — authenticatorData,
+  COSE keys, "none" attestation (ciborium), DER assertion signatures,
+  HMAC-SHA-256 PRF (RFC 2104 on sha2, D-0902), rpId-vs-origin validation
+  against the embedded PSL (https-only, loopback exception). Fixed AAGUID
+  (D-0901), signCount 0 for synced keys (D-0903), per-credential PRF secret
+  (D-0904). 9 unit tests incl. RFC 4231 HMAC vector and rpId rules.
+- `core-wasm`: `rp_id_allowed` / `passkeys_for_rp` / `create_passkey` /
+  `sign_assertion` / `export_cxf` / `import_cxf`; Passkey template gains a
+  hidden `prf_secret` field. Native integration tests for the full flow.
+- Extension: MAIN-world `injected.js` wraps `navigator.credentials.create/get`
+  for publicKey requests; the background builds clientDataJSON from the
+  browser-reported sender origin, validates rpId in Rust core, honours
+  allow/excludeCredentials, and requires an explicit pick in the
+  extension-owned picker window (`popup.html?picker=1`). UV-required and
+  zero-match requests fall back to the platform authenticator. PRF/hmac-secret
+  supported. `userVerification` is never faked (R-0905).
+- CXF v1.0 import/export (`core/src/export/cxf.rs`, `core/src/import/cxf.rs`),
+  HPKE-sealed to the account identity key as the interim until CXP is final
+  (D-0905); popup settings gain Export/Import CXF.
+- Tests: 20 vitest; Playwright 7/7 incl. register+sign-in against a local
+  test RP (@simplewebauthn/server on 127.0.0.1:8903) and the phishing case
+  (rpId "localhost" from 127.0.0.1 rejected, no picker). Screenshots in
+  `docs/screenshots/phase-09/`.
+- Try it: `pnpm --filter studge-extension build:chrome`, load
+  `extension/dist/chrome` unpacked, then open http://127.0.0.1:8903/rp.html
+  (server: `node extension/scripts/fixtures-server.mjs`) — the page decodes
+  each request/response (clientDataJSON, authenticatorData flags, rpIdHash).
+- Manual checklist (not automated): webauthn.io and passkeys.io — register
+  and sign in with a Studge Pass passkey in a real browser; confirm the
+  picker shows the correct origin/rpId and that a second device gets the
+  passkey after relay sync.
+- Known gaps / follow-ups: relay sync from the extension (same gap as the
+  CLI); conditional-mediation autofill UI shows the picker window rather than
+  the browser's native autofill (needs no extra permission, documented);
+  Firefox E2E not automated; CXP (JWE) export when the draft stabilises.
