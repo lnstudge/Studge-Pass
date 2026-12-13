@@ -11,9 +11,16 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
+use studge_core::crypto::aead::Envelope;
+use studge_core::crypto::keys::VaultKey;
 use studge_core::crypto::keys::{unwrap_vault_key, AccountKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
+use studge_core::health::breach::{password_in_range, prefix5, BreachLookup};
+use studge_core::health::cache::{
+    cache_lookup, open_cache, seal_cache, CacheEntry, HIBP_CACHE_META_KEY,
+};
+use studge_core::health::sites::{verify_dataset, SiteDataset, SITES_SIGNING_PUBLIC_KEY};
 use studge_core::oplog::head::VaultHead;
 use studge_core::oplog::materialise;
 use studge_core::oplog::op::{Op, OpKind};
@@ -21,6 +28,7 @@ use studge_core::oplog::Dag;
 use studge_core::storage::{LocalStore, SqliteStore};
 use studge_core::vault::items::{Item, ItemKind, UrlMatch};
 use studge_core::vault::templates::template;
+use studge_sync_transports::HibpLookup;
 use zeroize::Zeroizing;
 
 use crate::keystore;
@@ -73,6 +81,9 @@ pub struct Session {
     pub items: Vec<Item>,
     pub vault_id: [u8; 16],
     pub device_id: [u8; 16],
+    pub vk: VaultKey,
+    /// Per-unlock health context (random reuse-hash key, wiped on drop).
+    pub health_ctx: studge_core::health::HealthContext,
     account_key_bytes: Zeroizing<[u8; 32]>,
     /// Device signing seed; zeroized on drop. The SigningKeyPair is
     /// reconstructed from it per op.
@@ -296,6 +307,8 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         items,
         vault_id: vid,
         device_id,
+        vk,
+        health_ctx: studge_core::health::HealthContext::new().map_err(|_| ApiError::Internal)?,
         account_key_bytes,
         device_seed: Zeroizing::new(device_seed),
     });
@@ -530,6 +543,9 @@ impl Session {
             items: self.items.clone(),
             vault_id: self.vault_id,
             device_id: self.device_id,
+            vk: VaultKey::from_bytes(*self.vk.as_bytes()),
+            health_ctx: studge_core::health::HealthContext::new()
+                .expect("health context from OsRng"),
             account_key_bytes: Zeroizing::new(*self.account_key_bytes),
             device_seed: Zeroizing::new(*self.device_seed),
         }
@@ -872,6 +888,8 @@ pub struct Settings {
     pub clipboard_seconds: u32,
     pub theme: String,
     pub language: String,
+    /// Opt-in HIBP breach check (SPEC §8.3, D-1001). OFF by default.
+    pub hibp_enabled: bool,
 }
 
 impl Default for Settings {
@@ -881,6 +899,7 @@ impl Default for Settings {
             clipboard_seconds: 30,
             theme: "system".to_string(),
             language: "en".to_string(),
+            hibp_enabled: false,
         }
     }
 }
@@ -903,6 +922,9 @@ pub fn get_settings(state: &AppState) -> Settings {
     }
     s.auto_lock_minutes = num("auto_lock_minutes", s.auto_lock_minutes);
     s.clipboard_seconds = num("clipboard_seconds", s.clipboard_seconds);
+    if let Some(v) = cfg.get("hibp_enabled").and_then(|v| v.as_bool()) {
+        s.hibp_enabled = v;
+    }
     s
 }
 
@@ -919,9 +941,132 @@ pub fn set_settings(state: &AppState, settings: Settings) -> Result<Settings, Ap
         ),
         ("theme", serde_json::json!(settings.theme)),
         ("language", serde_json::json!(settings.language)),
+        ("hibp_enabled", serde_json::json!(settings.hibp_enabled)),
     ] {
         cfg[key] = value;
     }
+    // Switching the breach check off wipes the encrypted cache (D-1001).
+    let was_enabled = read_config(&state.home)
+        .ok()
+        .and_then(|c| c.get("hibp_enabled").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    if was_enabled && !settings.hibp_enabled {
+        let mut store =
+            SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+        store
+            .delete_meta(HIBP_CACHE_META_KEY)
+            .map_err(|_| ApiError::Internal)?;
+    }
     write_config(&state.home, &cfg)?;
     Ok(settings)
+}
+
+/// Health dashboard view (Phase 10, SPEC §8). Secret-free: scores, findings,
+/// item ids/titles/urls only — never passwords or hashes.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthView {
+    pub report: studge_core::health::HealthReport,
+    /// "off" | "ran" | "error" — whether the opt-in HIBP check ran.
+    pub hibp: String,
+}
+
+/// The signed site-capability dataset embedded in the binary, verified on
+/// load against the project public key. Hard error on tamper.
+fn embedded_sites() -> Result<SiteDataset, ApiError> {
+    let bytes = include_bytes!("../../../core/data/sites-v1.json");
+    verify_dataset(bytes, &SITES_SIGNING_PUBLIC_KEY).map_err(|_| ApiError::Internal)
+}
+
+/// Opt-in breach check (D-1001): one HIBP range request per unique 5-char
+/// prefix, at most one in flight, results cached encrypted in the vault store
+/// for 7 days. A network error does not fail the report; it is reported as
+/// hibp="error" and only cached results are used.
+fn run_breach_check(
+    session: &Session,
+    store: &mut SqliteStore,
+    now_unix: u64,
+) -> Result<(std::collections::BTreeSet<[u8; 16]>, bool), ApiError> {
+    let lookup = HibpLookup::new().map_err(|_| ApiError::Internal)?;
+    let vid = session.vault_id;
+    let vk = &session.vk;
+    // Load the encrypted cache; tamper is a hard error (never "repair").
+    let mut entries: Vec<CacheEntry> = match store
+        .get_meta(HIBP_CACHE_META_KEY)
+        .map_err(|_| ApiError::Internal)?
+    {
+        None => Vec::new(),
+        Some(bytes) => {
+            let env = Envelope::from_cbor(&bytes).map_err(|_| ApiError::Internal)?;
+            open_cache(vk, &vid, &env, now_unix)
+                .map_err(|_| ApiError::Internal)?
+                .0
+        }
+    };
+    let mut breached = std::collections::BTreeSet::new();
+    let mut network_ok = true;
+    for item in &session.items {
+        let pw = item.field("password").unwrap_or("");
+        if pw.is_empty() {
+            continue;
+        }
+        let prefix = prefix5(pw);
+        if let Some(suffixes) = cache_lookup(&entries, &prefix) {
+            if password_in_range(suffixes, pw) {
+                breached.insert(*item.id());
+            }
+            continue;
+        }
+        match lookup.range(&prefix) {
+            Ok(suffixes) => {
+                if password_in_range(&suffixes, pw) {
+                    breached.insert(*item.id());
+                }
+                entries.push(CacheEntry {
+                    prefix,
+                    suffixes,
+                    fetched_at_unix: now_unix,
+                });
+            }
+            Err(_) => {
+                network_ok = false;
+            }
+        }
+    }
+    // Persist the (possibly extended) cache, encrypted.
+    let env = seal_cache(vk, &vid, &entries).map_err(|_| ApiError::Internal)?;
+    let bytes = env.to_cbor().map_err(|_| ApiError::Internal)?;
+    store
+        .put_meta(HIBP_CACHE_META_KEY, &bytes)
+        .map_err(|_| ApiError::Internal)?;
+    Ok((breached, network_ok))
+}
+
+/// `health_report`: compute the SPEC §8 report on-device. When the opt-in
+/// HIBP setting is on, the breach check runs first (network, k-anonymity).
+pub fn health_report(state: &AppState) -> Result<HealthView, ApiError> {
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    let now = studge_core::crypto::signing::Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let now_unix = now.unix_seconds() as u64;
+    let sites = embedded_sites().ok();
+    let settings = get_settings(state);
+    let (breached, hibp) = if settings.hibp_enabled {
+        let mut store =
+            SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+        match run_breach_check(session, &mut store, now_unix) {
+            Ok((ids, ok)) => (ids, if ok { "ran" } else { "error" }.to_string()),
+            Err(_) => (Default::default(), "error".to_string()),
+        }
+    } else {
+        (Default::default(), "off".to_string())
+    };
+    let report = studge_core::health::report(
+        &session.health_ctx,
+        &session.items,
+        &now,
+        sites.as_ref(),
+        &breached,
+    )
+    .map_err(ApiError::from)?;
+    Ok(HealthView { report, hibp })
 }

@@ -8,8 +8,8 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::api::{
-    self, ApiError, AppState, ImportReportView, ItemInput, ItemSummary, ItemView, KindView,
-    Settings, Status,
+    self, ApiError, AppState, HealthView, ImportReportView, ItemInput, ItemSummary, ItemView,
+    KindView, Settings, Status,
 };
 use crate::api::{DeviceView, InitInfo};
 
@@ -146,4 +146,12 @@ pub async fn set_settings(
     settings: Settings,
 ) -> Result<Settings, String> {
     api::set_settings(&state, settings).map_err(map_err)
+}
+
+/// Health dashboard (Phase 10, SPEC §8). Secret-free report; when the opt-in
+/// HIBP setting is enabled this command performs the k-anonymity range
+/// lookups (see api::health_report).
+#[tauri::command]
+pub async fn health_report(state: State<'_, AppState>) -> Result<HealthView, String> {
+    api::health_report(&state).map_err(map_err)
 }

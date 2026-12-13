@@ -101,3 +101,100 @@ fn reveal_without_session_is_locked() {
     let err = api::reveal(&state, &"00".repeat(16), "password").expect_err("locked");
     assert_eq!(err, ApiError::Locked);
 }
+
+#[test]
+fn health_report_scores_and_dataset_findings() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+    api::unlock(&state, &test_password()).expect("unlock");
+
+    // Empty vault: score 100, empty flag (D-0116).
+    let view = api::health_report(&state).expect("report");
+    assert!(view.report.empty);
+    assert_eq!(view.report.score, 100);
+    assert_eq!(view.hibp, "off", "HIBP must be off by default");
+
+    // A weak, reused password on a passkey-capable site (github.com has u2f
+    // in the signed dataset) triggers Weak + Reused + PasskeyCapablePasswordOnly.
+    let weak = ["a"; 4].join("");
+    for (i, title) in ["GitHub", "GitHub mirror"].iter().enumerate() {
+        let input = api::ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                ("title".to_string(), title.to_string()),
+                ("username".to_string(), format!("user{i}")),
+                ("password".to_string(), weak.clone()),
+            ],
+            urls: vec!["https://github.com/login".to_string()],
+            tags: vec![],
+            favourite: false,
+        };
+        api::add_item(&state, input).expect("add");
+    }
+    let view = api::health_report(&state).expect("report");
+    assert!(!view.report.empty);
+    assert_eq!(view.report.items.len(), 2);
+    let findings: Vec<&str> = view.report.items[0]
+        .findings
+        .iter()
+        .map(|f| f.as_str())
+        .collect();
+    assert!(findings.contains(&"weak"), "{findings:?}");
+    assert!(findings.contains(&"reused"), "{findings:?}");
+    assert!(
+        findings.contains(&"passkey-capable-password-only"),
+        "{findings:?}"
+    );
+    assert!(view.report.score < 100);
+    assert!(!view.report.actions.is_empty());
+    // The report must never contain the password.
+    let json = serde_json::to_string(&view).expect("ser");
+    assert!(!json.contains(&weak));
+}
+
+#[test]
+fn toggling_hibp_off_clears_the_encrypted_cache() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (_dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+    api::unlock(&state, &test_password()).expect("unlock");
+
+    let mut s = api::get_settings(&state);
+    assert!(!s.hibp_enabled, "default off");
+    s.hibp_enabled = true;
+    api::set_settings(&state, s.clone()).expect("set on");
+    assert!(api::get_settings(&state).hibp_enabled);
+    // Simulate a cache written by a breach check: seal one entry directly.
+    {
+        use studge_core::health::cache::{seal_cache, CacheEntry, HIBP_CACHE_META_KEY};
+        use studge_core::storage::{LocalStore, SqliteStore};
+        let guard = state.session.lock().expect("lock");
+        let session = guard.as_ref().expect("unlocked");
+        let mut store = SqliteStore::open(&state.home.join("studge.db")).expect("store");
+        let env = seal_cache(
+            &session.vk,
+            &session.vault_id,
+            &[CacheEntry {
+                prefix: "ABCDE".to_string(),
+                suffixes: vec![("A".repeat(35), 1)],
+                fetched_at_unix: 1,
+            }],
+        )
+        .expect("seal");
+        store
+            .put_meta(HIBP_CACHE_META_KEY, &env.to_cbor().expect("cbor"))
+            .expect("meta");
+        assert!(store.get_meta(HIBP_CACHE_META_KEY).expect("get").is_some());
+    }
+    // Toggle off: the cache must be wiped.
+    s.hibp_enabled = false;
+    api::set_settings(&state, s).expect("set off");
+    let store =
+        studge_core::storage::SqliteStore::open(&state.home.join("studge.db")).expect("store");
+    use studge_core::storage::LocalStore;
+    assert!(store
+        .get_meta(studge_core::health::cache::HIBP_CACHE_META_KEY)
+        .expect("get")
+        .is_none());
+}
