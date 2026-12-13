@@ -73,6 +73,55 @@ export interface Settings {
   clipboard_seconds: number;
   theme: string;
   language: string;
+  /// Opt-in HIBP breach check (SPEC §8.3). Off by default.
+  hibp_enabled: boolean;
+}
+
+// ----- Phase 10 health dashboard (SPEC §8) -----
+// Secret-free: ids, titles, urls, scores, findings only.
+export interface HealthItem {
+  item_id: string;
+  kind: string;
+  title: string;
+  weight: number;
+  protection: number;
+  protection_reason: string;
+  findings: string[];
+  urls: string[];
+}
+
+export interface HealthAction {
+  item_id: string;
+  title: string;
+  finding: string;
+  rank: number;
+  action: string;
+}
+
+export interface HealthRoot {
+  root: string;
+  provider: string | null;
+  item_ids: string[];
+}
+
+export interface HealthReport {
+  score: number;
+  empty: boolean;
+  items: HealthItem[];
+  actions: HealthAction[];
+  roots: HealthRoot[];
+  counts: Record<string, number>;
+}
+
+export interface HealthView {
+  report: HealthReport;
+  /** "off" | "ran" | "error" — whether the opt-in HIBP check ran. */
+  hibp: string;
+}
+
+export async function healthReport(): Promise<HealthView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<HealthView>("health_report");
 }
 
 const isTauri = (): boolean =>

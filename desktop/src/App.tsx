@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Banner, Button, IconButton } from "@studge/design";
 import logoUrl from "@studge/design/brand/logo.svg";
-import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone } from "lucide-react";
+import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import * as api from "./lib/api";
 import { filterItems, initialState, reducer } from "./lib/state";
 import { initI18n, setLanguage } from "./i18n";
@@ -15,6 +15,7 @@ import { Generator } from "./screens/Generator";
 import { Import } from "./screens/Import";
 import { Devices } from "./screens/Devices";
 import { Settings } from "./screens/Settings";
+import { Health } from "./screens/Health";
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
@@ -134,6 +135,18 @@ export default function App() {
     }
   };
 
+  const openHealth = async () => {
+    dispatch({ type: "navigate", screen: "health" });
+    dispatch({ type: "health", view: null, loading: true });
+    try {
+      const view = await api.healthReport();
+      dispatch({ type: "health", view, loading: false });
+    } catch (e) {
+      dispatch({ type: "health", view: null, loading: false });
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
   const openDevices = async () => {
     try {
       dispatch({ type: "devices", devices: await api.listDevices() });
@@ -180,6 +193,9 @@ export default function App() {
       </Button>
       <Button size="sm" variant={state.screen === "devices" ? "primary" : "ghost"} onClick={openDevices}>
         <MonitorSmartphone size={16} aria-hidden="true" /> {t("nav.devices")}
+      </Button>
+      <Button size="sm" variant={state.screen === "health" ? "primary" : "ghost"} onClick={openHealth}>
+        <ShieldCheck size={16} aria-hidden="true" /> {t("nav.health")}
       </Button>
       <Button size="sm" variant={state.screen === "settings" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "settings" })}>
         <SettingsIcon size={16} aria-hidden="true" /> {t("nav.settings")}
@@ -274,6 +290,14 @@ export default function App() {
       )}
       {state.screen === "devices" && <Devices devices={state.devices} />}
       {state.screen === "settings" && <Settings settings={state.settings} onSave={(s) => void saveSettings(s)} />}
+      {state.screen === "health" && (
+        <Health
+          view={state.health}
+          loading={state.healthLoading}
+          onOpenItem={(id) => void openItem(id)}
+          onRefresh={() => void openHealth()}
+        />
+      )}
     </main>
   );
 }

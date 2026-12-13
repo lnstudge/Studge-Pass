@@ -1,11 +1,14 @@
 {
-  "app": { "name": "Studge Pass" },
+  "app": {
+    "name": "Studge Pass"
+  },
   "nav": {
     "vault": "वॉल्ट",
     "devices": "डिवाइस",
     "settings": "सेटिंग्स",
     "import": "इंपोर्ट",
-    "generator": "जेनरेटर"
+    "generator": "जेनरेटर",
+    "health": "स्वास्थ्य"
   },
   "vault": {
     "title": "वॉल्ट",
@@ -87,8 +90,15 @@
     "clipboard": "clipboard itne second baad clear (seconds)",
     "theme": "थkool",
     "language": "भाषा",
-    "themes": { "system": "सिस्टम", "light": "ल ration", "dark": "डार्क" },
-    "save": "सेव करें"
+    "themes": {
+      "system": "सिस्टम",
+      "light": "ल ration",
+      "dark": "डार्क"
+    },
+    "save": "सेव करें",
+    "hibp": "Breach check (Have I Been Pwned)",
+    "hibpHint": "Default off. On hone par sirf 5-character hash prefix bheja jata hai (k-anonymity); results is device par 7 din encrypted cache mein rehte hain aur off karne par mita diye jate hain.",
+    "hibpToggle": "Mere passwords ko known breaches se check karein"
   },
   "onboarding": {
     "create": "अपना account banayen",
@@ -105,5 +115,49 @@
     "submit": "अnlock karen",
     "hint": "वॉल्ट memory mein unlocked rahta hai jab tak aap lock na karen ya app band na ho।"
   },
-  "common": { "lock": "लॉक", "loading": "लोड हो रहा है…", "error": "कुछ गड़बड़ hui" }
+  "common": {
+    "lock": "लॉक",
+    "loading": "लोड हो रहा है…",
+    "error": "कुछ गड़बड़ hui"
+  },
+  "health": {
+    "title": "सुरक्षा स्वास्थ्य",
+    "score": "स्वास्थ्य स्कोर",
+    "refresh": "रिफ्रेश करें",
+    "emptyTitle": "अभी स्कोर करने के लिए कुछ नहीं है",
+    "emptyText": "कुछ लॉगिन जोड़ें — डैशबोर्ड उनकी passkey strength, reuse, age और passkey coverage को स्कोर करेगा। सब कुछ isi डिवाइस पर compute होता है।",
+    "hibpOffTitle": "Breach check band hai",
+    "hibpOffText": "Settings mein “Check passwords against known breaches” chalaein. SHA-1 ka sirf pehla 5 character hi device se bahar jata hai; results 7 din tak encrypted cache mein rehte hain.",
+    "hibpErrorTitle": "Breach check service tak nahi pahunch paya",
+    "hibpErrorText": "Cached results (agar hain) use hue. Neeche diya gaya score offline sab kuch ke liye poora hai.",
+    "findings": {
+      "breached": "Leak mein aa chuka",
+      "weak": "Kamzor",
+      "reused": "Dohrlaya gaya",
+      "old": "2 saal se zyada purana",
+      "no-2fa": "2FA uplabdh hai, prayog nahi kiya",
+      "passkey-capable-password-only": "Passkey uplabdh, sirf password",
+      "fallback-password": "Passkey + fallback password",
+      "passkey-elsewhere": "Passkey dusre manager mein"
+    },
+    "tiles": {
+      "passkeys": "Passkeys",
+      "fallback": "Fallback passwords",
+      "breached": "Leak hue"
+    },
+    "actionsTitle": "Agla sabse accha kadam",
+    "noActions": "Kuch theek karne ko nahi — sab majboot lag raha hai.",
+    "actions": {
+      "fix": "Theek karein",
+      "add2fa": "2FA jodein",
+      "upgrade": "Upgrade karein",
+      "retire": "Retire karein",
+      "import": "Import karein"
+    },
+    "blastTitle": "Blast radius",
+    "blastCount": "{{count}} accounts",
+    "noRoots": "Koi shared recovery email ya phone nahi mila.",
+    "portabilityTitle": "Passkey portability",
+    "portabilityText": "{{passkeys}} passkeys yahan store hain, {{fallback}} accounts fallback password ke saath, {{elsewhere}} passkeys dusre manager mein hain (import se pata chala)."
+  }
 }

@@ -51,6 +51,16 @@ export function Settings({
             { value: "hi", label: "हिन्दी" },
           ]}
         />
+        <Field label={t("settings.hibp")} hint={t("settings.hibpHint")}>
+          <label className="sd-row" style={{ gap: 8, alignItems: "center", minHeight: 44 }}>
+            <input
+              type="checkbox"
+              checked={draft.hibp_enabled}
+              onChange={(e) => setDraft({ ...draft, hibp_enabled: e.target.checked })}
+            />
+            {t("settings.hibpToggle")}
+          </label>
+        </Field>
         <div>
           <Button variant="primary" onClick={() => onSave(draft)}>
             {t("settings.save")}

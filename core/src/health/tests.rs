@@ -1,6 +1,10 @@
 //! Health-scoring fixtures (SPEC §8). Expected numbers are computed by hand in
 //! comments next to each assertion.
 
+// Test-only module (declared #[cfg(test)] in mod.rs); the repo policy scan
+// looks for the cfg(test) marker in this file too.
+#![cfg(test)]
+
 use super::breach;
 use super::*;
 use crate::crypto::signing::Timestamp;

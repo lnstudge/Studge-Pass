@@ -5,10 +5,10 @@
 // the countdown hits zero). TOTP codes and generated passwords are treated
 // the same way via `revealed`.
 
-import type { DeviceView, ItemSummary, ItemView, KindView, Settings } from "./api";
+import type { DeviceView, HealthView, ItemSummary, ItemView, KindView, Settings } from "./api";
 
 export interface UiState {
-  screen: "onboarding" | "unlock" | "vault" | "detail" | "editor" | "generator" | "import" | "devices" | "settings";
+  screen: "onboarding" | "unlock" | "vault" | "detail" | "editor" | "generator" | "import" | "devices" | "settings" | "health";
   unlocked: boolean;
   configured: boolean;
   items: ItemSummary[];
@@ -23,6 +23,8 @@ export interface UiState {
   totp: string | null;
   clipboard: { value: string; field: string; secondsLeft: number } | null;
   importResult: { imported: number; skipped: number } | null;
+  health: HealthView | null;
+  healthLoading: boolean;
   error: string | null;
 }
 
@@ -35,13 +37,15 @@ export const initialState: UiState = {
   itemView: null,
   kinds: [],
   devices: [],
-  settings: { auto_lock_minutes: 10, clipboard_seconds: 30, theme: "system", language: "en" },
+  settings: { auto_lock_minutes: 10, clipboard_seconds: 30, theme: "system", language: "en", hibp_enabled: false },
   query: "",
   activeIndex: 0,
   revealed: null,
   totp: null,
   clipboard: null,
   importResult: null,
+  health: null,
+  healthLoading: false,
   error: null,
 };
 
@@ -76,7 +80,8 @@ export type Action =
   | { type: "kinds"; kinds: KindView[] }
   | { type: "devices"; devices: DeviceView[] }
   | { type: "settings"; settings: Settings }
-  | { type: "importResult"; result: { imported: number; skipped: number } | null };
+  | { type: "importResult"; result: { imported: number; skipped: number } | null }
+  | { type: "health"; view: HealthView | null; loading?: boolean };
 
 export function reducer(state: UiState, action: Action): UiState {
   switch (action.type) {
@@ -154,5 +159,7 @@ export function reducer(state: UiState, action: Action): UiState {
       return { ...state, settings: action.settings };
     case "importResult":
       return { ...state, importResult: action.result };
+    case "health":
+      return { ...state, health: action.view, healthLoading: action.loading ?? false };
   }
 }

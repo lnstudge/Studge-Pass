@@ -1,6 +1,15 @@
 {
-  "app": { "name": "Studge Pass" },
-  "nav": { "vault": "Vault", "devices": "Devices", "settings": "Settings", "import": "Import", "generator": "Generator" },
+  "app": {
+    "name": "Studge Pass"
+  },
+  "nav": {
+    "vault": "Vault",
+    "devices": "Devices",
+    "settings": "Settings",
+    "import": "Import",
+    "generator": "Generator",
+    "health": "Health"
+  },
   "vault": {
     "title": "Vault",
     "search": "Search items…",
@@ -8,7 +17,13 @@
     "emptyText": "Add one from the editor, or import from another manager. Everything is encrypted on this device first.",
     "add": "Add item",
     "noResults": "No items match “{{query}}”",
-    "kinds": { "login": "Login", "passkey": "Passkey", "note": "Secure note", "card": "Card", "identity": "Identity" }
+    "kinds": {
+      "login": "Login",
+      "passkey": "Passkey",
+      "note": "Secure note",
+      "card": "Card",
+      "identity": "Identity"
+    }
   },
   "detail": {
     "back": "Back",
@@ -51,7 +66,16 @@
     "choose": "Choose file…",
     "import": "Import",
     "done": "Imported {{imported}}, skipped {{skipped}}",
-    "formats": { "csv": "CSV", "bitwarden": "Bitwarden (JSON)", "bitwarden-csv": "Bitwarden (CSV)", "1password": "1Password", "chrome": "Chrome", "dashlane": "Dashlane", "proton": "Proton Pass", "apple": "Apple Passwords" }
+    "formats": {
+      "csv": "CSV",
+      "bitwarden": "Bitwarden (JSON)",
+      "bitwarden-csv": "Bitwarden (CSV)",
+      "1password": "1Password",
+      "chrome": "Chrome",
+      "dashlane": "Dashlane",
+      "proton": "Proton Pass",
+      "apple": "Apple Passwords"
+    }
   },
   "devices": {
     "title": "Devices",
@@ -66,8 +90,15 @@
     "clipboard": "Clipboard clears after (seconds)",
     "theme": "Theme",
     "language": "Language",
-    "themes": { "system": "System", "light": "Light", "dark": "Dark" },
-    "save": "Save"
+    "themes": {
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark"
+    },
+    "save": "Save",
+    "hibp": "Breach check (Have I Been Pwned)",
+    "hibpHint": "Off by default. When on, only a 5-character hash prefix is sent (k-anonymity); results are cached encrypted on this device for 7 days and wiped when you turn this off.",
+    "hibpToggle": "Check my passwords against known breaches"
   },
   "onboarding": {
     "create": "Create your account",
@@ -84,5 +115,49 @@
     "submit": "Unlock",
     "hint": "The vault stays unlocked in memory until you lock it or the app closes."
   },
-  "common": { "lock": "Lock", "loading": "Loading…", "error": "Something went wrong" }
+  "common": {
+    "lock": "Lock",
+    "loading": "Loading…",
+    "error": "Something went wrong"
+  },
+  "health": {
+    "title": "Security health",
+    "score": "Health score",
+    "refresh": "Refresh",
+    "emptyTitle": "Nothing to score yet",
+    "emptyText": "Add a few logins and the dashboard will score their strength, reuse, age and passkey coverage. Everything is computed on this device.",
+    "hibpOffTitle": "Breach check is off",
+    "hibpOffText": "Turn on “Check passwords against known breaches” in Settings to also test your passwords against Have I Been Pwned. Only the first 5 characters of a SHA-1 hash ever leave this device, and results are cached encrypted for 7 days.",
+    "hibpErrorTitle": "Breach check could not reach the service",
+    "hibpErrorText": "Cached results (if any) were used. The score below is still complete for everything offline.",
+    "findings": {
+      "breached": "Breached",
+      "weak": "Weak",
+      "reused": "Reused",
+      "old": "Older than 2 years",
+      "no-2fa": "2FA available, not used",
+      "passkey-capable-password-only": "Passkey available, password only",
+      "fallback-password": "Passkey + fallback password",
+      "passkey-elsewhere": "Passkey in another manager"
+    },
+    "tiles": {
+      "passkeys": "Passkeys",
+      "fallback": "Fallback passwords",
+      "breached": "Breached"
+    },
+    "actionsTitle": "Next best actions",
+    "noActions": "Nothing to fix — everything looks strong.",
+    "actions": {
+      "fix": "Fix",
+      "add2fa": "Add 2FA",
+      "upgrade": "Upgrade",
+      "retire": "Retire",
+      "import": "Import"
+    },
+    "blastTitle": "Blast radius",
+    "blastCount": "{{count}} accounts",
+    "noRoots": "No shared recovery email or phone detected.",
+    "portabilityTitle": "Passkey portability",
+    "portabilityText": "{{passkeys}} passkeys stored here, {{fallback}} accounts with a fallback password, {{elsewhere}} passkeys known to live in another manager (from import)."
+  }
 }

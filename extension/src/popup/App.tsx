@@ -13,8 +13,9 @@ import {
   SelectField,
   VaultListRow,
 } from "@studge/design";
-import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon } from "lucide-react";
+import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon, ShieldCheck } from "lucide-react";
 import PasskeyPicker from "./PasskeyPicker";
+import { HealthPanel } from "./Health";
 
 // All vault access goes through the background worker via runtime messages;
 // the popup never loads the wasm module and never receives the submitted
@@ -74,7 +75,7 @@ function MainApp() {
   const [revealed, setRevealed] = useState<{ field: string; value: string } | null>(null);
   const [totp, setTotp] = useState<{ code: string; remaining_seconds: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<"vault" | "generator" | "settings">("vault");
+  const [screen, setScreen] = useState<"vault" | "generator" | "settings" | "health">("vault");
 
   const refresh = useCallback(async () => {
     const st = await call<{ status: Status }>({ type: "popup-ready" });
@@ -126,6 +127,9 @@ function MainApp() {
           <Button size="sm" variant="ghost" onClick={() => setScreen("generator")} aria-label="Password generator">
             <Plus size={16} aria-hidden="true" />
           </Button>
+          <Button size="sm" variant="ghost" onClick={() => setScreen("health")} aria-label="Health">
+            <ShieldCheck size={16} aria-hidden="true" />
+          </Button>
           <Button size="sm" variant="ghost" onClick={() => setScreen("settings")} aria-label="Settings">
             <SettingsIcon size={16} aria-hidden="true" />
           </Button>
@@ -145,6 +149,7 @@ function MainApp() {
 
       {screen === "generator" && <Generator onBack={() => setScreen("vault")} />}
       {screen === "settings" && <Settings onBack={() => setScreen("vault")} />}
+      {screen === "health" && <HealthPanel onBack={() => setScreen("vault")} />}
 
       {screen === "vault" && (
         <>
@@ -491,9 +496,13 @@ function Settings({ onBack }: { onBack: () => void }) {
     autoLockMinutes: number;
     rememberKeys: boolean;
     theme: string;
+    hibpEnabled: boolean;
   } | null>(null);
+  const [hibpDenied, setHibpDenied] = useState(false);
   useEffect(() => {
-    void call<{ settings: { autoLockMinutes: number; rememberKeys: boolean; theme: string } }>({
+    void call<{
+      settings: { autoLockMinutes: number; rememberKeys: boolean; theme: string; hibpEnabled: boolean };
+    }>({
       type: "get-settings",
     }).then((r) => setSettings(r.settings));
   }, []);
@@ -519,6 +528,34 @@ function Settings({ onBack }: { onBack: () => void }) {
           onChange={(e) => setSettings({ ...settings, rememberKeys: e.target.checked })}
         />
         Remember Secret Key on this device
+      </label>
+      <label className="sd-row" style={{ gap: 8, alignItems: "flex-start" }}>
+        <input
+          type="checkbox"
+          checked={settings.hibpEnabled}
+          onChange={async (e) => {
+            const on = e.target.checked;
+            // Request the optional host permission from this user gesture;
+            // the background worker only fetches when it is granted.
+            if (on) {
+              const ok = await browser.permissions.request({
+                origins: ["https://api.pwnedpasswords.com/*"],
+              });
+              setHibpDenied(!ok);
+              if (!ok) return;
+            }
+            setSettings({ ...settings, hibpEnabled: on });
+          }}
+        />
+        <span>
+          Check my passwords against known breaches (Have I Been Pwned)
+          <br />
+          <small style={{ opacity: 0.75 }}>
+            Off by default. Only the first 5 characters of a SHA-1 hash leave this device (k-anonymity); results are
+            cached encrypted for 7 days and wiped when you turn this off.
+            {hibpDenied ? " Permission was not granted — the check stays off." : ""}
+          </small>
+        </span>
       </label>
       <SelectField
         label="Theme"
