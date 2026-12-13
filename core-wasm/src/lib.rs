@@ -143,6 +143,7 @@ struct Session {
     account_key_bytes: Zeroizing<[u8; 32]>,
     device_seed: Zeroizing<[u8; 32]>,
     hpke_secret: Zeroizing<[u8; 32]>,
+    kem_seed: Zeroizing<[u8; 64]>,
     health_ctx: studge_core::health::HealthContext,
 }
 
@@ -570,6 +571,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             account_key_bytes,
             device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
             hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
+            kem_seed: Zeroizing::new(*account.kem_seed()),
             health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
         });
         Ok(StatusView {
@@ -689,6 +691,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
         device_seed: Zeroizing::new(*session.device_seed),
         hpke_secret: Zeroizing::new(*session.hpke_secret),
+        kem_seed: Zeroizing::new(*session.kem_seed),
         health_ctx: studge_core::health::HealthContext::new().map_err(WasmError::from)?,
     };
     Ok((
@@ -1681,6 +1684,312 @@ pub fn hibp_cache_get(now_unix: u64) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn hibp_cache_clear() -> Result<(), JsError> {
     hibp_cache_clear_inner().map_err(JsError::from)
+}
+
+// ----- Phase 11: sharing + key transparency (SPEC §9) -----
+
+use studge_core::crypto::hpke::XwingRecipient;
+use studge_core::kt::{KtEntry, Sth, KT_LOG_PUBLIC_KEY};
+use studge_core::share::capability::Role;
+use studge_core::share::invite::{Acceptance, Invite, InviteCode};
+use studge_core::share::safety::{safety_code, IdentityPair};
+
+/// Owned copy of the session secrets the Phase 11 helpers need, so they can
+/// drop the session borrow before taking the app borrow (thread-local
+/// RefCell: never borrow twice).
+struct SessionSecrets {
+    account_id_hex: String,
+    account_key_bytes: [u8; 32],
+    kem_seed: [u8; 64],
+    hpke_secret: [u8; 32],
+}
+
+fn session_snapshot() -> WResult<SessionSecrets> {
+    with_session(|s| {
+        Ok(SessionSecrets {
+            account_id_hex: s.account_id_hex.clone(),
+            account_key_bytes: *s.account_key_bytes,
+            kem_seed: *s.kem_seed,
+            hpke_secret: *s.hpke_secret,
+        })
+    })
+}
+
+fn account_id_of(snap: &SessionSecrets) -> WResult<[u8; 16]> {
+    hex_decode(&snap.account_id_hex)?
+        .try_into()
+        .map_err(|_| WasmError::Internal)
+}
+
+/// The session account's published identity keys (SPEC §9.3).
+fn identity_pair_with_app(app: &mut App, snap: &SessionSecrets) -> WResult<IdentityPair> {
+    let account_id = account_id_of(snap)?;
+    let cfg = get_config(app)?.ok_or(WasmError::NoAccount)?;
+    let ed_bytes = hex_decode(&cfg.identity_public)?;
+    let ed25519: [u8; 32] = ed_bytes.try_into().map_err(|_| WasmError::Internal)?;
+    let x25519 = studge_core::account::identity_encryption_public_from_secret(&snap.hpke_secret);
+    let mlkem768 =
+        studge_core::account::kem_public_from_seed(&snap.kem_seed).map_err(WasmError::from)?;
+    let xwing_seed = studge_core::crypto::keys::derive_xwing_seed(&snap.kem_seed, &account_id)
+        .map_err(WasmError::from)?;
+    let xwing = XwingRecipient::from_seed(*xwing_seed)
+        .public_bytes()
+        .map_err(WasmError::from)?;
+    Ok(IdentityPair {
+        account_id,
+        ed25519,
+        x25519,
+        mlkem768,
+        xwing,
+    })
+}
+
+fn identity_signing_with_app(app: &mut App, snap: &SessionSecrets) -> WResult<SigningKeyPair> {
+    let aid = account_id_of(snap)?;
+    let bundle = app
+        .store
+        .get_bundle(&aid)
+        .map_err(WasmError::from)?
+        .ok_or(WasmError::NoAccount)?;
+    studge_core::account::identity_signing_from_bundle(
+        &AccountKey::from_bytes(snap.account_key_bytes),
+        &bundle,
+    )
+    .map_err(WasmError::from)
+}
+
+/// The account's own KT entry (epoch 1), signed by the identity key.
+/// Returns (hex(CBOR entry), hex(sig)) for `POST /v1/keys` (SPEC §9.3).
+fn share_kt_entry_publish_inner() -> WResult<(String, String)> {
+    let snap = session_snapshot()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let pair = identity_pair_with_app(app, &snap)?;
+        let entry = KtEntry {
+            account_id: pair.account_id,
+            ed25519: pair.ed25519,
+            x25519: pair.x25519,
+            mlkem768: pair.mlkem768,
+            xwing: pair.xwing,
+            epoch: 1,
+        };
+        let entry_bytes = entry.to_cbor().map_err(WasmError::from)?;
+        let sig = entry.sign(&identity).map_err(WasmError::from)?;
+        Ok((hex(&entry_bytes), hex(&sig)))
+    })
+}
+
+/// Safety code against another account's KT entry (hex CBOR) (SPEC §9.4).
+fn share_safety_code_inner(other_entry_hex: &str) -> WResult<String> {
+    let snap = session_snapshot()?;
+    let other_bytes = hex_decode(other_entry_hex)?;
+    let other = KtEntry::from_cbor(&other_bytes).map_err(WasmError::from)?;
+    let other_pair = IdentityPair {
+        account_id: other.account_id,
+        ed25519: other.ed25519,
+        x25519: other.x25519,
+        mlkem768: other.mlkem768,
+        xwing: other.xwing,
+    };
+    with_app(|app| {
+        let mine = identity_pair_with_app(app, &snap)?;
+        safety_code(&mine, &other_pair).map_err(WasmError::from)
+    })
+}
+
+/// Create an invite: returns {link, code} (SPEC §9.6). The code is shown to
+/// the user and sent by a different channel; it never reaches the relay.
+fn share_invite_create_inner(vault_id_hex: &str, role: &str) -> WResult<serde_json::Value> {
+    let snap = session_snapshot()?;
+    let vault_id: [u8; 16] = hex_decode(vault_id_hex)?
+        .try_into()
+        .map_err(|_| WasmError::Internal)?;
+    let role = Role::parse(role).map_err(WasmError::from)?;
+    let now = now_ts()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let (invite, sig) =
+            Invite::create(&identity, account_id_of(&snap)?, vault_id, role, 1, &now)
+                .map_err(WasmError::from)?;
+        let link = invite.to_link(&sig).map_err(WasmError::from)?;
+        let code = InviteCode::generate().map_err(WasmError::from)?;
+        Ok(serde_json::json!({ "link": link, "code": code.to_display() }))
+    })
+}
+
+/// Invitee side: build the acceptance for a link + code (SPEC §9.6). Returns
+/// hex(CBOR acceptance) — the only thing sent to the relay.
+fn share_acceptance_inner(link: &str, code_display: &str) -> WResult<String> {
+    let snap = session_snapshot()?;
+    let (invite, _sig) = Invite::from_link(link).map_err(WasmError::from)?;
+    let code = InviteCode::from_display(code_display).map_err(WasmError::from)?;
+    let aid = account_id_of(&snap)?;
+    let fp = with_app(|app| {
+        Ok(KtEntry::key_fingerprint(
+            &identity_pair_with_app(app, &snap)?.ed25519,
+        ))
+    })?;
+    let acc = Acceptance::create(&invite.invite_id, &code, aid, fp).map_err(WasmError::from)?;
+    Ok(hex(&acc.to_cbor().map_err(WasmError::from)?))
+}
+
+/// Owner side: verify an acceptance MAC (constant time) (SPEC §9.6).
+fn share_verify_acceptance_inner(
+    link: &str,
+    code_display: &str,
+    acceptance_hex: &str,
+) -> WResult<serde_json::Value> {
+    let (invite, _sig) = Invite::from_link(link).map_err(WasmError::from)?;
+    let code = InviteCode::from_display(code_display).map_err(WasmError::from)?;
+    let acc_bytes = hex_decode(acceptance_hex)?;
+    let acc = Acceptance::from_cbor(&acc_bytes).map_err(WasmError::from)?;
+    studge_core::share::invite::verify_acceptance(&acc, &code).map_err(WasmError::from)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "invitee_account_id": hex(&acc.invitee_account_id),
+        "invitee_key_fingerprint": hex(&acc.invitee_key_fingerprint),
+        "invite_id": hex(&invite.invite_id),
+    }))
+}
+
+fn decode_proof(proof_hex: &[String]) -> WResult<Vec<[u8; 32]>> {
+    proof_hex
+        .iter()
+        .map(|h| {
+            let bytes = hex_decode(h)?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| WasmError::InvalidRequest)?;
+            Ok::<_, WasmError>(arr)
+        })
+        .collect()
+}
+
+/// Client-side KT check: verify an entry's inclusion in a signed STH
+/// (SPEC §9.3). Fails closed on any malformed input.
+fn kt_verify_inclusion_inner(
+    entry_hex: &str,
+    index: u64,
+    tree_size: u64,
+    proof_hex: &[String],
+    sth_hex: &str,
+    sth_sig_hex: &str,
+) -> WResult<bool> {
+    let entry = hex_decode(entry_hex)?;
+    let proof = decode_proof(proof_hex)?;
+    let sth = Sth::from_cbor(&hex_decode(sth_hex)?).map_err(WasmError::from)?;
+    let sig_bytes = hex_decode(sth_sig_hex)?;
+    let mut sig = [0u8; 64];
+    if sig_bytes.len() != 64 {
+        return Ok(false);
+    }
+    sig.copy_from_slice(&sig_bytes);
+    if sth.verify_signature(&KT_LOG_PUBLIC_KEY, &sig).is_err() {
+        return Ok(false);
+    }
+    if sth.tree_size != tree_size {
+        return Ok(false);
+    }
+    Ok(studge_core::kt::verify_inclusion(
+        &entry,
+        index,
+        tree_size,
+        &proof,
+        &sth.root_hash,
+    ))
+}
+
+/// Client-side KT check: verify a consistency proof between two STHs
+/// (SPEC §9.3). Fails closed on any malformed input.
+fn kt_verify_consistency_inner(
+    from: u64,
+    to: u64,
+    proof_hex: &[String],
+    sth_from_hex: &str,
+    sth_to_hex: &str,
+) -> WResult<bool> {
+    let proof = decode_proof(proof_hex)?;
+    let parse_sth =
+        |h: &str| -> WResult<Sth> { Sth::from_cbor(&hex_decode(h)?).map_err(WasmError::from) };
+    let a = parse_sth(sth_from_hex)?;
+    let b = parse_sth(sth_to_hex)?;
+    if a.tree_size != from || b.tree_size != to {
+        return Ok(false);
+    }
+    Ok(studge_core::kt::verify_consistency(
+        from,
+        to,
+        &proof,
+        &a.root_hash,
+        &b.root_hash,
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn share_kt_entry_publish() -> Result<String, JsError> {
+    let (entry, sig) = share_kt_entry_publish_inner().map_err(JsError::from)?;
+    Ok(format!("{entry}:{sig}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn share_safety_code(other_entry_hex: &str) -> Result<String, JsError> {
+    share_safety_code_inner(other_entry_hex).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn share_invite_create(vault_id_hex: &str, role: &str) -> Result<JsValue, JsError> {
+    to_js(&share_invite_create_inner(vault_id_hex, role)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn share_acceptance(link: &str, code: &str) -> Result<String, JsError> {
+    share_acceptance_inner(link, code).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn share_verify_acceptance(
+    link: &str,
+    code: &str,
+    acceptance_hex: &str,
+) -> Result<JsValue, JsError> {
+    to_js(&share_verify_acceptance_inner(link, code, acceptance_hex)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn kt_verify_inclusion(
+    entry_hex: &str,
+    index: u64,
+    tree_size: u64,
+    proof_hex: Vec<String>,
+    sth_hex: &str,
+    sth_sig_hex: &str,
+) -> Result<bool, JsError> {
+    kt_verify_inclusion_inner(
+        entry_hex,
+        index,
+        tree_size,
+        &proof_hex,
+        sth_hex,
+        sth_sig_hex,
+    )
+    .map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn kt_verify_consistency(
+    from: u64,
+    to: u64,
+    proof_hex: Vec<String>,
+    sth_from_hex: &str,
+    sth_to_hex: &str,
+) -> Result<bool, JsError> {
+    kt_verify_consistency_inner(from, to, &proof_hex, sth_from_hex, sth_to_hex)
+        .map_err(JsError::from)
 }
 
 // ----- tests (native target; the wasm wrappers are exercised by the
