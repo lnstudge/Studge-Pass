@@ -84,6 +84,10 @@ enum Command {
         #[command(subcommand)]
         action: DeviceAction,
     },
+    Share {
+        #[command(subcommand)]
+        action: ShareAction,
+    },
     Config,
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard,
@@ -107,6 +111,60 @@ enum AddKind {
 enum DeviceAction {
     List,
     Revoke { device: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShareAction {
+    /// Create an invite link + one-time code for a vault (SPEC §9.6).
+    Invite {
+        #[arg(long)]
+        vault: String,
+        #[arg(long)]
+        role: String,
+    },
+    /// Build the acceptance record for a link + code (invitee side).
+    Accept {
+        link: String,
+        #[arg(long)]
+        code: String,
+    },
+    /// Verify an acceptance MAC (owner side, constant time).
+    Verify {
+        link: String,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        acceptance: String,
+    },
+    /// Print the safety code against another account's KT entry (SPEC §9.4).
+    SafetyCode {
+        #[arg(long)]
+        with: String,
+    },
+    /// List members and roles of a shared vault.
+    List {
+        #[arg(long)]
+        vault: String,
+    },
+    /// Add a member (owner): appends a membership op locally.
+    Add {
+        #[arg(long)]
+        vault: String,
+        member: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        member_fingerprint: String,
+    },
+    /// Remove a member: appends a key_rotation op (SPEC §9.5).
+    Remove {
+        #[arg(long)]
+        vault: String,
+        member: String,
+        /// Remaining members as MEMBER_HEX=XWING_PUBKEY_HEX (repeatable).
+        #[arg(long)]
+        wrap: Vec<String>,
+    },
 }
 
 fn main() {
@@ -167,6 +225,28 @@ fn run(cli: Cli) -> Result<()> {
         Command::Devices { action } => match action {
             DeviceAction::List => commands::devices::list(),
             DeviceAction::Revoke { device } => commands::devices::revoke(device),
+        },
+        Command::Share { action } => match action {
+            ShareAction::Invite { vault, role } => commands::share::invite(vault, role),
+            ShareAction::Accept { link, code } => commands::share::accept(link, code),
+            ShareAction::Verify {
+                link,
+                code,
+                acceptance,
+            } => commands::share::verify(link, code, acceptance),
+            ShareAction::SafetyCode { with } => commands::share::safety_code_with(with),
+            ShareAction::List { vault } => commands::share::list(vault),
+            ShareAction::Add {
+                vault,
+                member,
+                role,
+                member_fingerprint,
+            } => commands::share::add(vault, member, role, member_fingerprint),
+            ShareAction::Remove {
+                vault,
+                member,
+                wrap,
+            } => commands::share::remove(vault, member, wrap),
         },
         Command::Config => commands::config::run(),
         Command::ClearClipboard => commands::clear_clipboard::run(),
