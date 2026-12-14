@@ -13,6 +13,7 @@ pub mod list;
 pub mod lock;
 pub mod login;
 pub mod rm;
+pub mod share;
 pub mod status;
 pub mod sync;
 pub mod totp;

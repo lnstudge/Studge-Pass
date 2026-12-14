@@ -308,9 +308,10 @@ code confirms the head (Phase 5 implements and tests this).
 
 | Key | Algorithm | Purpose |
 | --- | --- | --- |
-| Identity signing key | Ed25519 | Certifies devices, signs revocations, signs key-transparency entries, signs sharing invitations (Phase 11). |
-| Identity encryption key | X25519 | HPKE recipient key for wrapping vault keys to this account (Phase 11). |
-| Identity KEM key | ML-KEM-768 | Reserved for hybrid post-quantum HPKE; generated and stored in v1, not used for wrapping yet (D-0105). |
+| Identity signing key | Ed25519 | Certifies devices, signs revocations, signs key-transparency entries, signs capabilities and sharing invitations (§9.1, §9.6). |
+| Identity encryption key | X25519 | HPKE recipient key for CXF export envelopes (suite `v1`); unchanged in Phase 11. |
+| Identity KEM key | ML-KEM-768 | 64-byte seed stored in the bundle; source of the X-Wing seed (below). Not used for wrapping directly (D-0105). |
+| Identity X-Wing key | X-Wing (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-06) | HPKE recipient key for vault-key shares (§9.2). Seed derived as `HKDF(kem_seed, account_id, "studge/v1/xwing-seed")`; not stored separately (D-1101). |
 
 Only the private halves live in the AK-encrypted bundle; the public halves are
 published in the key-transparency log (§9.3) and carried in the account record.
@@ -606,7 +607,9 @@ op = { "suite": "v1",
 `kind` is one of `create`, `update`, `delete`, `move`, `membership`,
 `key_rotation`. The payload's inner `record_type` MUST match the kind
 (`op/item`, `op/item-delete`, `op/item-move`, `op/membership`,
-`op/key-rotation`); a mismatch is fatal.
+`op/key-rotation`); a mismatch is fatal. `membership` and `key_rotation`
+payloads are defined in §9.1/§9.5 (Phase 11) and carry no `item_id`;
+`move` stays rejected in v1 (D-0305).
 
 A stored op is the canonical CBOR of `op` followed by a `sig` field of 64 bytes.
 The signature is computed over the op **without** `sig`.
@@ -806,6 +809,21 @@ Token rules:
 | `GET /v1/vaults/:vault_id/head` | token | — | `{head, head_hash}` |
 | `PUT /v1/vaults/:vault_id/head` | token | head + `If-Match: <head_hash>` | `200` or `409` |
 | `DELETE /v1/account` | token | `{confirmation: "delete"}` | `202` |
+| `POST /v1/keys` | token | signed `kt_entry` (§9.3) | `201 {seq}` |
+| `GET /v1/keys/:account_id` | token | — | `{entry, entry_sig, inclusion_proof, sth, sth_sig}` |
+| `GET /v1/kt/sth` | token | — | `{sth, sth_sig}` |
+| `GET /v1/kt/consistency?from=<n>&to=<m>` | token | — | `{proof}` |
+| `POST /v1/invites/:invite_id/accept` | token | `acceptance` (§9.6; never the code) | `202` or `410`/`429` |
+| `GET /v1/invites/pending` | token | — | array of pending acceptances for the caller's invites |
+| `POST /v1/invites/:invite_id/consume` | token | — | `200` (marks single-use; owner's client calls this after the MAC verifies) |
+
+Phase 11 additions (D-1104/D-1105/D-1107):
+
+- `POST/GET /v1/vaults/:vault_id/ops` additionally require the session's
+  account to be the vault owner or a row in `vault_members` (migration 0004).
+  That table is access control only; membership truth is the op log (§9.1).
+- The KT log (`kt_log`) and invite tables are append-only: no UPDATE/DELETE
+  path exists in code or SQL.
 
 Semantics that matter:
 
@@ -826,8 +844,10 @@ Semantics that matter:
 - **Account deletion** is a two-step, async wipe: the account is tombstoned
   immediately and all rows are deleted within 24 hours. Backups age out on the
   operator's schedule.
-- Phase 11 adds the key-directory endpoints (`GET /v1/keys/:account_id`,
-  `POST /v1/keys`); they are not part of v1.
+- Phase 11 added the key-directory and invite endpoints above (§9.3, §9.6) and
+  the `vault_members` access table (§9.1); the relay validates their structure,
+  sizes, auth, quotas and rate limits, and the KT entry's signature against the
+  pinned log rules, but never trusts the table or the log for plaintext.
 
 ### 7.5 Account record shape
 
@@ -1013,60 +1033,222 @@ never inferred from the URL by a third party (no favicon or reputation lookups).
 - Rounding is half-up to the nearest integer; the dashboard shows the integer and
   the underlying counts.
 
-## 9. Sharing (summary; full design in Phase 11)
+## 9. Sharing and families (Phase 11)
 
-### 9.1 Model
+### 9.1 Membership model and capabilities
 
-A vault has members. Membership changes are ordinary ops (`kind =
-membership`), signed by an authorised device, so they are as verifiable as any
-other change. Each member's access is a wrapped copy of the current vault key.
+A vault has members. Membership lives in the vault's op log as `membership`
+ops, and each member's access is a wrapped copy of the current vault key
+(§9.2). A `membership` op's payload is sealed under the vault's op-payload key
+and carries a list of **capabilities**, each signed by the vault owner's
+identity signing key:
 
-**Write authorisation (D-0117, approved).** v1 membership is write-or-nothing:
-a member device that holds the vault key can publish ops, and peers accept them
-because they are signed by a certified device. **Phase 11 MUST add owner-signed
-capabilities so that view-only sharing can be enforced** (tracked on issue #18).
-Until that lands, the UI MUST NOT offer a “view only” share, and this limitation
-is listed as R-0113.
+```cddl
+capability = { "suite": "v1",
+               "type": "capability",
+               "vault_id": bstr .size 16,
+               "member_account_id": bstr .size 16,
+               "member_key_fingerprint": bstr .size 32, ; BLAKE3(member identity ed25519 pubkey)
+               "role": "owner" / "editor" / "viewer",
+               "key_epoch": uint,
+               "issued_at": tstr }
+; capability_sig = Ed25519(owner_identity_signing_key, BLAKE3(canonical(capability)))
+```
 
-### 9.2 Key wrapping
+Enforcement is client-side and total (D-0117, R-0113):
 
-- HPKE (RFC 9180), base mode, ciphersuite X25519 / HKDF-SHA256 /
-  ChaCha20-Poly1305, to the member's identity encryption key (§4.6).
+- an op from an account that is not a member of the vault is rejected;
+- a `create`/`update`/`delete` op from a member whose current role is `viewer`
+  is rejected;
+- a `membership` or `key_rotation` op whose embedded capabilities are not
+  signed by the owner's identity key (pinned via the transparency log, §9.3)
+  is rejected;
+- a membership view from a **lower `key_epoch` than one already applied is
+  rejected** (rollback protection).
+
+Plain statement: a viewer still holds the vault key and can read everything;
+“view-only” means honest clients refuse the viewer's writes. The protocol
+cannot stop a malicious viewer from reading — that is what §9.5's rotation
+limits — and the UI must say so (the R-0105 wording is kept verbatim in §9.5).
+
+The relay keeps a `vault_members` access table (migration 0004) that is used
+**only** to decide which accounts may push/pull ops for a vault (access
+control and quotas, R-0601). It is never trusted for membership truth: a
+client derives membership only from verified ops.
+
+### 9.2 Key wrapping (share-wraps)
+
+- Share-wraps use HPKE (RFC 9180) base mode with the **X-Wing hybrid KEM**
+  (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-06, HPKE KEM id 0x647a),
+  HKDF-SHA256 and ChaCha20-Poly1305, via `hpke` 0.15.1 `Kem::XWing` (which
+  pulls the `x-wing` 0.1.1 crate; D-1101). The X-Wing share-wrap suite id is
+  **`v1-xw-d06`** — bound to draft 06, so a later spec change is a new suite,
+  never a silent change.
+- The account's X-Wing keypair is derived deterministically from the stored
+  64-byte ML-KEM seed:
+  `xwing_seed = HKDF-SHA256(ikm = kem_seed, salt = account_id, info = "studge/v1/xwing-seed", L = 32)`.
+  X-Wing private keys are 32-byte seeds, public keys 1216 bytes, encapsulated
+  keys 1120 bytes. The X-Wing public key is published as the `xwing` field of
+  the account's KT entry (§9.3).
 - The HPKE `info` field carries
   `CBOR{suite, scope: vault_id, record_type: "vk-share", member_id, key_epoch}`,
-  so a wrapped key cannot be replayed to another member or another epoch.
-- The brief allows hybrid X25519 + ML-KEM-768 “if a maintained crate supports it
-  cleanly”. v1 uses X25519 only; the ML-KEM-768 identity key is generated and
-  stored now, and a later suite can switch the wrap to hybrid without changing
-  the vault or item format. **Approved (D-0105)** on the condition that **Phase
-  11 re-checks for a maintained hybrid HPKE or X-Wing crate and switches to it
-  if one exists**. Tracked as R-0116.
+  and the AEAD `aad` is the vault-scoped `vk-share` record (§5.3), so a wrapped
+  key cannot be replayed to another member, vault or epoch.
+- Account-bundle and CXF envelopes keep suite `v1` (X25519) — their wire
+  format is unchanged. The D-0105 condition (switch share-wraps to a maintained
+  hybrid KEM in Phase 11) is satisfied for share-wraps only; the account
+  identity encryption key stays X25519 in v1.
 
-### 9.3 Key transparency
+### 9.3 Key transparency (KT)
 
-- The relay operates an append-only Merkle log of
-  `{account_id, ed25519, x25519, mlkem768, epoch}` entries. Each entry is signed
-  by the account identity key (`kt-entry` label).
-- Clients verify inclusion proofs for the keys they use, and consistency proofs
-  between successive signed tree heads (STHs) they have pinned.
-- Because the log is run by the same untrusted party, a split view is possible;
-  devices gossip STHs between themselves and the safety code (§9.4) is the
-  ultimate check. Residual risk R-0110.
+The relay operates an append-only Merkle log (RFC 6962 §2.1, SHA-256 with the
+0x00 leaf / 0x01 node prefixes) over entries:
+
+```cddl
+kt_entry = { "suite": "v1",
+             "type": "kt-entry",
+             "account_id": bstr .size 16,
+             "ed25519": bstr .size 32,
+             "x25519": bstr .size 32,
+             "mlkem768": bstr .size 1184,
+             "xwing": bstr .size 1216,
+             "epoch": uint }
+; kt_entry_sig = Ed25519(account_identity_signing_key, BLAKE3(canonical(kt_entry)))
+```
+
+The log is append-only: there is no UPDATE or DELETE path in code or in SQL.
+The relay signs signed tree heads
+
+```cddl
+sth = { "suite": "v1", "type": "kt-sth",
+        "tree_size": uint, "root_hash": bstr .size 32,
+        "timestamp": tstr, "log_id": bstr .size 32 }
+; sth_sig = Ed25519(relay_log_key, BLAKE3(canonical(sth)))
+```
+
+with a log key read from a **file path in the relay config** (never committed to
+the repo; the relay fails to start in non-test builds when the file is missing).
+The log public key is pinned as a constant in clients, so the relay operator
+cannot mint tree heads with a fresh key.
+
+Endpoints (§7.4): `POST /v1/keys` (append, session auth),
+`GET /v1/keys/:account_id` (latest entry + inclusion proof against the latest
+STH), `GET /v1/kt/sth`, `GET /v1/kt/consistency?from=<n>&to=<m>`. Same auth and
+rate limits as the other routes.
+
+Client rules:
+
+- the last verified STH is pinned **in the encrypted account bundle**;
+- on every key lookup the client verifies the entry's inclusion proof against
+  a fresh STH and the consistency proof between the pinned STH and the fresh
+  one, and fails closed on any mismatch; the entry's `ed25519` must equal the
+  identity key pinned in the account record (the TOFU anchor, R-0404);
+- **the bundle refuses a pinned STH whose tree size is smaller than the one
+  already pinned** — a stale bundle cannot roll the log back (evil-relay
+  test `stale_bundle_cannot_roll_back_sth`);
+- a user's own devices cross-check STHs through the bundle, so a split view
+  served to one device is visible to the others.
+
+Because the log is run by the untrusted relay, denial of service and
+withholding are possible; a fork served to a single victim is detected by the
+consistency checks and the cross-device gossip. Residual risk R-0110 stays
+open with these mitigations.
 
 ### 9.4 Safety codes
 
-`safety_code = BLAKE3("studge/v1/safety-code" || account_id_A || key_A ||
-account_id_B || key_B)`, rendered as six groups of five Crockford characters.
-Two people compare it out of band once; afterwards key substitution by the relay
-is detectable.
+For two accounts A and B, define
+`pair(X) = account_id(X) ‖ ed25519(X) ‖ x25519(X) ‖ mlkem768(X) ‖ xwing(X)`
+— all fields fixed-length (16 ‖ 32 ‖ 32 ‖ 1184 ‖ 1216 bytes), so the hash
+input needs no length prefixes. Then:
 
-### 9.5 Removing a member
+1. sort the two pairs by `account_id` bytes (fixed 16 bytes, so the order is
+   unambiguous) → `first`, `second`;
+2. `digest = BLAKE3-XOF("studge/v1/safety-code" ‖ first ‖ second, 60 bytes)`;
+3. read each 5-byte chunk of `digest` as a big-endian unsigned integer, reduce
+   mod 100000, and zero-pad to 5 decimal digits → 12 groups of 5 digits
+   (60 digits total), displayed space-separated and copyable, and as a QR code
+   in the UI (Part B).
+
+The code is symmetric — both parties compute the same value — and is pinned by
+a known-answer vector. Test inputs: account A `pair` = account_id `0x01`×16,
+ed25519 `0x02`×32, x25519 `0x03`×32, mlkem768 `0x04`×1184, xwing `0x05`×1216;
+account B the same with `0x02`…`0x06`. The expected code is
+`63135 41792 34274 47487 35582 79498 21043 45272 09739 91824 16083 96652`
+(pinned in `core/src/share/safety.rs::safety_code_known_answer_vector`).
+Verification state (“contact verified”) is stored sealed in the vault under the
+vault-scoped AAD record type `contact-verify` (same pattern as `hibp-cache`);
+a later key change for a verified contact is a **blocking warning** in every
+client.
+
+### 9.5 Removing a member and key rotation
 
 Removal publishes a `key_rotation` op: new VK (`key_epoch + 1`), wrapped to the
-remaining members. The removed member keeps whatever they already had — history
-under older epochs cannot be un-shared — but cannot read anything written after
-the rotation. This is stated plainly because pretending otherwise would be a
+remaining members (§9.2). New ops are sealed under the **new epoch's**
+op-payload key; old ops stay readable with the old epoch's key (D-1103) —
+there are no `ik` records in v1 (D-0303), so nothing else needs re-wrapping. A
+client keeps the per-epoch vault keys it has seen and opens each op with the
+key of the epoch that sealed it; `key_epoch` rides in every vk-share `info`
+and in the rotation payload, and a rotation to an epoch ≤ the current one is
+rejected. The removed member keeps whatever they already had — history under
+older epochs cannot be un-shared — but cannot read anything written after the
+rotation. This is stated plainly because pretending otherwise would be a
 security claim the design cannot back (R-0105).
+
+### 9.6 Invites
+
+An invite is a **link plus a one-time code sent by a different channel** (link
+in email, code in a messaging app, say):
+
+- The link carries only the signed invite:
+
+  ```cddl
+  invite = { "suite": "v1", "type": "invite",
+             "invite_id": bstr .size 16,
+             "owner_account_id": bstr .size 16,
+             "owner_key_fingerprint": bstr .size 32, ; BLAKE3(owner identity ed25519 pubkey)
+             "vault_id": bstr .size 16,
+             "role": "editor" / "viewer",
+             "key_epoch": uint,
+             "expires_at": tstr }
+  ; invite_sig = Ed25519(owner_identity_key, BLAKE3(canonical(invite)))
+  ```
+
+  The code is **never** in the link, never in a URL, never in relay logs.
+- The code is 256 bits from OsRng, shown as a copyable base32 string in groups
+  and as a QR code. Expiry is **24 hours** (families send codes through
+  another app), not 10 minutes.
+- The invitee sends the relay only the acceptance:
+
+  ```cddl
+  acceptance = { "invite_id": bstr .size 16,
+                 "invitee_account_id": bstr .size 16,
+                 "invitee_key_fingerprint": bstr .size 32, ; BLAKE3(invitee identity ed25519 pubkey)
+                 "mac": bstr .size 32 }
+  ; mac = HMAC-SHA256(HKDF-SHA256(ikm = code, salt = invite_id,
+  ;          info = "studge/v1/invite-accept", L = 32),
+  ;          canonical(acceptance without mac))
+  ```
+- **The relay never sees the code, not even inside TLS, and stores nothing
+  derived from it** (no Argon2id(code), no hash of it). It only enforces
+  single use and a 5-attempt limit per invite id; attempts are tied to an
+  authenticated session, so burning an invite is a denial of service on that
+  invite only — the owner simply issues a new one (R-1107).
+- Only the owner's client verifies the MAC (constant time), then checks the
+  invitee's published keys through the KT log (§9.3) before wrapping the vault
+  key to the invitee's X-Wing public key (§9.2).
+
+The code authenticates the invitee **to the owner**; key substitution is
+caught by the KT log plus safety codes (§9.3, §9.4), not by the code. No PAKE
+is used (D-1107).
+
+### 9.7 Vault templates
+
+v1 ships one template, **“Family caretaker”**, defined as data in core
+(`core/src/vault/templates.rs`): a fixed name, a suggested set of item types
+(login, secure note, identity, card) and a short guidance string shown in the
+new-vault flow. Templates are part of the signed core and are never fetched
+from the network. The UI (Part B) offers the template in the vault-creation
+dialog.
 
 ## 10. Recovery and emergency access (summary; full design in Phase 12)
 

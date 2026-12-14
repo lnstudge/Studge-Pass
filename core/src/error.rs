@@ -154,6 +154,40 @@ pub enum CoreError {
         /// Supplied length in bytes.
         actual: usize,
     },
+
+    /// The op's author is not a member of the vault (SPEC §9.1).
+    #[error("op author is not a vault member")]
+    NotAMember,
+
+    /// The op's author holds a role that may not perform it (SPEC §9.1).
+    #[error("role may not perform this operation")]
+    RoleViolation,
+
+    /// A membership view with a lower key_epoch than one already applied
+    /// (SPEC §9.1, R-1108).
+    #[error("membership rollback rejected")]
+    MembershipRollback,
+
+    /// A key rotation to an epoch not greater than the current one (SPEC §9.5).
+    #[error("key rotation epoch rejected")]
+    RotationEpochRejected,
+
+    /// A key-transparency proof, entry or signed tree head failed (SPEC §9.3).
+    #[error("key-transparency verification failed")]
+    KtVerificationFailed,
+
+    /// A pinned signed tree head with a smaller tree size than the stored one
+    /// would roll the log back (SPEC §9.3, R-1109).
+    #[error("signed tree head rollback rejected")]
+    SthRollbackRejected,
+
+    /// An invite is expired, consumed, or its MAC did not verify (SPEC §9.6).
+    #[error("invite acceptance rejected")]
+    InviteRejected,
+
+    /// A capability signature did not verify against the owner key (SPEC §9.1).
+    #[error("capability signature verification failed")]
+    CapabilityVerificationFailed,
 }
 
 /// Convenient alias for core results.

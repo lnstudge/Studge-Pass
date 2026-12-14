@@ -18,6 +18,7 @@ pub(crate) mod store;
 
 pub use config::RelayConfig;
 pub use error::ApiError;
+pub use routes::members::members_message;
 pub use routes::router;
 pub use state::{RelayState, AUDIT_TABLE_CAP};
 pub use store::RelayStore;
@@ -121,13 +122,17 @@ pub mod test_helpers {
 
     /// Builds the full axum `Router` for the given address, store and OPAQUE
     /// setup. The caller wraps it in `into_make_service_with_connect_info`.
-    pub fn build_app(listen: SocketAddr, store: RelayStore, setup: ServerSetupKey) -> Router {
+    pub fn build_app(
+        listen: SocketAddr,
+        store: RelayStore,
+        setup: ServerSetupKey,
+    ) -> Result<Router, ApiError> {
         let config = RelayConfig {
             listen,
             ..RelayConfig::default()
         };
-        let state = RelayState::new(config, store, setup);
-        app(state)
+        let state = RelayState::new(config, store, setup)?;
+        Ok(app(state))
     }
 }
 
@@ -148,7 +153,7 @@ mod tests {
     async fn the_app_carries_the_security_headers() {
         let store = store::RelayStore::open_in_memory().await.expect("store");
         let setup = studge_core::crypto::opaque::ServerSetupKey::generate().expect("setup");
-        let the_app = app(RelayState::new(RelayConfig::default(), store, setup));
+        let the_app = app(RelayState::new(RelayConfig::default(), store, setup).expect("state"));
         let response = the_app
             .oneshot(
                 Request::builder()
@@ -175,7 +180,7 @@ mod tests {
             cors_origins: vec!["https://client.example".to_string()],
             ..RelayConfig::default()
         };
-        let the_app = app(RelayState::new(config, store, setup));
+        let the_app = app(RelayState::new(config, store, setup).expect("state"));
         let response = the_app
             .oneshot(
                 Request::builder()
@@ -200,7 +205,7 @@ mod tests {
     async fn no_cors_header_when_origins_list_is_empty() {
         let store = store::RelayStore::open_in_memory().await.expect("store");
         let setup = studge_core::crypto::opaque::ServerSetupKey::generate().expect("setup");
-        let the_app = app(RelayState::new(RelayConfig::default(), store, setup));
+        let the_app = app(RelayState::new(RelayConfig::default(), store, setup).expect("state"));
         let response = the_app
             .oneshot(
                 Request::builder()
@@ -229,7 +234,7 @@ mod tests {
             cors_origins: vec!["https://allowed.example".to_string()],
             ..RelayConfig::default()
         };
-        let the_app = app(RelayState::new(config, store, setup));
+        let the_app = app(RelayState::new(config, store, setup).expect("state"));
         let response = the_app
             .oneshot(
                 Request::builder()

@@ -2,6 +2,10 @@
 //!
 //! The relay is spawned on a random OS port with an in-memory SQLite database.
 //! The client side uses only `studge-core` and `reqwest`.
+//!
+//! This module is shared by several test binaries; each binary uses a
+//! different subset, so dead-code lints are off here.
+#![allow(dead_code)]
 
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -40,7 +44,7 @@ impl Relay {
         let store_for_test = store.clone();
         let handle = tokio::spawn(async move {
             let setup = opaque::ServerSetupKey::generate().expect("setup");
-            let app = studge_relay::test_helpers::build_app(addr, store, setup);
+            let app = studge_relay::test_helpers::build_app(addr, store, setup).expect("app");
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -110,6 +114,12 @@ impl TestAccount {
     /// The auth secret, for tests that drive login/start with raw ids.
     pub fn auth_secret(&self) -> &[u8; 32] {
         &self.auth_secret
+    }
+
+    /// The account identity signing key (Phase 11 tests sign KT entries,
+    /// invites and member lists with it; the account record pins its pubkey).
+    pub fn identity_signing(&self) -> &signing::SigningKeyPair {
+        &self.identity
     }
 
     /// Full OPAQUE register; panics on errors.

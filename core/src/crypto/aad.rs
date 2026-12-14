@@ -94,6 +94,9 @@ pub enum RecordType {
     /// The encrypted HIBP breach-cache blob (Phase 10, D-1001). Vault-scoped,
     /// no item, no field.
     HibpCache,
+    /// Sealed contact-verification state for a shared vault (Phase 11, §9.4).
+    /// Vault-scoped, no item, no field.
+    ContactVerify,
 }
 
 impl RecordType {
@@ -116,6 +119,7 @@ impl RecordType {
             Self::EmergencyGrant => "emergency-grant".to_string(),
             Self::KtEntry => "kt-entry".to_string(),
             Self::HibpCache => "hibp-cache".to_string(),
+            Self::ContactVerify => "contact-verify".to_string(),
         }
     }
 

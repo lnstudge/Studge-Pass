@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use studge_core::crypto::opaque::ServerSetupKey;
-use studge_core::crypto::signing::Timestamp;
+use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
 use zeroize::Zeroizing;
 
 /// Hard cap on the `audit` table. Over the cap, only expired windows are
@@ -24,15 +24,37 @@ pub struct RelayState {
     config: Arc<RelayConfig>,
     store: RelayStore,
     setup: Arc<ServerSetupKey>,
+    /// The KT log signing key (D-1105). Read from a file path in the config;
+    /// never committed, never in the database.
+    kt_log_key: Arc<SigningKeyPair>,
 }
 
 impl RelayState {
-    /// Builds the state.
-    pub fn new(config: RelayConfig, store: RelayStore, setup: ServerSetupKey) -> Self {
+    /// Builds the state. Test/dev convenience: a fresh in-memory log key.
+    /// Production main() uses `new_with_kt_log_key` with the key loaded from
+    /// the config file, and refuses to start when the file is missing.
+    pub fn new(
+        config: RelayConfig,
+        store: RelayStore,
+        setup: ServerSetupKey,
+    ) -> Result<Self, ApiError> {
+        // OsRng failure: refuse to build rather than run without a log key.
+        let kt_log_key = SigningKeyPair::generate().map_err(|_| ApiError::Unavailable)?;
+        Ok(Self::new_with_kt_log_key(config, store, setup, kt_log_key))
+    }
+
+    /// Builds the state with an explicit KT log key (production startup).
+    pub fn new_with_kt_log_key(
+        config: RelayConfig,
+        store: RelayStore,
+        setup: ServerSetupKey,
+        kt_log_key: SigningKeyPair,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             store,
             setup: Arc::new(setup),
+            kt_log_key: Arc::new(kt_log_key),
         }
     }
 
@@ -49,6 +71,25 @@ impl RelayState {
     /// The OPAQUE server-setup key.
     pub fn setup(&self) -> &ServerSetupKey {
         &self.setup
+    }
+
+    /// The KT log signing key (D-1105).
+    pub fn kt_log_key(&self) -> &SigningKeyPair {
+        &self.kt_log_key
+    }
+
+    /// Loads the KT log key from a 32-byte seed file. Unlike the OPAQUE setup
+    /// key this file is NEVER created automatically: a non-test relay must fail
+    /// to start when it is missing, because silently minting a fresh log key
+    /// would let clients' pinned STHs stop verifying (D-1105).
+    pub fn load_kt_log_key(path: &Path) -> Result<SigningKeyPair, ApiError> {
+        let raw = std::fs::read(path).map_err(|_| ApiError::Unavailable)?;
+        if raw.len() != 32 {
+            return Err(ApiError::Unavailable);
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&raw);
+        Ok(SigningKeyPair::from_seed(seed))
     }
 
     /// The current UTC timestamp (D-0202 format).
@@ -195,7 +236,8 @@ mod tests {
             RelayConfig::default(),
             store,
             ServerSetupKey::generate().expect("setup"),
-        );
+        )
+        .expect("state");
         for _ in 0..5 {
             state
                 .check_rate("register", "203.0.113.9", 3600, 5)

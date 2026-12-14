@@ -205,6 +205,68 @@ CREATE INDEX IF NOT EXISTS ops_account_vault_order
     ON ops (account_id, vault_id, lamport, op_hash);
 
 CREATE UNIQUE INDEX IF NOT EXISTS vaults_vault_id_global ON vaults (vault_id);",
+    // 0004 — Phase 11: vault member access table, key-transparency log, invites
+    // (D-1104, D-1105, D-1107). Same text as migrations/0004_sharing_kt_invites.sql.
+    r#"-- vault_members is ACCESS CONTROL ONLY (D-1104, R-0601): it decides
+-- which accounts may push/pull ops for a vault, never membership truth.
+CREATE TABLE vault_members (
+    account_id        BLOB NOT NULL,
+    vault_id          BLOB NOT NULL,
+    member_account_id BLOB NOT NULL,
+    role              TEXT NOT NULL CHECK (role IN ('editor', 'viewer')),
+    added_at          TEXT NOT NULL,
+    PRIMARY KEY (account_id, vault_id, member_account_id),
+    FOREIGN KEY (account_id, vault_id) REFERENCES vaults (account_id, vault_id)
+        ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS vault_members_by_member
+    ON vault_members (member_account_id, vault_id);
+
+-- kt_log / kt_sth are append-only at the SQL level (D-1105): the triggers
+-- abort any UPDATE or DELETE; there is also no code path for them.
+CREATE TABLE kt_log (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id BLOB NOT NULL,
+    entry      BLOB NOT NULL,
+    sig        BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER kt_log_no_update BEFORE UPDATE ON kt_log
+BEGIN SELECT RAISE(ABORT, 'kt_log is append-only'); END;
+CREATE TRIGGER kt_log_no_delete BEFORE DELETE ON kt_log
+BEGIN SELECT RAISE(ABORT, 'kt_log is append-only'); END;
+
+CREATE TABLE kt_sth (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    tree_size  INTEGER NOT NULL,
+    sth        BLOB NOT NULL,
+    sig        BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER kt_sth_no_update BEFORE UPDATE ON kt_sth
+BEGIN SELECT RAISE(ABORT, 'kt_sth is append-only'); END;
+CREATE TRIGGER kt_sth_no_delete BEFORE DELETE ON kt_sth
+BEGIN SELECT RAISE(ABORT, 'kt_sth is append-only'); END;
+
+-- invites store the signed invite and acceptance records ONLY (D-1107):
+-- the one-time code is never sent here and nothing derived from it is kept.
+CREATE TABLE invites (
+    invite_id        BLOB PRIMARY KEY,
+    owner_account_id BLOB NOT NULL,
+    invite           BLOB NOT NULL,
+    invite_sig       BLOB NOT NULL,
+    expires_at       TEXT NOT NULL,
+    consumed         INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL
+);
+CREATE TABLE invite_acceptances (
+    invite_id  BLOB NOT NULL REFERENCES invites (invite_id),
+    attempt    INTEGER NOT NULL,
+    acceptance BLOB NOT NULL,
+    account_id BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (invite_id, attempt)
+);"#,
 ];
 
 /// Why opening or upgrading the database failed.
@@ -1209,6 +1271,303 @@ impl RelayStore {
     pub async fn audit_row_count(&self) -> Result<i64, ApiError> {
         self.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0)))
             .await
+    }
+
+    // ------------------------------------------------- Phase 11: sharing/KT
+
+    /// Whether `account_id` may touch `vault_id`: the owner, or a row in
+    /// `vault_members` (access control only, D-1104). Unknown vaults answer
+    /// `false` so callers can keep the same 404 as "not found".
+    pub async fn vault_access(&self, account_id: &[u8], vault_id: &[u8]) -> Result<bool, ApiError> {
+        let account_id = account_id.to_vec();
+        let vault_id = vault_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare("SELECT account_id FROM vaults WHERE vault_id = ?1")?;
+            let mut rows = stmt.query([&vault_id as &dyn rusqlite::ToSql])?;
+            let owner: Option<Vec<u8>> = match rows.next()? {
+                Some(row) => Some(row.get(0)?),
+                None => None,
+            };
+            match owner {
+                None => Ok(false),
+                Some(owner) if owner == account_id => Ok(true),
+                Some(owner) => {
+                    let n: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM vault_members
+                         WHERE account_id = ?1 AND vault_id = ?2 AND member_account_id = ?3",
+                        rusqlite::params![owner, vault_id, account_id],
+                        |row| row.get(0),
+                    )?;
+                    Ok(n > 0)
+                }
+            }
+        })
+        .await
+    }
+
+    /// Replaces the member list of `vault_id` from an owner-signed list
+    /// (D-1104). Called only after the route verified the owner signature.
+    pub async fn set_vault_members(
+        &self,
+        owner: &[u8],
+        vault_id: &[u8],
+        members: &[(Vec<u8>, String)],
+        now: &str,
+    ) -> Result<(), ApiError> {
+        let owner = owner.to_vec();
+        let vault_id = vault_id.to_vec();
+        let members = members.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute("BEGIN IMMEDIATE", [])?;
+            let result = (|| {
+                conn.execute(
+                    "DELETE FROM vault_members WHERE account_id = ?1 AND vault_id = ?2",
+                    rusqlite::params![&owner, &vault_id],
+                )?;
+                for (member, role) in &members {
+                    conn.execute(
+                        "INSERT INTO vault_members (account_id, vault_id, member_account_id, role, added_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![&owner, &vault_id, member, role, &now],
+                    )?;
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                conn.execute("COMMIT", [])?;
+            } else {
+                let _ = conn.execute("ROLLBACK", []);
+            }
+            result
+        })
+        .await
+    }
+
+    /// Appends a KT entry (already signature-verified by the route against the
+    /// account record's identity key) and returns the new tree size. The
+    /// kt_log table is append-only (trigger-enforced, D-1105).
+    pub async fn append_kt_entry(
+        &self,
+        account_id: &[u8],
+        entry: &[u8],
+        sig: &[u8],
+        now: &str,
+    ) -> Result<i64, ApiError> {
+        let account_id = account_id.to_vec();
+        let entry = entry.to_vec();
+        let sig = sig.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO kt_log (account_id, entry, sig, created_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![account_id, entry, sig, now],
+            )?;
+            let size: i64 = conn.query_row("SELECT COUNT(*) FROM kt_log", [], |row| row.get(0))?;
+            Ok(size)
+        })
+        .await
+    }
+
+    /// All KT leaves in order (entry CBOR bytes), for proof computation.
+    pub async fn kt_leaves(&self) -> Result<Vec<Vec<u8>>, ApiError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT entry FROM kt_log ORDER BY seq")?;
+            let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// The latest entry (entry, sig, seq) for an account, if any.
+    pub async fn kt_latest_for_account(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, i64)>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT entry, sig, seq FROM kt_log WHERE account_id = ?1 ORDER BY seq DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query([&account_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Appends a signed tree head; returns its seq.
+    pub async fn append_kt_sth(
+        &self,
+        tree_size: i64,
+        sth: &[u8],
+        sig: &[u8],
+        now: &str,
+    ) -> Result<i64, ApiError> {
+        let sth = sth.to_vec();
+        let sig = sig.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO kt_sth (tree_size, sth, sig, created_at) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![tree_size, sth, sig, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// The latest STH row (seq, tree_size, sth, sig).
+    pub async fn kt_latest_sth(&self) -> Result<Option<(i64, i64, Vec<u8>, Vec<u8>)>, ApiError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT seq, tree_size, sth, sig FROM kt_sth ORDER BY seq DESC LIMIT 1")?;
+            let mut rows = stmt.query([])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Stores a newly registered invite (owner-signed, from the link).
+    pub async fn insert_invite(
+        &self,
+        invite_id: &[u8],
+        owner_account_id: &[u8],
+        invite: &[u8],
+        invite_sig: &[u8],
+        expires_at: &str,
+        now: &str,
+    ) -> Result<(), ApiError> {
+        let invite_id = invite_id.to_vec();
+        let owner_account_id = owner_account_id.to_vec();
+        let invite = invite.to_vec();
+        let invite_sig = invite_sig.to_vec();
+        let expires_at = expires_at.to_string();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO invites (invite_id, owner_account_id, invite, invite_sig, expires_at, consumed, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                rusqlite::params![invite_id, owner_account_id, invite, invite_sig, expires_at, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Records one acceptance attempt for an invite (D-1107). Returns
+    /// `Ok(attempt)` when stored; `Err(ApiError::Conflict)` when consumed,
+    /// `Err(ApiError::TooManyRequests)` past the 5-attempt limit.
+    pub async fn add_invite_acceptance(
+        &self,
+        invite_id: &[u8],
+        acceptance: &[u8],
+        account_id: &[u8],
+        now: &str,
+    ) -> Result<Result<u32, ApiError>, ApiError> {
+        let invite_id = invite_id.to_vec();
+        let acceptance = acceptance.to_vec();
+        let account_id = account_id.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let consumed: i64 = conn.query_row(
+                "SELECT consumed FROM invites WHERE invite_id = ?1",
+                [&invite_id as &dyn rusqlite::ToSql],
+                |row| row.get(0),
+            )?;
+            if consumed != 0 {
+                return Ok(Err(ApiError::Gone));
+            }
+            let attempts: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM invite_acceptances WHERE invite_id = ?1",
+                [&invite_id as &dyn rusqlite::ToSql],
+                |row| row.get(0),
+            )?;
+            if attempts >= 5 {
+                return Ok(Err(ApiError::RateLimited));
+            }
+            let attempt = attempts + 1;
+            conn.execute(
+                "INSERT INTO invite_acceptances (invite_id, attempt, acceptance, account_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![invite_id, attempt, acceptance, account_id, now],
+            )?;
+            Ok(Ok(attempt as u32))
+        })
+        .await
+    }
+
+    /// The pending invites of an owner with their acceptances.
+    pub async fn pending_invites(
+        &self,
+        owner_account_id: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, String, Vec<(u32, Vec<u8>, Vec<u8>)>)>, ApiError> {
+        let owner_account_id = owner_account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT invite_id, invite, invite_sig, expires_at FROM invites
+                 WHERE owner_account_id = ?1 AND consumed = 0 ORDER BY created_at",
+            )?;
+            let invite_rows =
+                stmt.query_map([&owner_account_id as &dyn rusqlite::ToSql], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+            let mut out = Vec::new();
+            for row in invite_rows {
+                let (invite_id, invite, invite_sig, expires_at) = row?;
+                let mut astmt = conn.prepare(
+                    "SELECT attempt, acceptance, account_id FROM invite_acceptances
+                     WHERE invite_id = ?1 ORDER BY attempt",
+                )?;
+                let accs = astmt.query_map([&invite_id as &dyn rusqlite::ToSql], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                })?;
+                let mut acc_list = Vec::new();
+                for a in accs {
+                    acc_list.push(a?);
+                }
+                out.push((invite, invite_sig, expires_at, acc_list));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Marks an invite consumed (single use), by the owner's session only.
+    pub async fn consume_invite(
+        &self,
+        invite_id: &[u8],
+        owner_account_id: &[u8],
+    ) -> Result<bool, ApiError> {
+        let invite_id = invite_id.to_vec();
+        let owner_account_id = owner_account_id.to_vec();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE invites SET consumed = 1
+                 WHERE invite_id = ?1 AND owner_account_id = ?2 AND consumed = 0",
+                rusqlite::params![invite_id, owner_account_id],
+            )?;
+            Ok(n > 0)
+        })
+        .await
     }
 }
 

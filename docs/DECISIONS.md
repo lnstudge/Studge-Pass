@@ -855,3 +855,177 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Affects:** `tools/build-sites.mjs`, `core/src/health/sites.rs`,
   `core/data/sites-v1.json`, extension/desktop dataset loading.
   **Status:** Proposed (Phase 10).
+
+## D-1101 — X-Wing (draft-connolly-cfrg-xwing-kem-06) for share-wraps (Phase 11)
+
+- **Decision:** vault-key shares (§9.2) use HPKE base mode with the X-Wing
+  hybrid KEM (X25519 + ML-KEM-768) via `hpke` 0.15.1 `Kem::XWing`, which pulls
+  the `x-wing` crate. Cargo.lock resolves **x-wing 0.1.1** (+ turboshake 0.7.1),
+  which implements **draft-connolly-cfrg-xwing-kem-06** (HPKE KEM id 0x647a,
+  Npk 1216, Nsk 32, Nenc 1120, Nss 32); licence Apache-2.0 OR MIT, `cargo deny`
+  licenses/bans/advisories clean, wasm32-unknown-unknown build of
+  `studge-core-wasm` green. The share-wrap suite id is **`v1-xw-d06`**, bound to
+  draft 06: a later draft change is a new suite id, never a silent change. The
+  account's X-Wing seed is derived, not stored:
+  `xwing_seed = HKDF-SHA256(ikm = kem_seed(64B), salt = account_id, info = "studge/v1/xwing-seed", L = 32)`;
+  the X-Wing public key (1216 B) is published as the `xwing` field of the KT
+  entry (§9.3). The draft-06 published test vectors are pinned in a core KAT
+  (dev-dependency on x-wing 0.1.1, test-only). Account-bundle and CXF envelopes
+  keep suite `v1` (X25519); their wire format is unchanged. This satisfies the
+  D-0105 condition for share-wraps; R-0116 closes.
+- **Options considered:** keep X25519 (rejected: D-0105 required the switch if
+  a maintained crate exists; it does), ML-KEM-768 alone (rejected: not
+  hybrid, no classical fallback), X25519MLKEM768 draft codepoints (superseded
+  by X-Wing draft-06), hand-rolling a hybrid (never).
+- **Why:** hybrid PQ share-wraps with a maintained, audited crate; suite id
+  bound to the draft version so upgrades are explicit.
+- **Affects:** `core/Cargo.toml` (hpke `mlkem` feature), `Cargo.lock`,
+  `core/src/crypto/hpke.rs`, `core/src/crypto/keys.rs`, `core/src/account.rs`,
+  `core/src/crypto/labels.rs`, SPEC §4.6/§9.2, THREAT_MODEL R-0116.
+  **Status:** Approved by founder (Phase 11 plan, with the draft-binding
+  condition; x-wing 0.1.1 explicitly approved).
+
+## D-1102 — Owner-signed capabilities for roles (Phase 11)
+
+- **Decision:** membership is a `membership` op whose sealed payload carries a
+  list of capabilities; each capability is
+  `CBOR{suite:"v1", type:"capability", vault_id, member_account_id,
+  member_key_fingerprint = BLAKE3(member identity ed25519 pubkey), role ∈
+  owner|editor|viewer, key_epoch, issued_at}` signed by the owner's identity
+  signing key over the BLAKE3 digest (D-0207). Clients reject ops from
+  non-members, content ops from viewers, and membership/rotation ops whose
+  capabilities are not owner-signed; a membership view with a lower key_epoch
+  than one already applied is rejected. A viewer still holds the VK and can
+  read everything — "view-only" means honest clients refuse viewer writes
+  (stated plainly in SPEC §9.1 and the UI). Closes R-0113; implements D-0117.
+- **Options considered:** relay-enforced roles (rejected: relay is an attacker,
+  R-0601), ACL inside the VK (rejected: no per-op binding), capability in
+  every op (rejected: membership ops are enough, epoch monotonicity guards
+  rollback).
+- **Why:** roles become as verifiable as any other vault change, anchored to
+  the KT-pinned identity key.
+- **Affects:** `core/src/share/capability.rs`, `core/src/share/state.rs`,
+  `core/src/oplog/*`, SPEC §9.1, THREAT_MODEL R-0113, issue #18.
+  **Status:** Approved by founder (Phase 11 plan).
+
+## D-1103 — Rotation = new epoch, new ops under the new key (Phase 11)
+
+- **Decision:** a `key_rotation` op carries the new VK at `key_epoch + 1`
+  wrapped to each remaining member (X-Wing share-wrap, `info` binds vault,
+  member, epoch). New ops are sealed under the new epoch's op-payload key;
+  old ops stay readable with the old epoch's key (option (a)). There are no
+  `ik` records in v1 (D-0303), so nothing else is re-wrapped. A rotation to an
+  epoch ≤ the current one is rejected. R-0105 wording kept verbatim: the removed
+  member keeps whatever they already had but cannot read anything written
+  after the rotation.
+- **Options considered:** re-wrap every item key under the new VK (rejected:
+  O(items) and pointless while `ik` records don't exist), single-key forever
+  (rejected: removed member could read forever).
+- **Why:** removal actually cuts off future reads with O(members) work.
+- **Affects:** `core/src/share/rotate.rs`, `core/src/oplog/*`, SPEC §9.5.
+  **Status:** Approved by founder (Phase 11 plan, option (a)).
+
+## D-1104 — Relay `vault_members` table is access control only (Phase 11)
+
+- **Decision:** migration 0004 adds `vault_members(account_id, vault_id,
+  member_account_id, role, added_at)`; `POST/GET /v1/vaults/:id/ops` require
+  the caller to be the vault owner (migration 0003) or a listed member. The
+  table is written only when an owner's membership op is accepted, and is used
+  for access control and quotas — never trusted for membership truth (SPEC
+  §9.1). R-0601 preserved.
+- **Options considered:** no table, any authenticated account can touch any
+  vault id (rejected: quota abuse, R-0601), relay verifies membership ops
+  cryptographically (rejected: relay must stay ciphertext-only).
+- **Why:** least privilege at the relay without giving it any say over who
+  is really in a vault.
+- **Affects:** `relay/migrations/0004_vault_members_kt_invites.sql`,
+  `relay/src/routes/vault.rs`, `relay/src/store.rs`, SPEC §7.4/§9.1.
+  **Status:** Approved by founder (Phase 11 plan).
+
+## D-1105 — Key-transparency log: hand-rolled RFC 6962, relay key from a file (Phase 11)
+
+- **Decision:** the KT log is a hand-rolled RFC 6962 Merkle tree (SHA-256,
+  0x00 leaf / 0x01 node prefixes; `sha2` is on the approved list — no new
+  crate). Append-only `kt_log` table, no UPDATE/DELETE path. Entries
+  `{account_id, ed25519, x25519, mlkem768, xwing, epoch}` are signed by the
+  account identity key (`kt-entry`). STHs are signed by a relay log key read
+  from a **file path in the relay config** (env `STUDGE_KT_LOG_KEY_FILE`,
+  never committed; missing file = fail to start outside tests); the log
+  public key is pinned as a constant in clients (dev key marked, founder swaps
+  before release, same pattern as the sites dataset). Endpoints:
+  `POST /v1/keys`, `GET /v1/keys/:account_id` (entry + inclusion proof vs
+  latest STH), `GET /v1/kt/sth`, `GET /v1/kt/consistency?from&to`. Clients
+  pin the last verified STH in the encrypted account bundle, verify inclusion
+  + consistency on every lookup, fail closed, and **refuse a pinned STH whose
+  tree size is smaller than the one already pinned** (stale-bundle rollback,
+  evil-relay tested). Devices cross-check STHs via the bundle. The entry's
+  `ed25519` must equal the account-record identity key (TOFU anchor, R-0404).
+  The account_record wire format is unchanged. RFC 6962/9162 test vectors
+  (sizes 0/1/powers of two/off-by-one) pin the tree.
+- **Options considered:** a new Merkle crate (rejected: AGENTS.md rule — sha2
+  suffices), relay-signed-only log (rejected: no proof of append-only), Trillian
+  or similar (rejected: overkill for one operator, new deps).
+- **Why:** key substitution by the relay becomes detectable; residual
+  withholding/split-view risk stays R-0110 with consistency + gossip
+  mitigations.
+- **Affects:** `core/src/kt.rs`, `relay/migrations/0004_*.sql`,
+  `relay/src/routes/kt.rs`, `relay/src/store.rs`, `relay/src/config.rs`,
+  `core-wasm`, SPEC §9.3/§7.4, THREAT_MODEL R-0110/R-0404/R-1101+.
+  **Status:** Approved by founder (Phase 11 plan, with the rollback check).
+
+## D-1106 — Safety code: symmetric, XOF 12×5 bytes, decimal groups (Phase 11)
+
+- **Decision:** `pair(X) = account_id ‖ ed25519 ‖ x25519 ‖ mlkem768 ‖ xwing`
+  (fixed lengths 16/32/32/1184/1216 — no prefixes needed); sort the two pairs
+  by account_id bytes; `digest = BLAKE3-XOF("studge/v1/safety-code" ‖ first ‖
+  second, 60)`; each 5-byte chunk is a big-endian uint reduced mod 100000,
+  zero-padded to 5 digits → 12 groups of 5 (60 digits). Symmetric, so both
+  parties see the same code; pinned by a known-answer vector in SPEC §9.4 and
+  `core/src/share/safety.rs`. Verification state is sealed in the vault
+  under AAD record type `contact-verify`; key change on a verified contact =
+  blocking warning. (Fixes the order-dependent formula of the old §9.4.)
+- **Options considered:** Crockford base32 groups (old §9.4; rejected: not
+  symmetric as written and harder to compare aloud), 12 words from a wordlist
+  (rejected: no wordlist dependency; digits are language-neutral and render
+  in every script incl. Devanagari).
+- **Why:** exact, testable, symmetric encoding over the published KT keys.
+- **Affects:** `core/src/share/safety.rs`, `core/src/crypto/aad.rs`,
+  SPEC §9.4, THREAT_MODEL R-1103.
+  **Status:** Approved by founder (Phase 11 plan, encoding exactly as amended).
+
+## D-1107 — Invites: signed link + out-of-band code, MAC acceptance, no PAKE (Phase 11)
+
+- **Decision:** the link carries only the signed invite (never the code). The
+  code is 256 bits from OsRng, shown as grouped base32 + QR, sent by a
+  different channel, expiry **24 h**. The invitee sends the relay only
+  `acceptance = {invite_id, invitee_account_id, invitee_key_fingerprint, mac}`
+  with `mac = HMAC-SHA256(HKDF(code, salt = invite_id, info = "studge/v1/invite-accept"), canonical(acceptance minus mac))`.
+  **The relay never sees the code, not even inside TLS, and stores nothing
+  derived from it**; it enforces single use and a 5-attempt limit per invite
+  (attempts tied to the session; burning an invite is DoS on that invite only,
+  R-1107). Only the owner's client verifies the MAC (constant time), then
+  checks the invitee's keys via KT before wrapping the VK. The code
+  authenticates the invitee to the owner; key substitution is caught by KT +
+  safety codes, not by the code. No PAKE crate (none on the approved list;
+  not needed with the MAC design).
+- **Options considered:** PAKE (rejected: no approved crate, and the MAC
+  design already keeps the code off the relay), relay-stored Argon2id(code)
+  (rejected by founder: relay must not store code-derived data), short
+  human-typed code (rejected: 256-bit code via QR/copy, no typing needed).
+- **Why:** the relay learns nothing about the code and cannot verify or
+  brute-force it; the owner authenticates the invitee.
+- **Affects:** `core/src/share/invite.rs`, `relay/src/routes/invites.rs`,
+  `relay/migrations/0004_*.sql`, SPEC §9.6/§7.4, THREAT_MODEL R-1107.
+  **Status:** Approved by founder (Phase 11 plan, MAC design as amended).
+
+## D-1108 — "Family caretaker" vault template as core data (Phase 11)
+
+- **Decision:** one template defined in `core/src/vault/templates.rs`: fixed
+  name, suggested item types (login, secure note, identity, card) and a short
+  guidance string. Templates are signed core data, never fetched from the
+  network; the UI (Part B) offers it in the new-vault dialog.
+- **Options considered:** remote template gallery (rejected: network + trust),
+  user-defined templates in v1 (deferred to a later phase).
+- **Why:** families get a sane starting vault with guidance, offline.
+- **Affects:** `core/src/vault/templates.rs`, desktop/extension UI (Part B),
+  SPEC §9.7. **Status:** Approved by founder (Phase 11 plan).

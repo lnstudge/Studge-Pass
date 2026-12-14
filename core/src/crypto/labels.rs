@@ -6,6 +6,11 @@
 /// The only cipher suite id in v1.
 pub const SUITE_V1: &str = "v1";
 
+/// Share-wrap suite id for X-Wing (X25519 + ML-KEM-768), bound to
+/// draft-connolly-cfrg-xwing-kem-06 (D-1101): a later draft change is a new
+/// suite id, never a silent change.
+pub const SUITE_V1_XWING_D06: &str = "v1-xw-d06";
+
 /// MUK from the Argon2id output plus the Secret Key.
 pub const MUK: &str = "studge/v1/muk";
 
@@ -49,6 +54,12 @@ pub const KT_ENTRY: &str = "studge/v1/kt-entry";
 /// Safety-code digest context.
 pub const SAFETY_CODE: &str = "studge/v1/safety-code";
 
+/// X-Wing seed derivation from the stored ML-KEM-768 seed (Phase 11, D-1101).
+pub const XWING_SEED: &str = "studge/v1/xwing-seed";
+
+/// HKDF info for the invite-acceptance MAC key (Phase 11, D-1107).
+pub const INVITE_ACCEPT: &str = "studge/v1/invite-accept";
+
 /// Printed Secret Key checksum context.
 pub const SECRET_KEY_CHECKSUM: &str = "studge/v1/secret-key-checksum";
 
@@ -81,6 +92,8 @@ mod tests {
             EMERGENCY_GRANT,
             KT_ENTRY,
             SAFETY_CODE,
+            XWING_SEED,
+            INVITE_ACCEPT,
             SECRET_KEY_CHECKSUM,
             DEVICE_CERT,
             DEVICE_ENROLL,
@@ -110,6 +123,8 @@ mod tests {
             EMERGENCY_GRANT,
             KT_ENTRY,
             SAFETY_CODE,
+            XWING_SEED,
+            INVITE_ACCEPT,
             SECRET_KEY_CHECKSUM,
             DEVICE_CERT,
             DEVICE_ENROLL,

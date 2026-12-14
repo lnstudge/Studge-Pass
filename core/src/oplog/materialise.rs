@@ -115,16 +115,20 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             return Err(CoreError::UnsupportedOpKind);
         }
         lamport_max = lamport_max.max(op.lamport());
-        let item_id = *op.item_id().ok_or(CoreError::InvalidOp)?;
+        // Vault-scoped kinds (membership, key_rotation) carry no item and do
+        // not affect item state; they are counted in op_count below.
+        let Some(item_id) = op.item_id() else {
+            continue;
+        };
         let candidate = Candidate {
             lamport: op.lamport(),
             device_id: *op.device_id(),
             hash: *hash,
         };
-        match winners.get(&item_id) {
+        match winners.get(item_id) {
             Some(existing) if !candidate.beats(existing) => {}
             _ => {
-                winners.insert(item_id, candidate);
+                winners.insert(*item_id, candidate);
             }
         }
     }

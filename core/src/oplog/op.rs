@@ -6,10 +6,10 @@
 //! (D-0207). A parser that trusted the transmitted bytes would let an attacker
 //! choose what was signed.
 //!
-//! `move`, `membership` and `key_rotation` parse to a `kind` but are rejected
-//! with [`CoreError::UnsupportedOpKind`] until the phase that defines their
-//! payloads (D-0305): an op nobody can interpret must stop a client, not be
-//! skipped.
+//! `move` parses to a `kind` but is rejected with [`CoreError::UnsupportedOpKind`]
+//! in v1 (D-0305): an op nobody can interpret must stop a client, not be
+//! skipped. `membership` and `key_rotation` are defined in Phase 11 (SPEC
+//! §9.1/§9.5) and carry vault-scoped payloads (no `item_id`).
 
 use crate::cbor::{
     as_array, as_id16, as_text, as_u64, bytes as cbor_bytes, parse_map, text as cbor_text,
@@ -94,9 +94,14 @@ impl OpKind {
         )
     }
 
-    /// Whether this build can produce and materialise the kind (D-0305).
+    /// Whether this build can produce and materialise the kind (D-0305:
+    /// `move` stays rejected in v1; `membership`/`key_rotation` landed in
+    /// Phase 11, SPEC §9).
     pub fn is_supported(self) -> bool {
-        matches!(self, Self::Create | Self::Update | Self::Delete)
+        matches!(
+            self,
+            Self::Create | Self::Update | Self::Delete | Self::Membership | Self::KeyRotation
+        )
     }
 }
 
@@ -287,6 +292,22 @@ impl Op {
         Ok(aead::seal(&key, &aad, plaintext)?)
     }
 
+    /// Seals a vault-scoped payload (no item) for `membership`/`key_rotation`
+    /// (SPEC §9.1/§9.5). The AAD carries no item id for these kinds.
+    pub fn seal_vault_payload(
+        vk: &crate::crypto::keys::VaultKey,
+        vault_id: &[u8; 16],
+        kind: OpKind,
+        plaintext: &[u8],
+    ) -> CoreResult<Envelope> {
+        if kind.touches_item() || !kind.is_supported() {
+            return Err(CoreError::UnsupportedOpKind);
+        }
+        let key = op_key(vk, vault_id)?;
+        let aad = Aad::builder(kind.record_type()).vault(*vault_id).build()?;
+        Ok(aead::seal(&key, &aad, plaintext)?)
+    }
+
     /// Opens this op's payload under the vault key. A tag failure is final.
     pub fn open_payload(
         &self,
@@ -296,12 +317,12 @@ impl Op {
         if &self.vault_id != expected_vault {
             return Err(CoreError::OpVerificationFailed);
         }
-        let item_id = self.item_id.ok_or(CoreError::InvalidOp)?;
         let key = op_key(vk, expected_vault)?;
-        let aad = Aad::builder(self.kind.record_type())
-            .vault(*expected_vault)
-            .item(item_id)
-            .build()?;
+        let builder = Aad::builder(self.kind.record_type()).vault(*expected_vault);
+        let aad = match self.item_id {
+            Some(item_id) => builder.item(item_id).build()?,
+            None => builder.build()?,
+        };
         Ok(aead::open(&key, &aad, &self.payload)?)
     }
 }
@@ -612,6 +633,8 @@ mod tests {
             .expect_err("no item"),
             CoreError::InvalidOp
         );
+        // membership/key_rotation are supported since Phase 11 but carry no
+        // item id; with an item id they are malformed.
         assert_eq!(
             Op::new(
                 VAULT,
@@ -624,7 +647,22 @@ mod tests {
                 Some(ITEM),
                 payload(),
             )
-            .expect_err("membership"),
+            .expect_err("membership with item"),
+            CoreError::InvalidOp
+        );
+        assert_eq!(
+            Op::new(
+                VAULT,
+                [1u8; 16],
+                vec![],
+                1,
+                [9u8; 16],
+                now(),
+                OpKind::Move,
+                None,
+                payload(),
+            )
+            .expect_err("move"),
             CoreError::UnsupportedOpKind
         );
     }

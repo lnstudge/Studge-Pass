@@ -981,3 +981,79 @@ Applied in response to founder review of PR #54:
 - Relay sync from the extension remains a follow-up (same as CLI).
 - `passkey` dataset flag is a u2f heuristic; a curated overlay can extend it
   later through the same signed pipeline.
+
+## Phase 11a — sharing protocol, capabilities and key transparency (branch phase-11a-sharing-protocol)
+
+- **Status:** In progress (local commits on top of `fa145e9`, not pushed)
+- **Scope (Part A = protocol only; UI is Part B, branch `phase-11b-sharing-ui`):**
+  SPEC §9 rewritten end-to-end; DECISIONS D-1101..D-1108; THREAT_MODEL
+  R-1101..R-1112 + Phase 11 self-attack review (14 attacks, each with its
+  blocking test).
+
+### What changed
+
+- **Core (`core/src/kt.rs`, `core/src/share/`):** RFC 9162 Merkle log
+  (generator + verifier validated for all pairs 1..=9), `KtEntry` (signed
+  identity keys incl. X-Wing pubkey), `Sth` + `PinnedSth` with rollback
+  refusal (`SthRollbackRejected`), inclusion/consistency verify;
+  owner-signed `Capability`/`SignedCapability`, `MembershipView` with
+  `enforce_op` (non-member `NotAMember`, viewer write and non-owner
+  membership/rotation `RoleViolation`, epoch rollback
+  `MembershipRollback`), membership/rotation op builders, per-epoch
+  `EpochKeys`, X-Wing share-wraps (`v1-xw-d06`, draft-connolly-cfrg-xwing-kem-06
+  KAT pinned) with member+epoch-bound HPKE info and vault AAD, symmetric
+  safety codes (exact §9.4 encoding + KAT), MAC-based invites (256-bit
+  code never sent to the relay; `Acceptance` = account + fingerprint +
+  HMAC; base32 display round-trip `InviteCode::from_display`).
+- **Relay:** migration 0004 (`vault_members` access-control-only,
+  `invites`/`invite_acceptances` with single-use + 5-attempt cap, `kt_entries`
+ /`kt_sths` append-only); routes `POST /v1/keys`, `GET /v1/keys/:id`,
+  `GET /v1/kt/sth`, `GET /v1/kt/consistency`, `POST /v1/invites/:id/accept`,
+  `GET /v1/invites/pending`, `POST /v1/invites/:id/consume`,
+  `PUT /v1/vaults/:id/members`; STHs signed by a log key loaded from
+  `KT_LOG_KEY_PATH` (main fails closed if missing; tests use an in-memory
+  key); vault routes are member-aware (`vault_access`, members push under
+  the owner's account, D-1104); 410 `Gone` for consumed/expired invites;
+  new rate limits `kt-write-account`, `invite-accept-ip`.
+- **CLI:** `studge share invite|accept|verify|safety-code|list|add|remove`.
+- **core-wasm:** `share_kt_entry_publish`, `share_safety_code`,
+  `share_invite_create`, `share_acceptance`, `share_verify_acceptance`,
+  `kt_verify_inclusion`, `kt_verify_consistency` (wasm32 build green).
+
+### Tests
+
+- core: 317 lib tests green (share/kt modules incl. KATs); harness
+  `test-harness/tests/sharing_attacks.rs`: 8 adversarial tests (key
+  substitution, STH rollback, forked log, forged capability, membership rules,
+  removed-member post-rotation, rotation replay, invite MAC).
+- relay `tests/sharing.rs`: 5 HTTP tests (KT append/lookup/proofs verify,
+  foreign-entry and bad-sig 400, invite 5-attempt 429 + single-use 410 +
+  no-code-in-rows, forged/expired invite 400/410, members owner-signature +
+  member push/read + stranger 404).
+
+### Checks
+
+- cargo fmt clean; clippy --workspace --all-targets -D warnings clean;
+  cargo test --workspace green; cargo deny clean; cargo audit identical to
+  main baseline (2 known advisories, no new ones); wasm32 release build green.
+
+### Known gaps / follow-ups
+
+- Part B (desktop/extension sharing UI) on `phase-11b-sharing-ui` after this
+  merges.
+- KT log key in production comes from `KT_LOG_KEY_PATH`; the pinned
+  `KT_LOG_PUBLIC_KEY` constant in core is a DEVELOPMENT key — the founder
+  must generate the real relay log key and ship its pubkey with clients
+  before release (same pattern as the sites dataset key, D-1002).
+- R-1110 (withheld ops/entries) stays Accepted: detectable, never silent.
+
+## Pre-release checklist (founder, private keys — never in the repo)
+
+- [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
+  genkey`, keep `STUDGE_SITES_SIGNING_KEY` private, rebuild `core/data/sites-v1.json`
+  and replace the marked `SITES_SIGNING_PUBLIC_KEY` constant (D-1002).
+- [ ] KT log key: generate the relay log key outside the repo, deploy it to the
+  relay as `KT_LOG_KEY_PATH`, and replace the marked DEVELOPMENT
+  `KT_LOG_PUBLIC_KEY` constant in `core/src/kt.rs` with its public key so
+  clients verify STH signatures against the real log (D-1105, R-1101).
+

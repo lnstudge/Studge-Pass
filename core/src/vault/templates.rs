@@ -303,6 +303,40 @@ pub fn field_spec(kind: ItemKind, name: &str) -> Option<&'static FieldSpec> {
     template(kind).fields.iter().find(|spec| spec.name == name)
 }
 
+/// A vault template offered in the new-vault flow (SPEC §9.7, D-1108).
+/// Templates are data compiled into core — never fetched from the network.
+#[derive(Debug)]
+pub struct VaultTemplate {
+    /// Stable id, also used by the UI/i18n keys.
+    pub id: &'static str,
+    /// Display name.
+    pub name: &'static str,
+    /// Suggested item kinds for a new vault of this template.
+    pub suggested_kinds: &'static [ItemKind],
+    /// Short guidance shown in the UI.
+    pub guidance: &'static str,
+}
+
+/// The "Family caretaker" template: for a family member who manages another
+/// person's accounts, documents and payments (SPEC §9.7).
+pub static FAMILY_CARETAKER: VaultTemplate = VaultTemplate {
+    id: "family-caretaker",
+    name: "Family caretaker",
+    suggested_kinds: &[
+        ItemKind::Login,
+        ItemKind::SecureNote,
+        ItemKind::Identity,
+        ItemKind::Card,
+    ],
+    guidance: "For accounts, documents and payments you manage for a family \
+               member. Share this vault with them as viewer so they can see \
+               what is stored; verify each other with the safety code before \
+               trusting new keys.",
+};
+
+/// Every vault template v1 ships. Part B offers these in the new-vault dialog.
+pub static VAULT_TEMPLATES: &[&VaultTemplate] = &[&FAMILY_CARETAKER];
+
 #[cfg(test)]
 mod tests {
     use super::*;

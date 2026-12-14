@@ -56,7 +56,21 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let state = RelayState::new(config.clone(), store, setup);
+    // Phase 11 (D-1105): the KT log key comes from a file path in the config and
+    // is never created automatically — a missing file means the relay must
+    // not start, because a freshly minted key would invalidate every pinned
+    // STH clients hold.
+    let kt_log_key = match RelayState::load_kt_log_key(&config.kt_log_key_path) {
+        Ok(key) => key,
+        Err(_) => {
+            eprintln!(
+                "studge-relay: the KT log key file is missing or invalid: {}",
+                config.kt_log_key_path.display()
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let state = RelayState::new_with_kt_log_key(config.clone(), store, setup, kt_log_key);
 
     // Background sweeper: expired sessions and old tombstones, every 10 minutes.
     let sweeper_state = state.clone();

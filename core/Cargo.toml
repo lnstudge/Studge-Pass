@@ -16,7 +16,10 @@ ciborium = "0.2.2"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "signature"] }
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
 hkdf = "0.13.0"
-hpke = { version = "0.15.1", default-features = false, features = ["x25519", "chacha", "getrandom", "alloc"] }
+# Phase 11 (D-1101): the "mlkem" feature switches on hpke's X-Wing KEM
+# (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-06 via x-wing 0.1.x)
+# used for vault-key shares. Approved by the founder for Phase 11.
+hpke = { version = "0.15.1", default-features = false, features = ["x25519", "mlkem", "chacha", "getrandom", "alloc"] }
 sha2 = "0.11.1"
 # Phase 10 (D-1001): SHA-1 is used ONLY to compute the 5-hex-char HIBP range
 # prefix (format compatibility, not a security use — approved by the founder).
@@ -66,6 +69,10 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 [dev-dependencies]
 proptest = "1.12.0"
 tempfile = "3.23.0"
+# Test-only: pins the X-Wing implementation to the published
+# draft-connolly-cfrg-xwing-kem-06 vectors (D-1101). Never a runtime dep.
+x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"] }
+hybrid-array = "0.4.15"
 
 [features]
 # Exposes fixed-input constructors (nonce, seed, key bytes) so the known-answer
