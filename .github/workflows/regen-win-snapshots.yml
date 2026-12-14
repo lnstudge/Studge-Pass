@@ -1,0 +1,38 @@
+# TEMPORARY workflow, only on branch chore/regen-win-snapshots — never merged.
+# Regenerates the design-system Playwright visual snapshots on the same
+# windows-latest image CI uses, and uploads them as an artifact.
+name: Regen win visual snapshots (temporary)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regen:
+    name: regen snapshots on windows-latest
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Enable pnpm (version pinned by packageManager)
+        run: corepack enable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Playwright browsers
+        run: pnpm --filter @studge/design exec playwright install chromium
+      - name: Regenerate visual snapshots
+        run: pnpm --filter @studge/design playwright test --update-snapshots
+      - name: Upload snapshots
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: win32-visual-snapshots
+          path: |
+            design/visual/__snapshots__/
+            docs/screenshots/phase-06b/
+          retention-days: 3
