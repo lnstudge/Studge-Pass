@@ -96,6 +96,7 @@ pub fn grant_aad(account_id: &[u8; 16]) -> CoreResult<Aad> {
 impl EmergencyGrant {
     /// Creates and owner-signs a grant wrapping `vault_key` to the contact's
     /// X-Wing public key from their KT entry.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         owner: &SigningKeyPair,
         account_id: [u8; 16],
@@ -211,6 +212,30 @@ impl EmergencyGrant {
                 "sealed_vk",
                 parse_strict(&self.sealed_vk.to_cbor()?).map_err(CoreError::Crypto)?,
             ),
+        ]);
+        Ok(canonical_bytes(&map)?)
+    }
+
+    /// Canonical CBOR of the full grant (with signature) — the wire form.
+    pub fn to_cbor(&self) -> CoreResult<Vec<u8>> {
+        let map = canonical_map(vec![
+            ("suite", cbor_text(SUITE_V1_XWING_D06)),
+            ("type", cbor_text(GRANT_TYPE)),
+            ("account_id", cbor_bytes(&self.account_id)),
+            ("contact_id", cbor_bytes(&self.contact_id)),
+            (
+                "contact_key_fingerprint",
+                cbor_bytes(&self.contact_key_fingerprint),
+            ),
+            ("vault_id", cbor_bytes(&self.vault_id)),
+            ("key_epoch", Value::Integer(self.key_epoch.into())),
+            ("grant_id", cbor_bytes(&self.grant_id)),
+            ("wait_seconds", Value::Integer(self.wait_seconds.into())),
+            (
+                "sealed_vk",
+                parse_strict(&self.sealed_vk.to_cbor()?).map_err(CoreError::Crypto)?,
+            ),
+            ("signature", Value::Bytes(self.signature.to_vec())),
         ]);
         Ok(canonical_bytes(&map)?)
     }

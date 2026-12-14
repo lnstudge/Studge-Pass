@@ -1,7 +1,6 @@
 use crate::app::App;
 use crate::config::Config;
 use anyhow::{Context, Result};
-use std::fs;
 use studge_core::account::{create_account, UnlockedAccount};
 use studge_core::crypto::signing::SigningKeyPair;
 use studge_core::crypto::signing::Timestamp;
@@ -69,16 +68,6 @@ pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) 
     if let Some(id) = &cfg.account_id {
         crate::session::store_secret_key(id, &secret_key.encode())?;
     }
-    // write recovery kit
-    let kit_path = app.home.join("recovery-kit.txt");
-    let sk = secret_key.encode();
-    let kit_text = format!(
-        "Studge Pass recovery kit\nAccount: {}\nSecret Key: {}\n",
-        hex(bundle.account_id()),
-        sk
-    );
-    fs::write(&kit_path, kit_text).context("write recovery kit")?;
-
     // relay registration (best-effort)
     if let Some(url) = &relay {
         if let Err(e) = register_relay(
@@ -101,7 +90,8 @@ pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) 
         "Secret Key (save this, shown once): {}",
         secret_key.encode()
     );
-    println!("Recovery kit: {}", kit_path.display());
+    println!("No recovery kit was written to disk (D-1207). Save one explicitly with:");
+    println!("  studge recovery kit --out <path-to-file.html>");
     let _ = vk;
     let _ = kit;
     Ok(())
@@ -134,7 +124,3 @@ fn register_relay(
     // OPAQUE registration over HTTP is complex; record as follow-up.
     Ok(())
 }
-
-// placeholder to keep kit used
-#[allow(dead_code)]
-fn _kit(_k: &studge_core::account::RecoveryKitData) {}

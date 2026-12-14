@@ -132,10 +132,34 @@ impl Approval {
                 "share_index",
                 Value::Integer((self.share_index as i64).into()),
             ),
-            ("sealed_share", {
-                let v = parse_strict(&self.sealed_share.to_cbor()?).map_err(CoreError::Crypto)?;
-                v
-            }),
+            (
+                "sealed_share",
+                parse_strict(&self.sealed_share.to_cbor()?).map_err(CoreError::Crypto)?,
+            ),
+        ]);
+        Ok(canonical_bytes(&map)?)
+    }
+
+    /// Canonical CBOR of the full approval (with signature) — the wire form.
+    pub fn to_cbor(&self) -> CoreResult<Vec<u8>> {
+        let map = canonical_map(vec![
+            ("suite", cbor_text(SUITE_V1_XWING_D06)),
+            ("type", cbor_text(APPROVAL_TYPE)),
+            ("request_id", cbor_bytes(&self.request_id)),
+            ("guardian_account_id", cbor_bytes(&self.guardian_account_id)),
+            (
+                "guardian_key_fingerprint",
+                cbor_bytes(&self.guardian_key_fingerprint),
+            ),
+            (
+                "share_index",
+                Value::Integer((self.share_index as i64).into()),
+            ),
+            (
+                "sealed_share",
+                parse_strict(&self.sealed_share.to_cbor()?).map_err(CoreError::Crypto)?,
+            ),
+            ("signature", Value::Bytes(self.signature.to_vec())),
         ]);
         Ok(canonical_bytes(&map)?)
     }
@@ -477,6 +501,19 @@ impl Cancellation {
             ("account_id", cbor_bytes(&self.account_id)),
             ("request_id", cbor_bytes(&self.request_id)),
             ("created_at", cbor_text(self.created_at.as_str())),
+        ]);
+        Ok(canonical_bytes(&map)?)
+    }
+
+    /// Canonical CBOR of the full cancellation (with signature) — the wire form.
+    pub fn to_cbor(&self) -> CoreResult<Vec<u8>> {
+        let map = canonical_map(vec![
+            ("suite", cbor_text(SUITE_V1_XWING_D06)),
+            ("type", cbor_text(CANCELLATION_TYPE)),
+            ("account_id", cbor_bytes(&self.account_id)),
+            ("request_id", cbor_bytes(&self.request_id)),
+            ("created_at", cbor_text(self.created_at.as_str())),
+            ("signature", Value::Bytes(self.signature.to_vec())),
         ]);
         Ok(canonical_bytes(&map)?)
     }

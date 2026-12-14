@@ -2002,6 +2002,553 @@ pub fn kt_verify_consistency(
         .map_err(JsError::from)
 }
 
+// ----- Phase 12: recovery + emergency access (SPEC §10) -----
+
+use studge_core::emergency::EmergencyGrant;
+use studge_core::recovery::approval::{
+    finish_recovery, Approval, Cancellation, RecoveryCompletion,
+};
+use studge_core::recovery::flow::{lockout_guard, open_own_share, setup_guardians, LockoutState};
+use studge_core::recovery::policy::{GuardianRef, RecoveryPolicy};
+use studge_core::recovery::request::{confirmation_code, RecoveryRequest, RequestKeyPair};
+
+const RECOVERY_SETUP_META: &str = "recovery-setup";
+const RECOVERY_KIT_CONFIRMED_META: &str = "recovery-kit-confirmed";
+const EMERGENCY_GRANTS_META: &str = "emergency-grants";
+
+fn parse_kt_entries(entries_json: &str) -> WResult<Vec<KtEntry>> {
+    let hexes: Vec<String> =
+        serde_json::from_str(entries_json).map_err(|_| WasmError::InvalidRequest)?;
+    hexes
+        .iter()
+        .map(|h| KtEntry::from_cbor(&hex_decode(h)?).map_err(WasmError::from))
+        .collect()
+}
+
+fn read_setup_meta(app: &App) -> WResult<Option<serde_json::Value>> {
+    let Some(bytes) = app
+        .store
+        .get_meta(RECOVERY_SETUP_META)
+        .map_err(WasmError::from)?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| WasmError::Internal)
+}
+
+/// Owner: arm/re-arm the guardian set (SPEC §10.6). Returns the blobs to
+/// upload (policy, policy_sig, envelope, one share per guardian).
+fn recovery_guardians_setup_inner(
+    entries_json: &str,
+    window_hours: u64,
+) -> WResult<serde_json::Value> {
+    let entries = parse_kt_entries(entries_json)?;
+    if entries.len() != 3 {
+        return Err(WasmError::InvalidRequest);
+    }
+    let kt_entries: [KtEntry; 3] = [entries[0].clone(), entries[1].clone(), entries[2].clone()];
+    let snap = session_snapshot()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let account_id = hex_decode(&snap.account_id_hex)?;
+        let mut aid = [0u8; 16];
+        aid.copy_from_slice(&account_id);
+        let current_epoch = read_setup_meta(app)?
+            .and_then(|v| v["recovery_epoch"].as_u64())
+            .unwrap_or(0);
+        let window_seconds = window_hours
+            .checked_mul(3600)
+            .ok_or(WasmError::InvalidRequest)?;
+        let now = Timestamp::now().map_err(WasmError::from)?;
+        let setup = setup_guardians(
+            &identity,
+            aid,
+            &snap.account_key_bytes,
+            &kt_entries,
+            current_epoch,
+            window_seconds,
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        let meta = serde_json::json!({
+            "recovery_epoch": setup.policy.recovery_epoch,
+            "window_seconds": setup.policy.window_seconds,
+            "guardians": setup.policy.guardians.iter().map(|g| hex(&g.account_id)).collect::<Vec<_>>(),
+        });
+        app.store
+            .put_meta(RECOVERY_SETUP_META, meta.to_string().as_bytes())
+            .map_err(WasmError::from)?;
+        let shares = setup
+            .sealed_shares
+            .iter()
+            .map(|s| s.to_cbor().map(|b| hex(&b)).map_err(WasmError::from))
+            .collect::<WResult<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "policy": hex(&setup.policy.to_cbor().map_err(WasmError::from)?),
+            "policy_sig": hex(&setup.policy_sig),
+            "envelope": hex(&setup.k_rec_envelope.to_cbor().map_err(WasmError::from)?),
+            "shares": shares,
+            "epoch": setup.policy.recovery_epoch,
+        }))
+    })
+}
+
+/// New device: create a recovery request (SPEC §10.7). The confirmation code
+/// is returned for the user to read to guardians; it never goes to the relay.
+fn recovery_request_create_inner(
+    account_hex: &str,
+    device_name: &str,
+    epoch: u64,
+) -> WResult<serde_json::Value> {
+    let account_id_bytes = hex_decode(account_hex)?;
+    let mut account_id = [0u8; 16];
+    if account_id_bytes.len() != 16 {
+        return Err(WasmError::InvalidRequest);
+    }
+    account_id.copy_from_slice(&account_id_bytes);
+    let key = RequestKeyPair::generate().map_err(WasmError::from)?;
+    let now = Timestamp::now().map_err(WasmError::from)?;
+    let req = RecoveryRequest::create(account_id, &key, device_name, epoch, &now)
+        .map_err(WasmError::from)?;
+    let code = confirmation_code(&req).map_err(WasmError::from)?;
+    Ok(serde_json::json!({
+        "request": hex(&req.to_cbor().map_err(WasmError::from)?),
+        "request_id": hex(&req.request_id),
+        "request_seed": hex(&key.recipient().to_seed()),
+        "confirmation_code": code,
+    }))
+}
+
+fn recovery_confirmation_code_inner(request_hex: &str) -> WResult<String> {
+    let req = RecoveryRequest::from_cbor(&hex_decode(request_hex)?).map_err(WasmError::from)?;
+    confirmation_code(&req).map_err(WasmError::from)
+}
+
+/// Guardian: approve a request. The code gate runs first (R-1201); a wrong
+/// code returns an error and no approval exists.
+fn recovery_approve_inner(
+    request_hex: &str,
+    code: &str,
+    share_hex: &str,
+    share_index: u8,
+) -> WResult<String> {
+    let request_bytes = hex_decode(request_hex)?;
+    let request = RecoveryRequest::from_cbor(&request_bytes).map_err(WasmError::from)?;
+    let sealed = studge_core::crypto::hpke::HybridSealedKey::from_cbor(&hex_decode(share_hex)?)
+        .map_err(WasmError::from)?;
+    let snap = session_snapshot()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let account_id_bytes = hex_decode(&snap.account_id_hex)?;
+        let mut account_id = [0u8; 16];
+        account_id.copy_from_slice(&account_id_bytes);
+        let guardian_ref = GuardianRef {
+            account_id,
+            key_fingerprint: KtEntry::key_fingerprint(&identity.public_bytes()),
+        };
+        let xwing_seed = studge_core::crypto::keys::derive_xwing_seed(&snap.kem_seed, &account_id)
+            .map_err(WasmError::from)?;
+        let share = open_own_share(
+            &XwingRecipient::from_seed(*xwing_seed),
+            &request.account_id,
+            &guardian_ref,
+            share_index,
+            request.recovery_epoch,
+            &sealed,
+        )
+        .map_err(WasmError::from)?;
+        let approval = Approval::build(
+            &identity,
+            account_id,
+            guardian_ref.key_fingerprint,
+            &share,
+            share_index,
+            &request,
+            code,
+        )
+        .map_err(WasmError::from)?;
+        Ok(hex(&approval.to_cbor().map_err(WasmError::from)?))
+    })
+}
+
+/// Owner: cancel a pending request.
+fn recovery_cancel_inner(request_hex: &str) -> WResult<String> {
+    let request_id_bytes = hex_decode(request_hex)?;
+    let mut request_id = [0u8; 16];
+    if request_id_bytes.len() != 16 {
+        return Err(WasmError::InvalidRequest);
+    }
+    request_id.copy_from_slice(&request_id_bytes);
+    let snap = session_snapshot()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let mut account_id = [0u8; 16];
+        account_id.copy_from_slice(&hex_decode(&snap.account_id_hex)?);
+        let now = Timestamp::now().map_err(WasmError::from)?;
+        let c = Cancellation::create(&identity, account_id, request_id, &now)
+            .map_err(WasmError::from)?;
+        Ok(hex(&c.to_cbor().map_err(WasmError::from)?))
+    })
+}
+
+/// Finishing device: combine two approvals, unwrap the AK, and produce the
+/// signed recovery proof for OPAQUE re-registration plus a new Secret Key
+/// (D-1204). No session needed.
+#[allow(clippy::too_many_arguments)]
+fn recovery_finish_inner(
+    request_hex: &str,
+    envelope_hex: &str,
+    bundle_hex: &str,
+    approvals_json: &str,
+    request_seed_hex: &str,
+    policy_hex: &str,
+    kt_entries_json: &str,
+) -> WResult<serde_json::Value> {
+    let request = RecoveryRequest::from_cbor(&hex_decode(request_hex)?).map_err(WasmError::from)?;
+    let seed_bytes = hex_decode(request_seed_hex)?;
+    let mut seed = [0u8; 32];
+    if seed_bytes.len() != 32 {
+        return Err(WasmError::InvalidRequest);
+    }
+    seed.copy_from_slice(&seed_bytes);
+    let request_key = RequestKeyPair::from_seed(seed).map_err(WasmError::from)?;
+    let envelope = studge_core::crypto::aead::Envelope::from_cbor(&hex_decode(envelope_hex)?)
+        .map_err(WasmError::from)?;
+    let bundle = studge_core::account::AccountBundle::from_cbor(&hex_decode(bundle_hex)?)
+        .map_err(WasmError::from)?;
+    let policy = RecoveryPolicy::from_cbor(&hex_decode(policy_hex)?).map_err(WasmError::from)?;
+    let guardians = parse_kt_entries(kt_entries_json)?;
+    let approval_hexes: Vec<String> =
+        serde_json::from_str(approvals_json).map_err(|_| WasmError::InvalidRequest)?;
+    let mut approvals = Vec::with_capacity(approval_hexes.len());
+    for a in &approval_hexes {
+        let (approval, _sig) = Approval::from_cbor(&hex_decode(a)?).map_err(WasmError::from)?;
+        approvals.push(approval);
+    }
+    let ak = finish_recovery(
+        &request,
+        &request_key,
+        &policy,
+        &envelope,
+        &approvals,
+        &guardians,
+    )
+    .map_err(WasmError::from)?;
+    let account_key = AccountKey::from_bytes(*ak);
+    let identity = studge_core::account::identity_signing_from_bundle(&account_key, &bundle)
+        .map_err(WasmError::from)?;
+    let now = Timestamp::now().map_err(WasmError::from)?;
+    let completion =
+        RecoveryCompletion::create(&identity, request.account_id, request.request_id, &now)
+            .map_err(WasmError::from)?;
+    let new_sk = SecretKey::generate().map_err(WasmError::from)?;
+    Ok(serde_json::json!({
+        "recovery_proof": hex(&completion.to_cbor().map_err(WasmError::from)?),
+        "new_secret_key": new_sk.encode(),
+    }))
+}
+
+/// Mark that the user confirmed saving the recovery kit (feeds the lockout
+/// guard, SPEC §10.10).
+fn recovery_kit_confirm_inner() -> WResult<()> {
+    with_app(|app| {
+        app.store
+            .put_meta(RECOVERY_KIT_CONFIRMED_META, b"1")
+            .map_err(WasmError::from)
+    })
+}
+
+/// Lockout guard + armed state (SPEC §10.10, D-1208).
+fn recovery_status_inner() -> WResult<serde_json::Value> {
+    with_app(|app| {
+        let setup = read_setup_meta(app)?;
+        let armed = setup.is_some();
+        let epoch = setup
+            .as_ref()
+            .and_then(|v| v["recovery_epoch"].as_u64())
+            .unwrap_or(0);
+        let grants_bytes = app
+            .store
+            .get_meta(EMERGENCY_GRANTS_META)
+            .map_err(WasmError::from)?;
+        let grants: usize = grants_bytes
+            .map(|b| {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&b)
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let confirmed = app
+            .store
+            .get_meta(RECOVERY_KIT_CONFIRMED_META)
+            .map_err(WasmError::from)?
+            .is_some();
+        let guard = lockout_guard(&LockoutState {
+            has_keystore_device: true, // JS side keeps the Secret Key in chrome.storage.local
+            has_confirmed_kit: confirmed,
+            guardian_set_armed: armed,
+            emergency_grants: grants,
+        });
+        Ok(serde_json::json!({
+            "guardian_set_armed": armed,
+            "recovery_epoch": epoch,
+            "emergency_grants": grants,
+            "lockout_ways": guard.ways,
+            "lockout_warn": guard.warn,
+        }))
+    })
+}
+
+/// Owner: pre-wrap a vault key for a contact (SPEC §10.4, D-1205).
+fn emergency_grant_inner(
+    contact_entry_hex: &str,
+    vault_id_hex: &str,
+    wait_days: u64,
+) -> WResult<serde_json::Value> {
+    let contact = KtEntry::from_cbor(&hex_decode(contact_entry_hex)?).map_err(WasmError::from)?;
+    let vault_bytes = hex_decode(vault_id_hex)?;
+    let mut vault_id = [0u8; 16];
+    if vault_bytes.len() != 16 {
+        return Err(WasmError::InvalidRequest);
+    }
+    vault_id.copy_from_slice(&vault_bytes);
+    let snap = session_snapshot()?;
+    with_app(|app| {
+        let identity = identity_signing_with_app(app, &snap)?;
+        let mut account_id = [0u8; 16];
+        account_id.copy_from_slice(&hex_decode(&snap.account_id_hex)?);
+        let session = app.session.as_ref().ok_or(WasmError::Locked)?;
+        let vk_env = app
+            .store
+            .get_vault_key(&session.vault_id)
+            .map_err(WasmError::from)?
+            .ok_or(WasmError::NoAccount)?;
+        let vk = unwrap_vault_key(&session.account_key(), &session.vault_id, &vk_env)
+            .map_err(WasmError::from)?;
+        let wait_seconds = wait_days
+            .checked_mul(24 * 3600)
+            .ok_or(WasmError::InvalidRequest)?;
+        let now = Timestamp::now().map_err(WasmError::from)?;
+        let grant = EmergencyGrant::create(
+            &identity,
+            account_id,
+            &contact,
+            vault_id,
+            1,
+            vk.as_bytes(),
+            wait_seconds,
+            &now,
+        )
+        .map_err(WasmError::from)?;
+        let full = grant.to_cbor().map_err(WasmError::from)?;
+        let mut grants: Vec<serde_json::Value> = app
+            .store
+            .get_meta(EMERGENCY_GRANTS_META)
+            .map_err(WasmError::from)?
+            .map(|b| serde_json::from_slice(&b).unwrap_or_default())
+            .unwrap_or_default();
+        grants.push(serde_json::json!({
+            "grant_id": hex(&grant.grant_id),
+            "contact_id": hex(&grant.contact_id),
+            "vault_id": hex(&grant.vault_id),
+            "key_epoch": grant.key_epoch,
+            "wait_seconds": grant.wait_seconds,
+            "revoked": false,
+        }));
+        app.store
+            .put_meta(
+                EMERGENCY_GRANTS_META,
+                serde_json::to_string(&grants)
+                    .map_err(|_| WasmError::Internal)?
+                    .as_bytes(),
+            )
+            .map_err(WasmError::from)?;
+        Ok(serde_json::json!({
+            "grant": hex(&full),
+            "grant_id": hex(&grant.grant_id),
+        }))
+    })
+}
+
+fn emergency_list_inner() -> WResult<String> {
+    with_app(|app| {
+        let bytes = app
+            .store
+            .get_meta(EMERGENCY_GRANTS_META)
+            .map_err(WasmError::from)?;
+        Ok(bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| "[]".to_string()))
+    })
+}
+
+fn emergency_revoke_inner(grant_hex: &str) -> WResult<()> {
+    with_app(|app| {
+        let mut grants: Vec<serde_json::Value> = app
+            .store
+            .get_meta(EMERGENCY_GRANTS_META)
+            .map_err(WasmError::from)?
+            .map(|b| serde_json::from_slice(&b).unwrap_or_default())
+            .unwrap_or_default();
+        let Some(g) = grants
+            .iter_mut()
+            .find(|g| g["grant_id"].as_str() == Some(grant_hex))
+        else {
+            return Err(WasmError::InvalidRequest);
+        };
+        g["revoked"] = serde_json::json!(true);
+        app.store
+            .put_meta(
+                EMERGENCY_GRANTS_META,
+                serde_json::to_string(&grants)
+                    .map_err(|_| WasmError::Internal)?
+                    .as_bytes(),
+            )
+            .map_err(WasmError::from)
+    })
+}
+
+/// Contact side: open the time-locked request (relay releases after the
+/// waiting period unless rejected — R-1206).
+fn emergency_request_inner(grant_hex: &str) -> WResult<serde_json::Value> {
+    let grant_id = hex_decode(grant_hex)?;
+    if grant_id.len() != 16 {
+        return Err(WasmError::InvalidRequest);
+    }
+    Ok(serde_json::json!({
+        "relay_call": format!("POST /v1/emergency/requests {{\"grant_id\": \"{grant_hex}\"}}"),
+    }))
+}
+
+/// Owner side: reject a pending emergency request.
+fn emergency_reject_inner(request_hex: &str) -> WResult<serde_json::Value> {
+    let request_id = hex_decode(request_hex)?;
+    if request_id.len() != 16 {
+        return Err(WasmError::InvalidRequest);
+    }
+    Ok(serde_json::json!({
+        "relay_call": format!("POST /v1/emergency/requests/{request_hex}/reject"),
+    }))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_guardians_setup(entries_json: &str, window_hours: u64) -> Result<JsValue, JsError> {
+    to_js(&recovery_guardians_setup_inner(entries_json, window_hours)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_request_create(
+    account_hex: &str,
+    device_name: &str,
+    epoch: u64,
+) -> Result<JsValue, JsError> {
+    to_js(&recovery_request_create_inner(
+        account_hex,
+        device_name,
+        epoch,
+    )?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_confirmation_code(request_hex: &str) -> Result<String, JsError> {
+    recovery_confirmation_code_inner(request_hex).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_approve(
+    request_hex: &str,
+    code: &str,
+    share_hex: &str,
+    share_index: u8,
+) -> Result<String, JsError> {
+    recovery_approve_inner(request_hex, code, share_hex, share_index).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_cancel(request_hex: &str) -> Result<String, JsError> {
+    recovery_cancel_inner(request_hex).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn recovery_finish(
+    request_hex: &str,
+    envelope_hex: &str,
+    bundle_hex: &str,
+    approvals_json: &str,
+    request_seed_hex: &str,
+    policy_hex: &str,
+    kt_entries_json: &str,
+) -> Result<JsValue, JsError> {
+    to_js(&recovery_finish_inner(
+        request_hex,
+        envelope_hex,
+        bundle_hex,
+        approvals_json,
+        request_seed_hex,
+        policy_hex,
+        kt_entries_json,
+    )?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_kit_confirm() -> Result<(), JsError> {
+    recovery_kit_confirm_inner().map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn recovery_status() -> Result<JsValue, JsError> {
+    to_js(&recovery_status_inner()?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn emergency_grant(
+    contact_entry_hex: &str,
+    vault_id_hex: &str,
+    wait_days: u64,
+) -> Result<JsValue, JsError> {
+    to_js(&emergency_grant_inner(
+        contact_entry_hex,
+        vault_id_hex,
+        wait_days,
+    )?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn emergency_list() -> Result<String, JsError> {
+    emergency_list_inner().map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn emergency_revoke(grant_hex: &str) -> Result<(), JsError> {
+    emergency_revoke_inner(grant_hex).map_err(JsError::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn emergency_request(grant_hex: &str) -> Result<JsValue, JsError> {
+    to_js(&emergency_request_inner(grant_hex)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn emergency_reject(request_hex: &str) -> Result<JsValue, JsError> {
+    to_js(&emergency_reject_inner(request_hex)?)
+}
+
 // ----- tests (native target; the wasm wrappers are exercised by the
 // extension's Playwright E2E) -----
 
@@ -2302,5 +2849,268 @@ mod tests {
             hibp_cache_put_inner(r#"[{"prefix":"xyz","suffixes":[],"fetched_at_unix":1}]"#)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod phase12_tests {
+    use super::*;
+
+    fn demo_pw() -> String {
+        ["pw"; 6].join("-")
+    }
+
+    fn guardian_entry(seed: u8) -> KtEntry {
+        let signing = SigningKeyPair::from_seed([seed; 32]);
+        KtEntry {
+            account_id: [seed; 16],
+            ed25519: signing.public_bytes(),
+            x25519: [seed.wrapping_add(1); 32],
+            mlkem768: vec![seed.wrapping_add(2); studge_core::kt::MLKEM768_PUBLIC_BYTES],
+            xwing: XwingRecipient::from_seed([seed.wrapping_add(3); 32])
+                .public_bytes()
+                .expect("xwing"),
+            epoch: 1,
+        }
+    }
+
+    fn unlocked() -> (String, String) {
+        let init = init_inner(&demo_pw()).expect("init");
+        unlock_inner(&demo_pw(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let st = status_inner().expect("status");
+        (st.account_id.expect("account"), st.vault_id.expect("vault"))
+    }
+
+    fn bundle_hex(account_hex: &str) -> String {
+        let aid_bytes = hex_decode(account_hex).expect("hex");
+        let mut aid = [0u8; 16];
+        aid.copy_from_slice(&aid_bytes);
+        with_app(|app| {
+            let bundle = app
+                .store
+                .get_bundle(&aid)
+                .map_err(WasmError::from)?
+                .ok_or(WasmError::NoAccount)?;
+            Ok::<_, WasmError>(hex(&bundle.to_cbor().map_err(WasmError::from)?))
+        })
+        .expect("bundle")
+    }
+
+    #[test]
+    fn recovery_full_flow_and_lockout_status() {
+        let (account_hex, _vault_hex) = unlocked();
+        // Three patterned guardians (the owner may not be its own guardian).
+        let g1 = guardian_entry(0x11);
+        let g2 = guardian_entry(0x22);
+        let g3 = guardian_entry(0x33);
+        let entries_json = serde_json::to_string(&vec![
+            hex(&g1.to_cbor().expect("cbor")),
+            hex(&g2.to_cbor().expect("cbor")),
+            hex(&g3.to_cbor().expect("cbor")),
+        ])
+        .expect("json");
+        let setup = recovery_guardians_setup_inner(&entries_json, 72).expect("setup");
+        assert_eq!(setup["epoch"].as_u64().expect("epoch"), 1);
+        let policy_hex = setup["policy"].as_str().expect("policy").to_string();
+        let envelope_hex = setup["envelope"].as_str().expect("env").to_string();
+        let shares: Vec<String> = setup["shares"]
+            .as_array()
+            .expect("shares")
+            .iter()
+            .map(|v| v.as_str().expect("hex").to_string())
+            .collect();
+        assert_eq!(shares.len(), 3);
+
+        // New device creates a request.
+        let req = recovery_request_create_inner(&account_hex, "laptop", 1).expect("request");
+        let request_hex = req["request"].as_str().expect("req").to_string();
+        let request_seed = req["request_seed"].as_str().expect("seed").to_string();
+        let code = req["confirmation_code"].as_str().expect("code").to_string();
+        assert_eq!(code.len(), 10);
+        // Code is deterministic for the same request.
+        assert_eq!(
+            recovery_confirmation_code_inner(&request_hex).expect("code2"),
+            code
+        );
+
+        // The session account is not a guardian, so the wasm approve path
+        // must fail here both with a wrong code (R-1201 gate) and with the
+        // right one (share not openable by a non-guardian).
+        let wrong: String = code
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == 0 {
+                    if c == '0' {
+                        '1'
+                    } else {
+                        '0'
+                    }
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(recovery_approve_inner(&request_hex, &wrong, &shares[0], 1).is_err());
+        assert!(recovery_approve_inner(&request_hex, &code, &shares[0], 1).is_err());
+
+        // The test plays guardians 1 and 2 with their patterned seeds:
+        // open the sealed share, then build the approval (code gate included).
+        let request =
+            RecoveryRequest::from_cbor(&hex_decode(&request_hex).expect("hex")).expect("req");
+        let mut aid = [0u8; 16];
+        aid.copy_from_slice(&hex_decode(&account_hex).expect("hex"));
+        let build_approval = |entry: &KtEntry, seed_xwing: u8, share_hex: &str, index: u8| {
+            let sealed = studge_core::crypto::hpke::HybridSealedKey::from_cbor(
+                &hex_decode(share_hex).expect("hex"),
+            )
+            .expect("sealed");
+            let gref = GuardianRef {
+                account_id: entry.account_id,
+                key_fingerprint: KtEntry::key_fingerprint(&entry.ed25519),
+            };
+            let share = open_own_share(
+                &XwingRecipient::from_seed([seed_xwing; 32]),
+                &aid,
+                &gref,
+                index,
+                request.recovery_epoch,
+                &sealed,
+            )
+            .expect("open share");
+            let signing = SigningKeyPair::from_seed([entry.account_id[0]; 32]);
+            let a = Approval::build(
+                &signing,
+                entry.account_id,
+                gref.key_fingerprint,
+                &share,
+                index,
+                &request,
+                &code,
+            )
+            .expect("build");
+            hex(&a.to_cbor().expect("cbor"))
+        };
+        // Wrong code fails the gate before any approval exists (R-1201).
+        {
+            let sealed = studge_core::crypto::hpke::HybridSealedKey::from_cbor(
+                &hex_decode(&shares[0]).expect("hex"),
+            )
+            .expect("sealed");
+            let gref = GuardianRef {
+                account_id: g1.account_id,
+                key_fingerprint: KtEntry::key_fingerprint(&g1.ed25519),
+            };
+            let share = open_own_share(
+                &XwingRecipient::from_seed([0x14; 32]),
+                &aid,
+                &gref,
+                1,
+                request.recovery_epoch,
+                &sealed,
+            )
+            .expect("open share");
+            let signing = SigningKeyPair::from_seed([0x11; 32]);
+            assert!(Approval::build(
+                &signing,
+                g1.account_id,
+                gref.key_fingerprint,
+                &share,
+                1,
+                &request,
+                &wrong,
+            )
+            .is_err());
+        }
+        let approval0 = build_approval(&g1, 0x14, &shares[0], 1);
+        let approval1_hex = build_approval(&g2, 0x25, &shares[1], 2);
+
+        // Finish: combine approvals, unwrap the AK.
+        let approvals_json =
+            serde_json::to_string(&vec![approval0.clone(), approval1_hex.clone()]).expect("json");
+        let kt_json = entries_json.clone();
+        let out = recovery_finish_inner(
+            &request_hex,
+            &envelope_hex,
+            &bundle_hex(&account_hex),
+            &approvals_json,
+            &request_seed,
+            &policy_hex,
+            &kt_json,
+        )
+        .expect("finish");
+        assert!(!out["recovery_proof"].as_str().expect("proof").is_empty());
+        assert!(!out["new_secret_key"].as_str().expect("sk").is_empty());
+        // Direct core check: the recovered AK equals the session account key.
+        let snap = session_snapshot().expect("snap");
+        let seed_bytes = hex_decode(&request_seed).expect("hex");
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&seed_bytes);
+        let rk = RequestKeyPair::from_seed(seed).expect("rk");
+        let env = studge_core::crypto::aead::Envelope::from_cbor(
+            &hex_decode(&envelope_hex).expect("hex"),
+        )
+        .expect("env");
+        let policy =
+            RecoveryPolicy::from_cbor(&hex_decode(&policy_hex).expect("hex")).expect("pol");
+        let approvals = vec![
+            Approval::from_cbor(&hex_decode(&approval0).expect("hex"))
+                .expect("a0")
+                .0,
+            Approval::from_cbor(&hex_decode(&approval1_hex).expect("hex"))
+                .expect("a1")
+                .0,
+        ];
+        let guardians = parse_kt_entries(&kt_json).expect("kt");
+        let ak = finish_recovery(&request, &rk, &policy, &env, &approvals, &guardians).expect("ak");
+        assert_eq!(&*ak, &snap.account_key_bytes);
+
+        // Status reflects the armed guardian set; the lockout guard counts ways.
+        let st = recovery_status_inner().expect("status");
+        assert!(st["guardian_set_armed"].as_bool().expect("armed"));
+        assert!(st["lockout_ways"].as_u64().expect("ways") >= 2);
+        recovery_kit_confirm_inner().expect("confirm");
+        let st2 = recovery_status_inner().expect("status2");
+        assert!(st2["lockout_ways"].as_u64().expect("ways") >= 3);
+    }
+
+    #[test]
+    fn emergency_grant_opens_for_contact_only() {
+        let (_account_hex, vault_hex) = unlocked();
+        let contact = guardian_entry(0x33);
+        let contact_hex = hex(&contact.to_cbor().expect("cbor"));
+        let out = emergency_grant_inner(&contact_hex, &vault_hex, 7).expect("grant");
+        let grant_hex = out["grant"].as_str().expect("grant").to_string();
+        let grant =
+            EmergencyGrant::from_cbor(&hex_decode(&grant_hex).expect("hex")).expect("parse");
+        // The contact opens it and gets the vault key.
+        let opened = grant
+            .open(&XwingRecipient::from_seed([0x36; 32]))
+            .expect("open");
+        // The session's vault key for comparison.
+        let vk = with_app(|app| {
+            let session = app.session.as_ref().ok_or(WasmError::Locked)?;
+            let env = app
+                .store
+                .get_vault_key(&session.vault_id)
+                .map_err(WasmError::from)?
+                .ok_or(WasmError::NoAccount)?;
+            let vk = unwrap_vault_key(&session.account_key(), &session.vault_id, &env)
+                .map_err(WasmError::from)?;
+            Ok::<_, WasmError>(*vk.as_bytes())
+        })
+        .expect("vk");
+        assert_eq!(&*opened, &vk);
+        // A different recipient cannot open it.
+        assert!(grant.open(&XwingRecipient::from_seed([0x44; 32])).is_err());
+        // List + revoke.
+        let list = emergency_list_inner().expect("list");
+        let grant_id = out["grant_id"].as_str().expect("id").to_string();
+        assert!(list.contains(&grant_id));
+        emergency_revoke_inner(&grant_id).expect("revoke");
+        let list2 = emergency_list_inner().expect("list2");
+        assert!(list2.contains("\"revoked\":true"));
     }
 }

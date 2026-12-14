@@ -124,7 +124,7 @@ impl RecoveryPolicy {
     /// Strict parser; unknown fields and wrong types are rejected.
     pub fn from_cbor(bytes: &[u8]) -> CoreResult<Self> {
         parse_strict(bytes).map_err(|_| CoreError::RecoveryPolicyRejected)?;
-        let entries = parse_map(&bytes).map_err(|_| CoreError::RecoveryPolicyRejected)?;
+        let entries = parse_map(bytes).map_err(|_| CoreError::RecoveryPolicyRejected)?;
         let mut account_id: Option<[u8; 16]> = None;
         let mut guardians: Option<Vec<GuardianRef>> = None;
         let mut recovery_epoch: Option<u64> = None;

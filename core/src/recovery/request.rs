@@ -71,6 +71,14 @@ impl RequestKeyPair {
         self.recipient.public_bytes().map_err(CoreError::Crypto)
     }
 
+    /// Rebuilds a request key pair from a stored 32-byte seed (the finishing
+    /// device re-derives it from the seed saved at request time).
+    pub fn from_seed(seed: [u8; 32]) -> CoreResult<Self> {
+        Ok(RequestKeyPair {
+            recipient: XwingRecipient::from_seed(seed),
+        })
+    }
+
     /// The recipient handle for opening approvals.
     pub fn recipient(&self) -> &XwingRecipient {
         &self.recipient

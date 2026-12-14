@@ -102,7 +102,7 @@ pub fn setup_guardians(
     let (policy, policy_sig) = RecoveryPolicy::create(
         owner,
         account_id,
-        guardians.clone(),
+        guardians,
         current_epoch,
         window_seconds,
         now,
