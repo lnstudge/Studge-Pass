@@ -1049,7 +1049,7 @@ Applied in response to founder review of PR #54:
 
 ## Phase 11b — sharing UI: invites, safety codes, KT viewer (branch phase-11b-sharing-ui)
 
-- **Status:** local commits on top of `e33c1dd` (Phase 11a merged), not pushed
+- **Status:** pushed as `phase-11b-sharing-ui`, PR #81 open (head `38d3b1e`) — not merged
 - **Scope (Part B = UI per docs/planning/prompts/11-sharing.md):** desktop
   Share screen + 8 new Tauri commands, extension popup Share panel + worker
   messages, @studge/design sharing components (QrCode, InviteCard,

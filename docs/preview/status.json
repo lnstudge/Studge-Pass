@@ -66,7 +66,7 @@
       "n": 9,
       "title": "push + PR 'Phase 11b: sharing UI' (ASK FIRST)",
       "state": "next",
-      "summary": "references #80; do not merge",
+      "summary": "pushed; PR #81 open (CI fixes: rustfmt + gitleaks field rename pushed as 0b6b999/38d3b1e); do not merge",
       "commit_sha": null
     }
   ],
@@ -131,6 +131,16 @@
       "sha": "0486578",
       "message": "docs: Phase 11b entry (PROGRESS) + R-1113..R-1121 and self-attack review (THREAT_MODEL)",
       "url": "https://github.com/lnstudge/Studge-Pass/commit/0486578"
+    },
+    {
+      "sha": "0b6b999",
+      "message": "fix(phase-11b): rustfmt share_tour; rename demo JSON key_fingerprint field (gitleaks generic-api-key)",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/0b6b999"
+    },
+    {
+      "sha": "38d3b1e",
+      "message": "fix(design): story reads renamed fingerprint field in demo-phase-11.json",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/38d3b1e"
     }
   ],
   "screenshots": [
