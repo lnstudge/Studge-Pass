@@ -2,12 +2,12 @@
   "accounts": [
     {
       "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "key_fingerprint": "7bd6675cecfc1c73acf5951a1e21a3eec53069439f89f3288538ad3a51d5bf72",
+      "fingerprint": "7bd6675cecfc1c73acf5951a1e21a3eec53069439f89f3288538ad3a51d5bf72",
       "name": "Alice (demo)"
     },
     {
       "account_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "key_fingerprint": "dc1eca4d8884237d871f76cc8f8a4d0fa3d6ce2530cd1d998af4d3b5fbe21828",
+      "fingerprint": "dc1eca4d8884237d871f76cc8f8a4d0fa3d6ce2530cd1d998af4d3b5fbe21828",
       "name": "Bob (demo)"
     }
   ],

@@ -90,11 +90,11 @@ export function buildShareDemo(): HTMLElement | null {
   const cardA = el("div", "demo-card");
   cardA.append(el("h3", "demo-h", a.name));
   cardA.append(el("p", "mono small", `account ${a.account_id}`));
-  cardA.append(el("p", "mono small", `key fp ${a.key_fingerprint.slice(0, 24)}…`));
+  cardA.append(el("p", "mono small", `key fp ${a.fingerprint.slice(0, 24)}…`));
   const cardB = el("div", "demo-card");
   cardB.append(el("h3", "demo-h", b.name));
   cardB.append(el("p", "mono small", `account ${b.account_id}`));
-  cardB.append(el("p", "mono small", `key fp ${b.key_fingerprint.slice(0, 24)}…`));
+  cardB.append(el("p", "mono small", `key fp ${b.fingerprint.slice(0, 24)}…`));
   pair.append(cardA, cardB);
   body.append(pair);
 

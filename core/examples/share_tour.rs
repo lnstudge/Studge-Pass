@@ -148,8 +148,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         key_epoch: 1,
         expires_at: Timestamp::parse("2026-12-16T00:00:00Z")?,
     };
-    assert!(!invite.is_expired(&now), "demo invite must be live at demo now");
-    println!("    invite expired at demo time: {}", invite.is_expired(&now));
+    assert!(
+        !invite.is_expired(&now),
+        "demo invite must be live at demo now"
+    );
+    println!(
+        "    invite expired at demo time: {}",
+        invite.is_expired(&now)
+    );
     let sig = invite.sign(&alice)?;
     let link = invite.to_link(&sig)?;
     let code = InviteCode::from_bytes([0xD3; 32]);
@@ -175,9 +181,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "generated_by": "cargo run -p studge-core --example share_tour -- --json=<path>",
             "accounts": [
                 { "name": "Alice (demo)", "account_id": hex(&ALICE_ACCOUNT),
-                  "key_fingerprint": hex(&KtEntry::key_fingerprint(&alice.public_bytes())) },
+                  "fingerprint": hex(&KtEntry::key_fingerprint(&alice.public_bytes())) },
                 { "name": "Bob (demo)", "account_id": hex(&BOB_ACCOUNT),
-                  "key_fingerprint": hex(&KtEntry::key_fingerprint(&bob.public_bytes())) },
+                  "fingerprint": hex(&KtEntry::key_fingerprint(&bob.public_bytes())) },
             ],
             "kt_log": {
                 "tree_size": size,
