@@ -17,7 +17,8 @@
 9. [Vaults — operations](#9-vaults--operations)
 10. [Vaults — heads](#10-vaults--heads)
 11. [Health](#11-health)
-12. [curl / PowerShell examples](#12-curl--powershell-examples)
+12. [Recovery and emergency access (Phase 12, SPEC §10)](#12-recovery-and-emergency-access-phase-12-spec-10)
+13. [curl / PowerShell examples](#13-curl--powershell-examples)
 
 ---
 
@@ -87,6 +88,9 @@ All limits are checked before any expensive work and logged without request cont
 | Storage per account | 100 MiB | `storage_quota_bytes` |
 | Op body | 1 MiB + 4 KiB (overhead) | (fixed) |
 | Vault head | 16 KiB | (fixed) |
+| Recovery-request creation per IP per hour | 10 | `recovery_request_per_ip_hour` |
+| Recovery-request creation per account per hour | 5 | `recovery_request_per_account_hour` |
+| Recovery blobs (policy/envelope/share/approval/cancel/grant) | 16 KiB each | (fixed) |
 
 Rate counters use a fixed window (one bucket per `floor(unix_seconds / window)`) and reset
 automatically. Quota is total stored-byte usage; deleting the account clears it.
@@ -167,7 +171,14 @@ reach the relay in the clear.
 { "account_id": "<32 hex>" }
 ```
 
-**Errors:** `400 invalid_request`, `409 conflict` (duplicate `account_id`).
+**Errors:** `400 invalid_request`, `409 conflict` (duplicate `account_id` — for an
+existing account the body MUST additionally carry `recovery_proof`: a hex CBOR
+`RecoveryCompletion` signed by the account identity key for a completed,
+uncancelled recovery request; without it the relay answers `409`, with a
+malformed or unbacked proof `400`/`403`, and success replaces the OPAQUE
+credentials and revokes all sessions — SPEC §10.9, R-1210).
+
+Optional field: `"recovery_proof": "<hex — CBOR RecoveryCompletion>"` (existing accounts only).
 
 ---
 
@@ -432,7 +443,101 @@ current head and retry).
 
 ---
 
-## 12. curl / PowerShell examples
+## 12. Recovery and emergency access (Phase 12, SPEC §10)
+
+The relay stores only opaque sealed/signed blobs here. It never sees a recovery
+pad, the Recovery Key `S`, a confirmation code, a request private key or a
+vault key in the clear (D-1201..D-1206).
+
+### `PUT /v1/recovery/policy`
+**Token required (owner).** Body: `{ "account_id": "<32 hex>", "policy": "<hex CBOR>", "sig": "<128 hex>" }`.
+The policy signature is verified against the account-record identity key; a
+lower-or-equal `recovery_epoch` than the stored one is refused (`409`). → `200`.
+
+### `GET /v1/recovery/policy`
+**Token required.** → `200 { "policy": "<hex>", "sig": "<hex>", "epoch": n }`, `404` when none.
+
+### `PUT /v1/recovery/envelope`
+**Token required (owner).** Body: `{ "envelope": "<hex CBOR AEAD envelope>", "epoch": n }`;
+`epoch` must equal the current policy epoch (`409` otherwise). → `200`.
+
+### `POST /v1/recovery/shares`
+**Token required (owner).** Body: `{ "epoch": n, "shares": [ { "share_index": 1..3,
+"guardian_account_id": "<32 hex>", "sealed": "<hex CBOR>" } x3 ] }`; guardians must
+match the current policy exactly. → `201`.
+
+### `GET /v1/recovery/share?owner=<32 hex>`
+**Token required (guardian).** Returns this guardian's sealed share for the owner's
+account: `200 { "share_index": n, "sealed": "<hex>", "epoch": n }`.
+
+### `POST /v1/recovery/request`
+**No auth** (the new device has none — R-1209): per-IP and per-account rate limits,
+at most one active request per account, and the **same `202` shape for unknown
+accounts** (no enumeration, nothing stored). Body: `{ "account_id": "<32 hex>",
+"request": "<hex CBOR RecoveryRequest>" }` → `202 { "request_id": "<32 hex>", "status": "open" }`;
+`409` when the account already has an active request; `429` when rate-limited.
+Requests expire after 7 days (sweeper).
+
+### `GET /v1/recovery/request/{id}`
+**No auth** (request ids are random 128-bit). → `200 { request_id, account_id,
+device_name, status: open|approved|completed|cancelled|expired, approvals,
+window_started_at, window_seconds, recovery_epoch, created_at }`.
+
+### `POST /v1/recovery/request/{id}/approve`
+**Token required (guardian).** Body: `{ "approval": "<hex CBOR>" }`. The relay
+verifies the approval structure, that the guardian is in the current policy with
+the pinned fingerprint, and the approval signature against the guardian's own
+account-record identity key. It does NOT check the confirmation code — that gate
+lives in the guardian's client (R-1201). → `201 { "approvals": n }`. From the 2nd
+distinct guardian the status becomes `approved` and the cancellation window
+(72 h default, 24 h–30 d) starts.
+
+### `GET /v1/recovery/request/{id}/approvals`
+**No auth.** Released only when status is `approved`, the window has fully elapsed
+and no cancellation exists: `200 { "approvals": ["<hex>", ...] }`; `403` before the
+window ends, `410` after cancellation. The relay is the time lock (R-1202).
+
+### `POST /v1/recovery/request/{id}/cancel`
+**Token required (owner device).** Body: `{ "cancellation": "<hex CBOR>" }`, signature
+verified against the owner identity key; the relay MUST honour it. → `200`.
+
+### `GET /v1/recovery/pending`
+**Token required.** The account's active request (checked by clients on unlock and
+on every sync — R-0111): `200` as `GET /v1/recovery/request/{id}`, `404` when none.
+
+### `POST /v1/emergency/grants`
+**Token required (owner).** Body: `{ "grant": "<hex CBOR EmergencyGrant>" }`; the
+owner signature and the contact fingerprint (against the contact's account record)
+are verified. → `201`.
+
+### `GET /v1/emergency/grants` / `DELETE /v1/emergency/grants/{id}`
+**Token required (owner).** List own grants (`?role=contact` filters grants
+addressed to the session account); delete revokes the grant, its requests and any
+released access. → `200` / `200`.
+
+### `POST /v1/emergency/requests`
+**Token required (contact).** Body: `{ "grant_id": "<32 hex>" }` → `201
+{ "request_id": "<32 hex>", "status": "open", "release_at": "<ISO>" }`; `409` if
+an open request already exists for the grant.
+
+### `GET /v1/emergency/requests/{id}`
+**Token required (contact).** The ONLY release path: when `release_at` has passed and
+the request is still `open`, the relay marks it `released`, grants read-only vault
+access (`emergency_vault_access`) and returns the full grant (sealed VK inside):
+`200 { request_id, status, release_at, grant: "<hex>"|null }`. An honest relay never
+releases early or after a rejection (R-1206).
+
+### `POST /v1/emergency/requests/{id}/reject`
+**Token required (owner of the grant).** → `200`; a rejected request is never
+released.
+
+### `GET /v1/emergency/pending`
+**Token required (owner).** Open emergency requests on the owner's grants:
+`200 [ { request_id, status, release_at } ]`.
+
+---
+
+## 13. curl / PowerShell examples
 
 These examples assume the relay is running at `http://127.0.0.1:8787`.
 
