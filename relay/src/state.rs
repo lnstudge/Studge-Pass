@@ -64,7 +64,9 @@ impl RelayState {
 
     /// Overrides the clock (tests only; SPEC §10.11). `None` restores real time.
     pub fn set_clock_override(&self, ts: Option<Timestamp>) {
-        *self.clock.write().expect("clock lock") = ts;
+        if let Ok(mut guard) = self.clock.write() {
+            *guard = ts;
+        }
     }
 
     /// The loaded configuration.
@@ -103,7 +105,8 @@ impl RelayState {
 
     /// The current UTC timestamp (D-0202 format).
     pub fn now(&self) -> Result<Timestamp, ApiError> {
-        if let Some(ts) = self.clock.read().expect("clock lock").clone() {
+        let override_ts = self.clock.read().ok().and_then(|guard| guard.clone());
+        if let Some(ts) = override_ts {
             return Ok(ts);
         }
         Timestamp::now().map_err(|_| ApiError::Unavailable)

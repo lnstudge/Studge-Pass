@@ -1917,6 +1917,7 @@ impl RelayStore {
 
     /// Creates a request. Returns `Ok(false)` when the account already has an
     /// active request (the unique partial index enforces it too).
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_recovery_request(
         &self,
         request_id: &[u8],
@@ -2211,6 +2212,7 @@ impl RelayStore {
     // ── emergency grants / requests ────────────────────────────────────────
 
     /// Stores a signed grant.
+    #[allow(clippy::too_many_arguments)]
     pub async fn put_emergency_grant(
         &self,
         grant_id: &[u8],
@@ -2308,18 +2310,29 @@ impl RelayStore {
     pub async fn delete_emergency_grant(&self, grant_id: &[u8]) -> Result<u64, ApiError> {
         let grant_id = grant_id.to_vec();
         self.with_conn(move |conn| {
-            let n = conn.execute(
-                "DELETE FROM emergency_grants WHERE grant_id = ?1",
-                [&grant_id as &dyn rusqlite::ToSql],
-            )?;
+            // Children first: emergency_requests.grant_id has no ON DELETE
+            // CASCADE, so the grant row must be deleted last. Capture the
+            // vault id first for the access-row cleanup (vault_id is
+            // globally unique since migration 0003).
+            let vault_id: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT vault_id FROM emergency_grants WHERE grant_id = ?1",
+                    [&grant_id as &dyn rusqlite::ToSql],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(vault_id) = vault_id {
+                conn.execute(
+                    "DELETE FROM emergency_vault_access WHERE vault_id = ?1",
+                    [&vault_id as &dyn rusqlite::ToSql],
+                )?;
+            }
             conn.execute(
                 "DELETE FROM emergency_requests WHERE grant_id = ?1",
                 [&grant_id as &dyn rusqlite::ToSql],
             )?;
-            conn.execute(
-                "DELETE FROM emergency_vault_access WHERE account_id IN
-                   (SELECT account_id FROM vaults WHERE vault_id IN
-                     (SELECT vault_id FROM emergency_grants WHERE grant_id = ?1))",
+            let n = conn.execute(
+                "DELETE FROM emergency_grants WHERE grant_id = ?1",
                 [&grant_id as &dyn rusqlite::ToSql],
             )?;
 
@@ -2408,6 +2421,7 @@ impl RelayStore {
     /// Releases a request whose waiting period has ended: marks it released and
     /// grants read-only vault access to the contact (R-1206: an honest relay
     /// never releases early — this is the only release path).
+    #[allow(clippy::type_complexity)]
     pub async fn release_emergency_request_if_due(
         &self,
         request_id: &[u8],
@@ -2417,7 +2431,7 @@ impl RelayStore {
         let now = now.to_string();
         self.with_conn(move |conn| {
 
-            let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, String)> = conn
+            let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = conn
                 .query_row(
                     "SELECT r.grant_id, g.account_id, g.vault_id, g.contact_id
                      FROM emergency_requests r JOIN emergency_grants g ON g.grant_id = r.grant_id
