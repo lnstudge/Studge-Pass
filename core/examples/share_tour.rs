@@ -83,15 +83,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     tree.push(&alice_leaf);
     tree.push(&bob_leaf);
     let size = tree.tree_size();
+    let demo_log_key = SigningKeyPair::from_seed([0x1D; 32]); // DEMO ONLY log key
     let sth = Sth {
         tree_size: size,
         root_hash: tree.root(),
         timestamp: Timestamp::parse("2026-12-15T00:00:00Z")?,
-        log_id: Sth::log_id_of(&studge_core::kt::KT_LOG_PUBLIC_KEY),
+        log_id: Sth::log_id_of(&demo_log_key.public_bytes()),
     };
-    let sth_sig = sth.sign(&SigningKeyPair::from_seed([0x1D; 32])); // demo log key
+    let sth_sig = sth.sign(&demo_log_key)?;
+    sth.verify_signature(&demo_log_key.public_bytes(), &sth_sig)?;
     println!("    tree size : {size}");
     println!("    STH root  : {}", hex(&sth.root_hash));
+    println!("    STH signature verifies under the demo log key: true");
     println!(
         "    inclusion proof for Alice (leaf 0): {} nodes",
         tree.inclusion_proof(0)?.len()
@@ -145,6 +148,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         key_epoch: 1,
         expires_at: Timestamp::parse("2026-12-16T00:00:00Z")?,
     };
+    assert!(!invite.is_expired(&now), "demo invite must be live at demo now");
+    println!("    invite expired at demo time: {}", invite.is_expired(&now));
     let sig = invite.sign(&alice)?;
     let link = invite.to_link(&sig)?;
     let code = InviteCode::from_bytes([0xD3; 32]);
