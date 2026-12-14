@@ -28,8 +28,8 @@ export const Members: StoryObj = {
     <MembersList
       canManage
       members={[
-        { accountId: demo.accounts[0].account_id, name: "Alice (demo)", role: "owner", keyFingerprint: demo.accounts[0].key_fingerprint, verified: true },
-        { accountId: demo.accounts[1].account_id, name: "Bob (demo)", role: "editor", keyFingerprint: demo.accounts[1].key_fingerprint },
+        { accountId: demo.accounts[0].account_id, name: "Alice (demo)", role: "owner", keyFingerprint: demo.accounts[0].fingerprint, verified: true },
+        { accountId: demo.accounts[1].account_id, name: "Bob (demo)", role: "editor", keyFingerprint: demo.accounts[1].fingerprint },
         { accountId: "ff".repeat(16), name: "<img src=x onerror=alert(1)>", role: "viewer", keyFingerprint: "ab".repeat(32) },
       ]}
       onRemove={() => undefined}
