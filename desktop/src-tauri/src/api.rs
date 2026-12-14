@@ -1072,3 +1072,476 @@ pub fn health_report(state: &AppState) -> Result<HealthView, ApiError> {
     .map_err(ApiError::from)?;
     Ok(HealthView { report, hibp })
 }
+
+// ── Phase 11: sharing (SPEC §9) ─────────────────────────────────────────────
+//
+// Client-side flows only: relay submission of these payloads is follow-up
+// issue #80 (desktop has no relay session yet). Codes and links are not
+// vault secret material (the code authenticates the invitee to the owner only,
+// §9.6); the VK itself never crosses IPC.
+
+use studge_core::account::{
+    identity_encryption_public_from_secret, identity_secrets_from_bundle,
+    identity_signing_from_bundle, kem_public_from_seed,
+};
+use studge_core::crypto::hpke::XwingRecipient;
+use studge_core::crypto::keys::{derive_xwing_seed, wrap_vault_key};
+use studge_core::kt::KtEntry;
+use studge_core::oplog::op::StoredOp;
+use studge_core::share::capability::{Capability, Role, SignedCapability};
+use studge_core::share::invite::{verify_acceptance, Acceptance, Invite, InviteCode};
+use studge_core::share::ops::{apply_membership_op, build_membership_op, build_rotation_op};
+use studge_core::share::rotate::VkShareWrap;
+use studge_core::share::safety::{safety_code, IdentityPair};
+use studge_core::share::state::MembershipView;
+
+/// `POST /v1/keys` payload: hex(CBOR entry) + hex(sig) (SPEC §9.3).
+#[derive(Serialize, Deserialize)]
+pub struct KtEntryView {
+    pub entry: String,
+    pub sig: String,
+}
+
+/// A freshly created invite (SPEC §9.6): link (channel 1) and code
+/// (channel 2) are returned separately; the UI never encodes them together.
+#[derive(Serialize, Deserialize)]
+pub struct InviteView {
+    pub link: String,
+    pub code: String,
+    pub role: String,
+    pub expires_at: String,
+}
+
+/// What the invitee builds from a link + code, plus the invite fields to show.
+#[derive(Serialize, Deserialize)]
+pub struct AcceptanceView {
+    pub acceptance: String,
+    pub owner_key_fingerprint: String,
+    pub vault_id: String,
+    pub role: String,
+    pub expires_at: String,
+}
+
+/// The owner-side verification result (SPEC §9.6): who is asking to join.
+#[derive(Serialize, Deserialize)]
+pub struct VerifiedAcceptanceView {
+    pub invitee_account_id: String,
+    pub invitee_key_fingerprint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MemberView {
+    pub account_id: String,
+    pub role: String,
+    pub key_fingerprint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ShareOverview {
+    pub key_epoch: u64,
+    pub members: Vec<MemberView>,
+}
+
+struct ShareCtx {
+    account_id: [u8; 16],
+    identity: SigningKeyPair,
+    kem_seed: Zeroizing<[u8; 64]>,
+    enc_secret: Zeroizing<[u8; 32]>,
+}
+
+impl ShareCtx {
+    fn identity_pair(&self) -> Result<IdentityPair, ApiError> {
+        let xwing_seed =
+            derive_xwing_seed(&self.kem_seed, &self.account_id).map_err(|_| ApiError::Internal)?;
+        Ok(IdentityPair {
+            account_id: self.account_id,
+            ed25519: self.identity.public_bytes(),
+            x25519: identity_encryption_public_from_secret(&self.enc_secret),
+            mlkem768: kem_public_from_seed(&self.kem_seed).map_err(|_| ApiError::Internal)?,
+            xwing: XwingRecipient::from_seed(*xwing_seed)
+                .public_bytes()
+                .map_err(|_| ApiError::Internal)?,
+        })
+    }
+}
+
+fn with_share<R>(
+    state: &AppState,
+    f: impl FnOnce(&Session, &mut SqliteStore, &ShareCtx) -> Result<R, ApiError>,
+) -> Result<R, ApiError> {
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    let mut store =
+        SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let account_id: [u8; 16] = hex_decode(&session.account_id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let bundle = store
+        .get_bundle(&account_id)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let ak = AccountKey::from_bytes(session.account_key_bytes());
+    let identity = identity_signing_from_bundle(&ak, &bundle)?;
+    let (kem_seed, enc_secret) = identity_secrets_from_bundle(&ak, &bundle)?;
+    let ctx = ShareCtx {
+        account_id,
+        identity,
+        kem_seed,
+        enc_secret,
+    };
+    f(session, &mut store, &ctx)
+}
+
+/// The current membership view, rebuilt from the signed ops (D-1102).
+fn load_membership_view(
+    session: &Session,
+    store: &SqliteStore,
+    ctx: &ShareCtx,
+) -> Result<MembershipView, ApiError> {
+    let owner_fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let mut view = MembershipView::genesis(session.vault_id, ctx.account_id, owner_fp, &now);
+    let mut ops: Vec<StoredOp> = store
+        .list_ops(&session.vault_id)
+        .map_err(|_| ApiError::Internal)?;
+    ops.sort_by_key(|op| op.op().lamport());
+    for op in &ops {
+        if op.op().kind() == OpKind::Membership {
+            apply_membership_op(&mut view, op, &session.vk, &ctx.identity.public_bytes())?;
+        }
+    }
+    Ok(view)
+}
+
+fn overview(view: &MembershipView) -> ShareOverview {
+    ShareOverview {
+        key_epoch: view.key_epoch(),
+        members: view
+            .members()
+            .iter()
+            .map(|(account, entry)| MemberView {
+                account_id: hex(account),
+                role: entry.role.as_str().to_string(),
+                key_fingerprint: hex(&entry.key_fingerprint),
+            })
+            .collect(),
+    }
+}
+
+/// `share_kt_entry`: the signed KT entry payload for the relay (SPEC §9.3).
+pub fn share_kt_entry(state: &AppState) -> Result<KtEntryView, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let pair = ctx.identity_pair()?;
+        let entry = KtEntry {
+            account_id: pair.account_id,
+            ed25519: pair.ed25519,
+            x25519: pair.x25519,
+            mlkem768: pair.mlkem768,
+            xwing: pair.xwing,
+            epoch: 1,
+        };
+        let sig = entry.sign(&ctx.identity)?;
+        Ok(KtEntryView {
+            entry: hex(&entry.to_cbor()?),
+            sig: hex(&sig),
+        })
+    })
+}
+
+/// `share_invite_create`: link + code for a new invite (SPEC §9.6).
+pub fn share_invite_create(state: &AppState, role: String) -> Result<InviteView, ApiError> {
+    let role = Role::parse(&role)?;
+    with_share(state, |session, _store, ctx| {
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let (invite, sig) = Invite::create(
+            &ctx.identity,
+            ctx.account_id,
+            session.vault_id,
+            role,
+            1,
+            &now,
+        )?;
+        let link = invite.to_link(&sig)?;
+        let code = InviteCode::generate()?;
+        Ok(InviteView {
+            link,
+            code: code.to_display(),
+            role: role.as_str().to_string(),
+            expires_at: invite.expires_at.as_str().to_string(),
+        })
+    })
+}
+
+/// `share_build_acceptance`: the invitee builds the acceptance payload from a
+/// link + code. The code never leaves this device for the relay (§9.6).
+pub fn share_build_acceptance(
+    state: &AppState,
+    link: String,
+    code: String,
+) -> Result<AcceptanceView, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let (invite, _sig) = Invite::from_link(&link)?;
+        let code = InviteCode::from_display(&code)?;
+        let acc = Acceptance::create(
+            &invite.invite_id,
+            &code,
+            ctx.account_id,
+            KtEntry::key_fingerprint(&ctx.identity.public_bytes()),
+        )?;
+        Ok(AcceptanceView {
+            acceptance: hex(&acc.to_cbor()?),
+            owner_key_fingerprint: hex(&invite.owner_key_fingerprint),
+            vault_id: hex(&invite.vault_id),
+            role: invite.role.as_str().to_string(),
+            expires_at: invite.expires_at.as_str().to_string(),
+        })
+    })
+}
+
+/// `share_verify_acceptance`: the owner checks the MAC (constant time) and sees
+/// who is asking. Never auto-accepts; the UI requires the safety code first.
+pub fn share_verify_acceptance(
+    state: &AppState,
+    link: String,
+    code: String,
+    acceptance_hex: String,
+) -> Result<VerifiedAcceptanceView, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let (invite, sig) = Invite::from_link(&link)?;
+        invite.verify(&ctx.identity.public_bytes(), &sig)?;
+        let code = InviteCode::from_display(&code)?;
+        let acc_bytes = hex_decode(&acceptance_hex)?;
+        let acc = Acceptance::from_cbor(&acc_bytes)?;
+        verify_acceptance(&acc, &code)?;
+        Ok(VerifiedAcceptanceView {
+            invitee_account_id: hex(&acc.invitee_account_id),
+            invitee_key_fingerprint: hex(&acc.invitee_key_fingerprint),
+        })
+    })
+}
+
+/// `share_safety_code`: the 60-digit code against another account's KT entry
+/// (hex CBOR), for in-person verification (SPEC §9.4).
+pub fn share_safety_code(state: &AppState, other_entry_hex: String) -> Result<String, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let other_bytes = hex_decode(&other_entry_hex)?;
+        let other = KtEntry::from_cbor(&other_bytes)?;
+        let other_pair = IdentityPair {
+            account_id: other.account_id,
+            ed25519: other.ed25519,
+            x25519: other.x25519,
+            mlkem768: other.mlkem768,
+            xwing: other.xwing,
+        };
+        safety_code(&ctx.identity_pair()?, &other_pair).map_err(ApiError::from)
+    })
+}
+
+/// `share_overview`: current members and key epoch.
+pub fn share_overview(state: &AppState) -> Result<ShareOverview, ApiError> {
+    with_share(state, |session, store, ctx| {
+        let view = load_membership_view(session, store, ctx)?;
+        Ok(overview(&view))
+    })
+}
+
+/// `share_add_member`: owner-signed membership op at the next epoch (SPEC §9.1).
+/// `member_fingerprint_hex` is the invitee's KT key fingerprint.
+pub fn share_add_member(
+    state: &AppState,
+    member_hex: String,
+    role: String,
+    member_fingerprint_hex: String,
+) -> Result<ShareOverview, ApiError> {
+    let member_id: [u8; 16] = hex_decode(&member_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let role = Role::parse(&role)?;
+    if role == Role::Owner {
+        return Err(ApiError::Internal);
+    }
+    let fp_bytes = hex_decode(&member_fingerprint_hex)?;
+    let fp: [u8; 32] = fp_bytes.try_into().map_err(|_| ApiError::Internal)?;
+    with_share(state, |session, store, ctx| {
+        let mut view = load_membership_view(session, store, ctx)?;
+        if view.member(&member_id).is_some() {
+            return Err(ApiError::Internal);
+        }
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let new_epoch = view.key_epoch() + 1;
+        let mut caps: Vec<SignedCapability> = view
+            .members()
+            .iter()
+            .map(|(account, entry)| {
+                let c = Capability {
+                    vault_id: session.vault_id,
+                    member_account_id: *account,
+                    member_key_fingerprint: entry.key_fingerprint,
+                    role: entry.role,
+                    key_epoch: new_epoch,
+                    issued_at: now.clone(),
+                };
+                let signature = c.sign(&ctx.identity)?;
+                Ok(SignedCapability {
+                    capability: c,
+                    signature,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let c = Capability {
+            vault_id: session.vault_id,
+            member_account_id: member_id,
+            member_key_fingerprint: fp,
+            role,
+            key_epoch: new_epoch,
+            issued_at: now.clone(),
+        };
+        let signature = c.sign(&ctx.identity)?;
+        caps.push(SignedCapability {
+            capability: c,
+            signature,
+        });
+        let heads_lamport = dag_heads_and_lamport(store, session, ctx)?;
+        let op_id: [u8; 16] =
+            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+        let op = build_membership_op(
+            session.vault_id,
+            op_id,
+            heads_lamport.0,
+            heads_lamport.1 + 1,
+            session.device_id,
+            &now,
+            &session.vk,
+            caps,
+            new_epoch,
+            &session.device_key(),
+        )?;
+        store.put_op(&op).map_err(|_| ApiError::Internal)?;
+        // Apply the op we just built so the returned overview is current.
+        apply_membership_op(&mut view, &op, &session.vk, &ctx.identity.public_bytes())?;
+        Ok(overview(&view))
+    })
+}
+
+/// `share_remove_member`: membership op without the member + key_rotation op
+/// wrapping the new VK to each remaining member (SPEC §9.5). `wraps` are
+/// `MEMBER_HEX=XWING_PUBKEY_HEX` for every remaining member (from their KT
+/// entries). The removed member cannot read ops sealed after this (R-0105:
+/// they keep what they already had).
+pub fn share_remove_member(
+    state: &AppState,
+    member_hex: String,
+    wraps: Vec<String>,
+) -> Result<ShareOverview, ApiError> {
+    let member_id: [u8; 16] = hex_decode(&member_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    with_share(state, |session, store, ctx| {
+        let mut view = load_membership_view(session, store, ctx)?;
+        if view.member(&member_id).is_none() || member_id == ctx.account_id {
+            return Err(ApiError::Internal);
+        }
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let new_epoch = view.key_epoch() + 1;
+        let new_vk = VaultKey::generate().map_err(|_| ApiError::Internal)?;
+        let mut wrap_list = Vec::new();
+        for spec in &wraps {
+            let (m, pk) = spec.split_once('=').ok_or(ApiError::Internal)?;
+            let mid: [u8; 16] = hex_decode(m)?.try_into().map_err(|_| ApiError::Internal)?;
+            let pk_bytes = hex_decode(pk)?;
+            let entry = view.member(&mid).ok_or(ApiError::Internal)?;
+            let wrap = VkShareWrap::wrap(
+                &session.vault_id,
+                mid,
+                entry.key_fingerprint,
+                &pk_bytes,
+                new_epoch,
+                &new_vk,
+            )?;
+            wrap_list.push(wrap);
+        }
+        let caps: Vec<SignedCapability> = view
+            .members()
+            .iter()
+            .filter(|(account, _)| **account != member_id)
+            .map(|(account, entry)| {
+                let c = Capability {
+                    vault_id: session.vault_id,
+                    member_account_id: *account,
+                    member_key_fingerprint: entry.key_fingerprint,
+                    role: entry.role,
+                    key_epoch: new_epoch,
+                    issued_at: now.clone(),
+                };
+                let signature = c.sign(&ctx.identity)?;
+                Ok(SignedCapability {
+                    capability: c,
+                    signature,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let (heads, lamport) = dag_heads_and_lamport(store, session, ctx)?;
+        let op_id: [u8; 16] =
+            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+        let mop = build_membership_op(
+            session.vault_id,
+            op_id,
+            heads.clone(),
+            lamport + 1,
+            session.device_id,
+            &now,
+            &session.vk,
+            caps,
+            new_epoch,
+            &session.device_key(),
+        )?;
+        store.put_op(&mop).map_err(|_| ApiError::Internal)?;
+        let op_id2: [u8; 16] =
+            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+        let rop = build_rotation_op(
+            session.vault_id,
+            op_id2,
+            heads,
+            lamport + 2,
+            session.device_id,
+            &now,
+            &session.vk,
+            new_epoch,
+            wrap_list,
+            &session.device_key(),
+        )?;
+        store.put_op(&rop).map_err(|_| ApiError::Internal)?;
+        // Persist the new VK for the owner (the removed member has no wrap).
+        let ak = AccountKey::from_bytes(session.account_key_bytes());
+        let env =
+            wrap_vault_key(&ak, &session.vault_id, &new_vk).map_err(|_| ApiError::Internal)?;
+        store
+            .put_vault_key(&session.vault_id, &env)
+            .map_err(|_| ApiError::Internal)?;
+        // Apply the membership op so the returned overview drops the member.
+        apply_membership_op(&mut view, &mop, &session.vk, &ctx.identity.public_bytes())?;
+        Ok(overview(&view))
+    })
+}
+
+/// Current DAG heads and lamport max over the vault's ops.
+fn dag_heads_and_lamport(
+    store: &SqliteStore,
+    session: &Session,
+    ctx: &ShareCtx,
+) -> Result<(Vec<studge_core::oplog::op::OpHash>, u64), ApiError> {
+    let mut dag = Dag::new(session.vault_id);
+    let ak = AccountKey::from_bytes(session.account_key_bytes());
+    let bundle = store
+        .get_bundle(&ctx.account_id)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let devices = studge_core::account::device_registry_from_bundle(&ak, &bundle)?;
+    for op in store
+        .list_ops(&session.vault_id)
+        .map_err(|_| ApiError::Internal)?
+    {
+        let _ = dag.add(op, &devices);
+    }
+    Ok((dag.heads(), dag.lamport_max()))
+}

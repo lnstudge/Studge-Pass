@@ -8,8 +8,9 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::api::{
-    self, ApiError, AppState, HealthView, ImportReportView, ItemInput, ItemSummary, ItemView,
-    KindView, Settings, Status,
+    self, AcceptanceView, ApiError, AppState, HealthView, ImportReportView, InviteView, ItemInput,
+    ItemSummary, ItemView, KindView, KtEntryView, Settings, ShareOverview, Status,
+    VerifiedAcceptanceView,
 };
 use crate::api::{DeviceView, InitInfo};
 
@@ -154,4 +155,72 @@ pub async fn set_settings(
 #[tauri::command]
 pub async fn health_report(state: State<'_, AppState>) -> Result<HealthView, String> {
     api::health_report(&state).map_err(map_err)
+}
+
+// ── Phase 11: sharing (SPEC §9). Client-side flows; relay submission is
+// follow-up issue #80. Codes/links cross IPC as plain strings (they are not
+// vault secrets); the VK never does.
+
+#[tauri::command]
+pub async fn share_kt_entry(state: State<'_, AppState>) -> Result<KtEntryView, String> {
+    api::share_kt_entry(&state).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_invite_create(
+    state: State<'_, AppState>,
+    role: String,
+) -> Result<InviteView, String> {
+    api::share_invite_create(&state, role).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_build_acceptance(
+    state: State<'_, AppState>,
+    link: String,
+    code: String,
+) -> Result<AcceptanceView, String> {
+    api::share_build_acceptance(&state, link, code).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_verify_acceptance(
+    state: State<'_, AppState>,
+    link: String,
+    code: String,
+    acceptance_hex: String,
+) -> Result<VerifiedAcceptanceView, String> {
+    api::share_verify_acceptance(&state, link, code, acceptance_hex).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_safety_code(
+    state: State<'_, AppState>,
+    other_entry_hex: String,
+) -> Result<String, String> {
+    api::share_safety_code(&state, other_entry_hex).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_overview(state: State<'_, AppState>) -> Result<ShareOverview, String> {
+    api::share_overview(&state).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_add_member(
+    state: State<'_, AppState>,
+    member_hex: String,
+    role: String,
+    member_fingerprint_hex: String,
+) -> Result<ShareOverview, String> {
+    api::share_add_member(&state, member_hex, role, member_fingerprint_hex).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn share_remove_member(
+    state: State<'_, AppState>,
+    member_hex: String,
+    wraps: Vec<String>,
+) -> Result<ShareOverview, String> {
+    api::share_remove_member(&state, member_hex, wraps).map_err(map_err)
 }

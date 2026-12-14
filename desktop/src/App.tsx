@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Banner, Button, IconButton } from "@studge/design";
 import logoUrl from "@studge/design/brand/logo.svg";
-import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck } from "lucide-react";
+import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users } from "lucide-react";
 import * as api from "./lib/api";
 import { filterItems, initialState, reducer } from "./lib/state";
 import { initI18n, setLanguage } from "./i18n";
@@ -16,6 +16,7 @@ import { Import } from "./screens/Import";
 import { Devices } from "./screens/Devices";
 import { Settings } from "./screens/Settings";
 import { Health } from "./screens/Health";
+import { Share } from "./screens/Share";
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
@@ -147,6 +148,15 @@ export default function App() {
     }
   };
 
+  const openShare = async () => {
+    try {
+      dispatch({ type: "shareOverview", overview: await api.shareOverview() });
+      dispatch({ type: "navigate", screen: "share" });
+    } catch (e) {
+      dispatch({ type: "error", message: String(e) });
+    }
+  };
+
   const openDevices = async () => {
     try {
       dispatch({ type: "devices", devices: await api.listDevices() });
@@ -193,6 +203,9 @@ export default function App() {
       </Button>
       <Button size="sm" variant={state.screen === "devices" ? "primary" : "ghost"} onClick={openDevices}>
         <MonitorSmartphone size={16} aria-hidden="true" /> {t("nav.devices")}
+      </Button>
+      <Button size="sm" variant={state.screen === "share" ? "primary" : "ghost"} onClick={() => void openShare()}>
+        <Users size={16} aria-hidden="true" /> {t("nav.share")}
       </Button>
       <Button size="sm" variant={state.screen === "health" ? "primary" : "ghost"} onClick={openHealth}>
         <ShieldCheck size={16} aria-hidden="true" /> {t("nav.health")}
@@ -290,6 +303,13 @@ export default function App() {
       )}
       {state.screen === "devices" && <Devices devices={state.devices} />}
       {state.screen === "settings" && <Settings settings={state.settings} onSave={(s) => void saveSettings(s)} />}
+      {state.screen === "share" && state.shareOverview && (
+        <Share
+          overview={state.shareOverview}
+          onChanged={(o) => dispatch({ type: "shareOverview", overview: o })}
+          onError={(message) => dispatch({ type: "error", message })}
+        />
+      )}
       {state.screen === "health" && (
         <Health
           view={state.health}

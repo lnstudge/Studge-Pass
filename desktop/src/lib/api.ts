@@ -124,6 +124,92 @@ export async function healthReport(): Promise<HealthView> {
   return invoke<HealthView>("health_report");
 }
 
+// ── Phase 11: sharing (SPEC §9). Client-side flows; relay submission is #80.
+
+export interface KtEntryView {
+  entry: string;
+  sig: string;
+}
+
+export interface InviteView {
+  link: string;
+  code: string;
+  role: string;
+  expires_at: string;
+}
+
+export interface AcceptanceView {
+  acceptance: string;
+  owner_key_fingerprint: string;
+  vault_id: string;
+  role: string;
+  expires_at: string;
+}
+
+export interface VerifiedAcceptanceView {
+  invitee_account_id: string;
+  invitee_key_fingerprint: string;
+}
+
+export interface MemberView {
+  account_id: string;
+  role: string;
+  key_fingerprint: string;
+}
+
+export interface ShareOverview {
+  key_epoch: number;
+  members: MemberView[];
+}
+
+export async function shareKtEntry(): Promise<KtEntryView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<KtEntryView>("share_kt_entry");
+}
+
+export async function shareInviteCreate(role: string): Promise<InviteView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<InviteView>("share_invite_create", { role });
+}
+
+export async function shareBuildAcceptance(link: string, code: string): Promise<AcceptanceView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<AcceptanceView>("share_build_acceptance", { link, code });
+}
+
+export async function shareVerifyAcceptance(
+  link: string,
+  code: string,
+  acceptanceHex: string,
+): Promise<VerifiedAcceptanceView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<VerifiedAcceptanceView>("share_verify_acceptance", { link, code, acceptanceHex });
+}
+
+export async function shareSafetyCode(otherEntryHex: string): Promise<string> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<string>("share_safety_code", { otherEntryHex });
+}
+
+export async function shareOverview(): Promise<ShareOverview> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ShareOverview>("share_overview");
+}
+
+export async function shareAddMember(
+  memberHex: string,
+  role: string,
+  memberFingerprintHex: string,
+): Promise<ShareOverview> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ShareOverview>("share_add_member", { memberHex, role, memberFingerprintHex });
+}
+
+export async function shareRemoveMember(memberHex: string, wraps: string[]): Promise<ShareOverview> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<ShareOverview>("share_remove_member", { memberHex, wraps });
+}
+
 const isTauri = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
