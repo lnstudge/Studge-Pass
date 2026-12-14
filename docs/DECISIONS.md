@@ -1047,3 +1047,112 @@ with the approved SPEC; the founder approves them by merging PR #47.
   typing 52 base32 chars is a phishing/error hazard.
 - **Affects:** `design/package.json`, `pnpm-lock.yaml`. **Status:** Approved by
   founder (Phase 11b plan, 2026-12-15).
+
+## D-1201 — Recovery sharing primitive stays replicated 2-of-3 XOR (Phase 12)
+
+- **Decision:** keep D-0115. The phase-12 brief suggested Shamir via
+  `vsss-rs`; that suggestion is **superseded by D-0115**. `S`, the pads and the
+  shares live in `Zeroizing` buffers; XOR and comparisons are constant-time
+  where they touch secrets.
+- **Options considered:** `sharks`; `vsss-rs`; replicated XOR (chosen, D-0115).
+- **Why:** information-theoretically 2-of-3, zero new crates, fully specified
+  in SPEC §10.2 with patterned KATs.
+- **Affects:** SPEC §10.2, `core/src/recovery/`. **Status:** Approved by founder (Phase 12 plan).
+
+## D-1202 — Recovery shares, approvals and emergency grants use X-Wing `v1-xw-d06` (Phase 12)
+
+- **Decision:** extend D-1101 from share-wraps to all Phase 12 sealing: guardian
+  shares (§10.2), guardian approvals re-sealed to the request key (§10.8) and
+  emergency grants (§10.4) use HPKE base mode with the X-Wing hybrid KEM, suite
+  id `v1-xw-d06`, `info`/AAD bound to `{suite, account_id, guardian_id or
+  contact_id, key fingerprint, share_index, recovery_epoch / vault_id,
+  key_epoch, grant_id, record_type}`. Every guardian/contact public key is
+  resolved through KT (§9.3) and any proof failure is a hard error.
+- **Why:** SPEC §10.2's X25519 was written before D-1101 moved share-wraps to
+  X-Wing; one sealing suite for all cross-account wraps in v1. The account
+  identity encryption key stays X25519; X-Wing keys come from the KT entry.
+- **Affects:** SPEC §10.2/§10.4/§10.8, `core/src/recovery/`, `core/src/emergency/`.
+  **Status:** Approved by founder (Phase 12 plan).
+
+## D-1203 — Recovery confirmation code: 10 digits, local-only, never auto-approve (Phase 12)
+
+- **Decision:** the defense against a relay-forged recovery request (or a swapped
+  `request_pubkey`) is a 10-digit code derived as
+  `BE_uint64(BLAKE3-XOF("studge/v1/recovery-confirm" || canonical_cbor(request))[0..8]) mod 10^10`,
+  rendered zero-padded. The owner reads it to each guardian out of band; the
+  guardian's client refuses to approve until the guardian has typed the matching
+  code (constant-time compare). The code is computed locally on both sides and
+  is never sent to the relay. 10 digits ≈ 2^33.2 is enough for a one-shot
+  binding: each request is displayed once and approved at most once per
+  guardian.
+- **Options considered:** 6 digits (too weak for a displayed-once code);
+  sending the code to the relay for verification (rejected: the relay must never
+  see it); PAKE (rejected for invites in D-1107, same reasoning).
+- **Affects:** SPEC §10.7, `core/src/recovery/`, THREAT_MODEL R-1201.
+  **Status:** Approved by founder (Phase 12 plan).
+
+## D-1204 — The Secret Key rotates at a completed recovery (Phase 12)
+
+- **Decision:** SPEC §4.2's "never changed for the life of the account" gains one
+  exception: at a **completed** recovery (§10.9) the client generates a new
+  Secret Key and prints a new kit. §4.2 and §4.12 say “never changes except at a
+  completed recovery”. The AK does not depend on the Secret Key (it enters only
+  the MUK KDF, §4.3), so this is safe, and the old kit is presumed lost or
+  compromised — which is why recovery happened.
+- **Options considered:** keeping the old Secret Key (rejected: the brief said
+  new, and a stolen kit would then stay valid forever).
+- **Affects:** SPEC §4.2/§4.12/§10.9, `core/src/recovery/`. **Status:** Approved
+  by founder (Phase 12 plan).
+
+## D-1205 — Emergency access is vault-scoped pre-wrapped grants, not the account key (Phase 12)
+
+- **Decision:** the owner picks vaults; the client pre-wraps each chosen vault's
+  current VK to the contact's X-Wing key (suite `v1-xw-d06`, `emergency-grant`,
+  info bound to `{account_id, contact_id, vault_id, key_epoch, grant_id}`),
+  owner-signed. The contact never gets identity keys, other vaults or signing
+  ability. The relay time-locks release (waiting period 1–30 days in the signed
+  grant) via an `emergency` role in the access table (migration 0005). VK
+  rotation re-wraps all active grants for that vault; revoking a contact deletes
+  their grants and offers a VK rotation if a request was ever open. Residual
+  accepted: a relay colluding with the contact can release early (R-1206); no
+  drand-style beacon in v1.
+- **Options considered:** wrapping the whole AK (rejected: hands over the
+  identity signing key → impersonation).
+- **Affects:** SPEC §10.4, `core/src/emergency/`, relay migration 0005.
+  **Status:** Approved by founder (Phase 12 plan).
+
+## D-1206 — Owner-signed recovery policy; relay stores but cannot change it (Phase 12)
+
+- **Decision:** guardian set, `recovery_epoch`, cancellation window and the
+  `k_rec` envelope pointer live in an owner-signed CBOR policy (§10.6) signed
+  with domain `studge/v1/recovery-policy`; the relay verifies the signature
+  against the account record. Guardian changes bump `recovery_epoch` by exactly
+  1, generate a new `S`/envelope/shares and delete the old shares; clients refuse
+  a lower epoch. Residual recorded: the AK is not rotated on guardian change, so
+  two **old** guardians plus a relay-kept old envelope could still recover
+  (R-1203); §10.9 re-arms after every completed recovery.
+- **Affects:** SPEC §10.6, relay migration 0005, `core/src/recovery/`.
+  **Status:** Approved by founder (Phase 12 plan).
+
+## D-1207 — Recovery kit is an explicit, self-contained HTML file; `studge init` no longer writes `recovery-kit.txt` (Phase 12)
+
+- **Decision:** the kit is generated locally as one self-contained HTML file
+  (inline CSS, strict CSP meta, QR of the kit payload via the approved
+  `qrcode@1.5.4` in desktop/extension/preview, no QR in the CLI — no new Rust
+  crate), saved only to a user-picked path with a cloud-synced-folder warning.
+  `studge init` stops writing `recovery-kit.txt` into the app home and instead
+  prints a reminder to run `studge recovery kit --out <path>`. “PDF” = OS
+  print-to-PDF of that page.
+- **Why:** silently writing a plaintext Secret Key file into the app home was a
+  risk (found in Phase 12 planning).
+- **Affects:** SPEC §10.1, `cli/src/commands/init.rs`, `cli/src/commands/recovery.rs`,
+  desktop onboarding. **Status:** Approved by founder (Phase 12 plan).
+
+## D-1208 — Lockout guard lives in core (Phase 12)
+
+- **Decision:** `core::recovery::lockout_guard` computes the account's “ways to
+  unlock” (keystore device, confirmed printed kit, armed guardian set, active
+  emergency grants) and flags accounts with only one; used by the health
+  dashboard (§8) and the desktop home screen.
+- **Affects:** SPEC §10.10, `core/src/recovery/`, desktop, extension banner.
+  **Status:** Approved by founder (Phase 12 plan).
