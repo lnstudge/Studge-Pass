@@ -1063,3 +1063,26 @@ h3 {
 .oplog-dot.oplog-dot-head {
   background: var(--accent);
 }
+
+/* Phase 11 demo section */
+.demo-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0; }
+@media (max-width: 560px) { .demo-pair { grid-template-columns: 1fr; } }
+.demo-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.demo-h { margin: 0; font-size: 15px; }
+.demo-code { font-family: var(--font-mono); font-size: 15px; letter-spacing: 0.03em; word-break: break-all; margin: 4px 0; }
+.demo-code--small { font-size: 12px; }
+.demo-codes { margin: 8px 0; }
+.demo-kt { margin: 8px 0; }
+.demo-kt-entry { border-top: 1px dashed var(--border); padding: 8px 0; }
+.demo-kt-proof { margin: 4px 0 0; padding-left: 20px; font-family: var(--font-mono); font-size: 11px; color: var(--ink-3); }
+.demo-kt-leaf { font-weight: 700; color: var(--accent); }
+.demo-qr { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.demo-qr-bg { fill: var(--surface); }
+.demo-qr-fg { fill: var(--ink); }
+.demo-qr-row { margin-top: 8px; }
+.demo-invite { margin: 8px 0; }
+.mono { font-family: var(--font-mono); }
+.small { font-size: 12px; }
+.muted { color: var(--ink-3); }
+.warn { color: var(--warn, #9a6a00); }
+

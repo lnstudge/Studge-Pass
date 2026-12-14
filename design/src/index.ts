@@ -29,3 +29,14 @@ export type { VaultListRowProps } from "./components/VaultListRow";
 export { ScoreRing, ProgressBar } from "./components/ScoreRing";
 export { HealthDashboard } from "./components/HealthDashboard";
 export type { HealthDashboardProps, HealthReportView, HealthItemView, HealthActionView, HealthRootView } from "./components/HealthDashboard";
+export { QrCode } from "./components/QrCode";
+export type { QrCodeProps } from "./components/QrCode";
+export { SafetyCodePanel, InviteCard, MembersList, KtLogViewer } from "./components/Sharing";
+export type {
+  SafetyCodePanelProps,
+  InviteCardProps,
+  MembersListProps,
+  MemberView,
+  KtLogViewerProps,
+  KtLogEntryView,
+} from "./components/Sharing";

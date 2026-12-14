@@ -33,6 +33,14 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             commands::health_report,
+            commands::share_kt_entry,
+            commands::share_invite_create,
+            commands::share_build_acceptance,
+            commands::share_verify_acceptance,
+            commands::share_safety_code,
+            commands::share_overview,
+            commands::share_add_member,
+            commands::share_remove_member,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

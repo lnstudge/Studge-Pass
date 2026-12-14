@@ -1029,3 +1029,21 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Why:** families get a sane starting vault with guidance, offline.
 - **Affects:** `core/src/vault/templates.rs`, desktop/extension UI (Part B),
   SPEC §9.7. **Status:** Approved by founder (Phase 11 plan).
+
+## D-1109 — `qrcode` npm package for invite-code/safety-code QRs (Phase 11b)
+
+- **Decision:** pin `qrcode@1.5.4` (MIT, no install scripts) as a dependency of
+  `@studge/design`, with `@types/qrcode@1.5.3` (dev). It renders QR codes as SVG
+  strings (`toString(text, { type: "svg" })`), so it works in the desktop webview,
+  the extension popup and the preview page with no canvas dependency.
+- **Options considered:** hand-rolled QR encoder (rejected: error-prone, and QR
+  is exactly the kind of code not to hand-roll); canvas-based libs (rejected:
+  no canvas in the extension popup CSP); server-side QR (rejected: the code is
+  secret-adjacent and must never leave the device).
+- **Rule kept:** a QR never encodes the invite link and the code together —
+  they travel by different channels (SPEC §9.6). The UI renders a QR for the
+  code only, and tells the user to send the code by a different app than the link.
+- **Why:** invites and safety-code comparison need scannable codes on phones;
+  typing 52 base32 chars is a phishing/error hazard.
+- **Affects:** `design/package.json`, `pnpm-lock.yaml`. **Status:** Approved by
+  founder (Phase 11b plan, 2026-12-15).
