@@ -1047,6 +1047,60 @@ Applied in response to founder review of PR #54:
   before release (same pattern as the sites dataset key, D-1002).
 - R-1110 (withheld ops/entries) stays Accepted: detectable, never silent.
 
+## Phase 11b — sharing UI: invites, safety codes, KT viewer (branch phase-11b-sharing-ui)
+
+- **Status:** local commits on top of `e33c1dd` (Phase 11a merged), not pushed
+- **Scope (Part B = UI per docs/planning/prompts/11-sharing.md):** desktop
+  Share screen + 8 new Tauri commands, extension popup Share panel + worker
+  messages, @studge/design sharing components (QrCode, InviteCard,
+  SafetyCodePanel, MembersList, KtLogViewer), preview demo section, en/hi
+  i18n. DECISIONS D-1109 (qrcode@1.5.4 pinned, code-only QR rule).
+  THREAT_MODEL R-1113..R-1121 + Phase 11b self-attack review (12 attacks).
+
+### What changed
+
+- **Design system:** `design/src/components/QrCode.tsx` renders the module
+  matrix as SVG rects only (no script/foreignObject); `Sharing.tsx` =
+  InviteCard (code-only QR + two-channel banner: link and code travel by
+  different apps), SafetyCodePanel (side-by-side compare, match chip),
+  MembersList, KtLogViewer; stories + 11 vitest incl. XSS payloads, a
+  qrcode-import spy proving the QR encodes the code and never the link, and
+  a fake-timer test for the 30 s clipboard auto-clear on copied codes.
+- **Desktop:** `share_kt_entry`, `share_invite_create`, `share_build_acceptance`,
+  `share_verify_acceptance`, `share_safety_code`, `share_overview`,
+  `share_add_member`, `share_remove_member` commands; Share screen with a
+  blocking warning until the safety code is confirmed (accept never
+  auto-accepts); `desktop/isolation/isolation.js` allowlist 19 -> 27 — found
+  missing in this phase and locked by `desktop/tests/isolation.test.ts`,
+  which parses `lib.rs` and `isolation.js` and asserts the sets are equal;
+  13 share-XSS vitest + 3 isolation vitest; en/hi i18n `share.*` keys.
+- **Extension:** 5 share messages in the worker calling the wasm exports,
+  popup Share panel (invite shows link and code separately with the
+  different-app warning; accept disabled until the safety-code checkbox);
+  `StatusView.vault_id` added to core-wasm; wasm bindings regenerated
+  (`share_*`/`kt_verify_*` exports); 2 share-panel vitest.
+- **Preview:** `tools/preview/src/share-demo.ts` renders
+  `docs/preview/demo-phase-11.json` (two DEMO ONLY accounts, safety codes
+  side by side, KT log with highlighted proof leaf, invite card with
+  code-only QR) using textContent-only helpers; links follow-up issue #80.
+- **Demo:** `cargo run -p studge-core --example share_tour` prints the whole
+  sharing flow with FAKE deterministic data (DEMO ONLY).
+
+### Tests
+
+- design 11 sharing tests, desktop 13 share-XSS + 3 isolation, extension 2
+  share-panel; full workspace suites green (see docs/preview/status.json).
+
+### Known gaps / follow-ups
+
+- Relay submission of invites/KT entries from desktop and extension is
+  follow-up **issue #80**; the CLI already does the full relay round-trip.
+  The UIs produce/consume payloads locally.
+- KT log key: `KT_LOG_PUBLIC_KEY` is still the marked DEVELOPMENT key —
+  see the pre-release checklist below (same pattern as the sites key).
+- The FAMILY_CARETAKER template is compiled-in core data surfaced through
+  the existing `templates` command; no extra UI was invented for it.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
