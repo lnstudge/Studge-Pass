@@ -1,87 +1,111 @@
 {
  "phase": {
   "id": 11,
-  "name": "Sharing: protocol, capabilities, key transparency, invites (SPEC §9, Part A)",
-  "branch": "phase-11a-sharing-protocol",
+  "name": "Sharing UI: invites with code+QR, safety codes, KT viewer (SPEC §9, Part B)",
+  "branch": "phase-11b-sharing-ui",
   "pr_url": null
  },
  "steps": [
   {
    "n": 1,
-   "title": "SPEC §9 rewrite + D-1101..D-1108 + R-1101..R-1112 (approved with founder amendments: MAC invites, exact safety-code encoding, STH rollback refusal, x-wing draft-06 binding)",
+   "title": "qrcode@1.5.4 pinned in @studge/design + preview (D-1109); pnpm audit 0",
    "state": "done",
-   "summary": "docs/SPEC.md §9 + KAT; docs/DECISIONS.md; docs/THREAT_MODEL.md risk rows",
-   "commit_sha": "edd0419"
+   "summary": "design/package.json, pnpm-lock.yaml; D-1109 records the code-only QR rule",
+   "commit_sha": "0905dd8"
   },
   {
    "n": 2,
-   "title": "core: kt.rs (Merkle/STH/pinned), share/{capability,state,ops,rotate,safety,invite}, X-Wing wraps v1-xw-d06 + draft KAT",
+   "title": "share_tour demo example + docs/preview/demo-phase-11.json (DEMO ONLY, deterministic)",
    "state": "done",
-   "summary": "core lib tests 317 green incl. KATs; x-wing 0.1.1 via hpke 0.15.1 mlkem feature; deny/audit = baseline",
-   "commit_sha": "edd0419"
+   "summary": "core/examples/share_tour.rs: 2 fake accounts, KT log + STH + proofs, symmetric safety codes, fixed invite",
+   "commit_sha": "d51ea9d"
   },
   {
    "n": 3,
-   "title": "relay: migration 0004, KT/invite/member routes, member-aware vault routes, log key from KT_LOG_KEY_PATH",
+   "title": "@studge/design sharing components: QrCode (rects only), InviteCard (code-only QR + two-channel warning), SafetyCodePanel, MembersList, KtLogViewer",
    "state": "done",
-   "summary": "relay tests: 16 integration + 5 sharing HTTP tests green; fixed hex_bytes_max for variable-length CBOR and member-aware require_vault via vault_access",
-   "commit_sha": null
+   "summary": "11 vitest incl. XSS + QR-encodes-code-only + 30s clipboard auto-clear; storybook build green",
+   "commit_sha": "17e2f5a"
   },
   {
    "n": 4,
-   "title": "cli share commands + core-wasm exports (wasm32 build green)",
+   "title": "desktop: 8 share Tauri commands (allowlist 19->27) + Share screen + en/hi i18n",
    "state": "done",
-   "summary": "cli/src/commands/share.rs; core-wasm Phase 11 block (7 exports)",
-   "commit_sha": null
+   "summary": "api.rs/commands.rs/lib.rs + screens/Share.tsx; blocking safety-code confirm (never auto-accept); 13 vitest green",
+   "commit_sha": "1d7d505"
   },
   {
    "n": 5,
-   "title": "evil-relay/attack tests: sharing_attacks.rs (8 tests) + self-attack review (14 attacks)",
+   "title": "extension: wasm bindings regenerated, worker share messages, popup Share panel",
    "state": "done",
-   "summary": "test-harness/tests/sharing_attacks.rs; THREAT_MODEL Phase 11 self-attack review",
-   "commit_sha": null
+   "summary": "status() exposes vault_id; SharePanel with invite/verify/safety/KT; 26 vitest green",
+   "commit_sha": "25f70b5"
   },
   {
    "n": 6,
-   "title": "full suite green: fmt, clippy -D warnings workspace, cargo test --workspace, deny, audit=baseline, wasm32 release",
-   "state": "done",
-   "summary": "see checks block",
+   "title": "preview page: Phase 11 demo section (accounts, safety codes side by side, KT log viewer, invite card)",
+   "state": "doing",
+   "summary": "tools/preview/src/share-demo.ts renders demo-phase-11.json; textContent-only DOM + rect QR",
    "commit_sha": null
   },
   {
    "n": 7,
-   "title": "push phase-11a-sharing-protocol and open PR (ASK FIRST)",
+   "title": "docs: PROGRESS Phase 11b + #80 ref, THREAT_MODEL R-12xx + self-attack review, R-0711 allowlist 27",
    "state": "next",
-   "summary": "gh pr create --title 'Phase 11a: sharing protocol, capabilities and key transparency'",
+   "summary": "docs/PROGRESS.md, docs/THREAT_MODEL.md",
    "commit_sha": null
   },
   {
    "n": 8,
-   "title": "Part B phase-11b-sharing-ui: desktop/extension sharing UI after Part A merges",
+   "title": "full suite + Playwright screenshots (light/dark, narrow) into docs/screenshots/phase-11b/",
    "state": "next",
-   "summary": "invite/safety-code/member management screens with @studge/design",
+   "summary": "cargo fmt/clippy -D warnings/test --workspace/deny green; audit = main baseline; wasm32 release 6.20 MiB; pnpm -r lint/test green (preview 46, design 77, desktop 13, extension 26); pnpm audit 0; Playwright screenshots in docs/screenshots/phase-11b/",
+   "commit_sha": null
+  },
+  {
+   "n": 9,
+   "title": "push + PR 'Phase 11b: sharing UI' (ASK FIRST)",
+   "state": "next",
+   "summary": "references #80; do not merge",
    "commit_sha": null
   }
  ],
  "checks": {
   "fmt": "pass",
-  "clippy": "pass (--workspace --all-targets --all-features -D warnings)",
+  "clippy": "pass",
   "tests": {
    "passed": 448,
    "failed": 0,
-   "ignored": 1,
-   "note": "core lib 316/1-ignored; relay integration 16 + sharing 5; harness evil-relay 18 + sharing_attacks 8; wasm 7; desktop 6; cli 11; sync 8"
+   "ignored": 1
   },
   "deny": "pass",
-  "audit": "2 known advisories, identical to main baseline (no new)",
-  "pnpm": "lint green; tests green (preview 46, design 64, desktop 11, extension 24); audit 0 findings",
-  "wasm32": "release build green; 6.20 MiB (was 5.73 MiB; +0.47 MiB from x-wing/mlkem)",
   "updated_at": "2026-12-15"
  },
  "commits": [
   {
-   "sha": "edd0419",
-   "msg": "feat(core): Phase 11a protocol foundations — X-Wing share-wraps, KT, capabilities, safety codes, invites"
+   "sha": "0905dd8",
+   "message": "chore(design): pin qrcode@1.5.4 for code-only invite/safety QRs (D-1109)",
+   "url": "https://github.com/lnstudge/Studge-Pass/commit/0905dd8"
+  },
+  {
+   "sha": "d51ea9d",
+   "message": "feat(core): share_tour demo example (DEMO ONLY) + preview demo JSON",
+   "url": "https://github.com/lnstudge/Studge-Pass/commit/d51ea9d"
+  },
+  {
+   "sha": "17e2f5a",
+   "message": "feat(design): Phase 11 sharing components (SPEC 9 UI)",
+   "url": "https://github.com/lnstudge/Studge-Pass/commit/17e2f5a"
+  },
+  {
+   "sha": "1d7d505",
+   "message": "feat(desktop): sharing screen + commands (SPEC 9 UI)",
+   "url": "https://github.com/lnstudge/Studge-Pass/commit/1d7d505"
+  },
+  {
+   "sha": "25f70b5",
+   "message": "feat(extension): popup Share panel + worker share messages (SPEC 9 UI)",
+   "url": "https://github.com/lnstudge/Studge-Pass/commit/25f70b5"
   }
  ],
  "screenshots": [
@@ -107,26 +131,62 @@
   }
  ],
  "try_it": [
-  "cargo test -p studge-test-harness --test sharing_attacks  (8 adversarial tests)",
-  "cargo test -p studge-relay --test sharing  (5 HTTP tests: KT log, invites, members)",
-  "cargo test -p studge-core --lib share:: kt::  (KATs incl. draft-06 X-Wing vector, safety-code KAT)",
-  "studge share invite --vault <hex> --role editor   (CLI; prints link + 256-bit code)"
+  {
+   "label": "Run the sharing demo tour (DEMO ONLY)",
+   "command_or_url": "cargo run -p studge-core --example share_tour",
+   "expect": "prints the DEMO-ONLY sharing tour: KT log, safety codes, invite; all demo checks pass"
+  },
+  {
+   "label": "Adversarial sharing tests (harness)",
+   "command_or_url": "cargo test -p studge-test-harness --test sharing_attacks",
+   "expect": "8 adversarial sharing tests pass"
+  },
+  {
+   "label": "Design system tests incl. sharing components",
+   "command_or_url": "pnpm --filter @studge/design test",
+   "expect": "77 tests pass incl. sharing components (XSS, code-only QR, clipboard auto-clear)"
+  },
+  {
+   "label": "Desktop tests incl. Share screen gating",
+   "command_or_url": "pnpm --filter studge-desktop test",
+   "expect": "13 tests pass incl. Share screen gating"
+  },
+  {
+   "label": "Extension tests incl. SharePanel",
+   "command_or_url": "pnpm --filter studge-extension test",
+   "expect": "26 tests pass incl. SharePanel"
+  },
+  {
+   "label": "Preview dashboard (local)",
+   "command_or_url": "http://localhost:4400 (pnpm --filter studge-preview preview)",
+   "expect": "Phase 11 demo section: two accounts, safety codes side by side, KT log viewer, invite card"
+  },
+  {
+   "label": "Storybook 'Phase 11 / Sharing' stories",
+   "command_or_url": "pnpm --filter @studge/design storybook",
+   "expect": "invite QR is code-only; two-channel warning shown"
+  }
  ],
  "risks": [
   {
-   "id": "R-1110",
-   "status": "accepted",
-   "note": "withheld ops/KT entries are detectable, never silent"
+   "title": "R-1110 withheld ops/KT entries are detectable but can still stall sync",
+   "severity": "medium",
+   "status": "accepted"
   },
   {
-   "id": "KT-LOG-KEY",
-   "status": "open",
-   "note": "KT_LOG_PUBLIC_KEY in core is a DEVELOPMENT key; founder must ship the real relay log pubkey before release"
+   "title": "KT_LOG_PUBLIC_KEY is the marked DEVELOPMENT key until the founder ships the real relay log pubkey (pre-release checklist)",
+   "severity": "high",
+   "status": "open"
   },
   {
-   "id": "R-1104",
-   "status": "mitigated",
-   "note": "a malicious viewer still reads (VK holder); rotation cuts them off (R-0105)"
+   "title": "Relay submission of invites/KT entries from desktop+extension not wired yet",
+   "severity": "medium",
+   "status": "open"
+  },
+  {
+   "title": "Malicious viewer still reads everything (VK holder); rotation is the cut-off (R-0105)",
+   "severity": "medium",
+   "status": "accepted"
   }
  ],
  "links": [
