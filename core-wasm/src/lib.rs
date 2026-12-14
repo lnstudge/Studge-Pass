@@ -635,7 +635,12 @@ fn status_inner() -> WResult<StatusView> {
     with_app(|app| {
         let configured = get_config(app)?.is_some();
         let (unlocked, account_id, vault_id, item_count) = match &app.session {
-            Some(s) => (true, Some(s.account_id_hex.clone()), Some(hex(&s.vault_id)), s.items.len()),
+            Some(s) => (
+                true,
+                Some(s.account_id_hex.clone()),
+                Some(hex(&s.vault_id)),
+                s.items.len(),
+            ),
             None => (false, None, None, 0),
         };
         Ok(StatusView {
