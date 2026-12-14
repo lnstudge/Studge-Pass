@@ -8,7 +8,8 @@
     "settings": "सेटिंग्स",
     "import": "इंपोर्ट",
     "generator": "जेनरेटर",
-    "health": "स्वास्थ्य"
+    "health": "स्वास्थ्य",
+    "share": "शेयर करें"
   },
   "vault": {
     "title": "वॉल्ट",
@@ -159,5 +160,54 @@
     "noRoots": "Koi shared recovery email ya phone nahi mila.",
     "portabilityTitle": "Passkey portability",
     "portabilityText": "{{passkeys}} passkeys yahan store hain, {{fallback}} accounts fallback password ke saath, {{elsewhere}} passkeys dusre manager mein hain (import se pata chala)."
+  },
+  "share": {
+    "title": "यह वॉल्ट साझा करें",
+    "text": "सदस्य केवल हस्ताक्षरित membership entries से आते हैं; relay की list पर भरोसा न करें। इस app से relay submission एक नियोजित follow-up (#80) है; यहाँ के payloads submit के लिए तैयार हैं।",
+    "epoch": "कुंजी epoch: {{epoch}}",
+    "you": "आप (मालिक)",
+    "addMember": "सदस्य जोड़ें",
+    "memberAccount": "सदस्य account id (hex)",
+    "memberFingerprint": "सदस्य key fingerprint (hex, उसकी KT entry से)",
+    "role": "भूमिका",
+    "editor": "संपादक",
+    "viewer": "केवल पढ़ने वाला",
+    "add": "सदस्य जोड़ें",
+    "removeWrapsHint": "शेष X-Wing pubkeys, एक पंक्ति में: MEMBER_HEX=XWING_PUB_HEX (उनकी KT entries से)",
+    "invite": {
+      "title": "किसी को आमंत्रित करें",
+      "create": "आमंत्रण बनाएँ"
+    },
+    "accept": {
+      "title": "आमंत्रण स्वीकार करें",
+      "text": "आमंत्रण link और एक-बार का कोड पेस्ट करें (कोड link से ऐप से)। कोड relay को कभी नहीं जाता।",
+      "link": "आमंत्रण link",
+      "code": "एक-बार का कोड",
+      "build": "Acceptance बनाएँ",
+      "summary": "{{role}} role के लिए आमंत्रण, vault {{vault}}…, {{expires}} को समाप्त होता है",
+      "copy": "Acceptance copy करें"
+    },
+    "verify": {
+      "title": "Acceptance verify करें (मालिक)",
+      "code": "एक-बार का code",
+      "acceptance": "Acceptance (hex)",
+      "button": "Code verify करें",
+      "result": "सत्यापित: account {{account}}…, fingerprint {{fp}}…",
+      "warningTitle": "पहले safety code verify करें",
+      "warningBody": "स्वीकार करने से पहले आमंत्रित व्यक्ति के साथ सुरक्षा कोड की तुलना करें। पुष्टि तक Accept रुका रहता है; auto-accept कभी नहीं होता।",
+      "confirmSafety": "मैंने इस व्यक्ति के साथ सुरक्षा कोड की तुलना की और ve match करते हैं।",
+      "accept": "सदस्य स्वीकार करें"
+    },
+    "safety": {
+      "otherEntry": "दूसरे account की KT entry (hex CBOR)",
+      "show": "सुरक्षा कोड दिखाएँ",
+      "otherPerson": "दूसरे व्यक्ति के साथ"
+    },
+    "kt": {
+      "title": "अपनी key publish करें (key transparency)",
+      "text": "आपकी हस्ताक्षरित identity keys append-only KT log में जाती हैं। Relay submission follow-up (#80) है; इस बीच payload को CLI से submit करने के लिए copy करें।",
+      "button": "मेरी KT entry बनाएँ",
+      "copy": "entry:sig copy करें"
+    }
   }
 }

@@ -3,8 +3,10 @@
 // With the isolation pattern, the app frontend runs in a sandboxed iframe
 // without access to window.__TAURI_INTERNALS__. Every IPC message it sends is
 // passed through this hook before reaching Rust. We forward only the app's
-// own seven commands and reject everything else (plugins, arbitrary
-// commands, anything a compromised frontend tries to smuggle in).
+// own commands (the exact set registered in src-tauri/src/lib.rs) and reject
+// everything else (plugins, arbitrary commands, anything a compromised
+// frontend tries to smuggle in). R-0711: keep this list and the Rust
+// invoke_handler in sync; desktop/tests/isolation.test.ts checks both.
 (function () {
   "use strict";
 
@@ -28,6 +30,14 @@
     "get_settings",
     "set_settings",
     "health_report",
+    "share_kt_entry",
+    "share_invite_create",
+    "share_build_acceptance",
+    "share_verify_acceptance",
+    "share_safety_code",
+    "share_overview",
+    "share_add_member",
+    "share_remove_member",
   ];
 
   window.__TAURI_ISOLATION_HOOK__ = function (payload) {

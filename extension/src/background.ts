@@ -749,6 +749,29 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         report.hibp = hibpState;
         return { type: "health-report", report };
       }
+      case "share-kt-entry": {
+        // "entry:sig" hex pair for POST /v1/keys (relay submission is #80).
+        return { type: "share-kt-entry", payload: c.share_kt_entry_publish() };
+      }
+      case "share-invite-create": {
+        if (typeof msg.role !== "string") return { type: "error", error: "bad role" };
+        const vaultId = c.status().vault_id;
+        const invite = c.share_invite_create(vaultId, msg.role) as { link: string; code: string };
+        return { type: "share-invite-create", invite };
+      }
+      case "share-build-acceptance": {
+        if (typeof msg.link !== "string" || typeof msg.code !== "string") return { type: "error", error: "bad input" };
+        return { type: "share-build-acceptance", acceptance: c.share_acceptance(msg.link, msg.code) };
+      }
+      case "share-verify-acceptance": {
+        if (typeof msg.link !== "string" || typeof msg.code !== "string" || typeof msg.acceptanceHex !== "string")
+          return { type: "error", error: "bad input" };
+        return { type: "share-verify-acceptance", result: c.share_verify_acceptance(msg.link, msg.code, msg.acceptanceHex) };
+      }
+      case "share-safety-code": {
+        if (typeof msg.otherEntryHex !== "string") return { type: "error", error: "bad input" };
+        return { type: "share-safety-code", code: c.share_safety_code(msg.otherEntryHex) };
+      }
       case "get-settings":
         settings = await loadSettings();
         return { type: "settings", settings };

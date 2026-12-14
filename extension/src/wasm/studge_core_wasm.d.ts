@@ -35,11 +35,11 @@ export function hibp_cache_get(now_unix: bigint): string;
 
 export function hibp_cache_put(entries_json: string): void;
 
-export function hibp_match(suffixes_json: string, password: string): boolean;
+export function hibp_match(suffixes_json: string, value: string): boolean;
 
 export function hibp_parse_range(body: string): string;
 
-export function hibp_prefix(password: string): string;
+export function hibp_prefix(value: string): string;
 
 export function import_cxf(envelope_b64: string): any;
 
@@ -56,6 +56,10 @@ export function init(password: string): any;
  * Full non-secret view of one item.
  */
 export function item_view(id_hex: string): any;
+
+export function kt_verify_consistency(from: bigint, to: bigint, proof_hex: string[], sth_from_hex: string, sth_to_hex: string): boolean;
+
+export function kt_verify_inclusion(entry_hex: string, index: bigint, tree_size: bigint, proof_hex: string[], sth_hex: string, sth_sig_hex: string): boolean;
 
 /**
  * All item summaries (no secret values).
@@ -78,6 +82,16 @@ export function rp_id_allowed(origin_url: string, rp_id: string): boolean;
 export function search_items(query: string): any;
 
 export function set_device_seed(seed_hex: string): void;
+
+export function share_acceptance(link: string, code: string): string;
+
+export function share_invite_create(vault_id_hex: string, role: string): any;
+
+export function share_kt_entry_publish(): string;
+
+export function share_safety_code(other_entry_hex: string): string;
+
+export function share_verify_acceptance(link: string, code: string, acceptance_hex: string): any;
 
 export function sign_assertion(item_id_hex: string, rp_id: string, origin_url: string, client_data_json: string, user_verification: boolean, want_prf: boolean, prf_salt_b64: any): any;
 
@@ -117,6 +131,8 @@ export interface InitOutput {
     readonly import_store: (a: number, b: number) => [number, number];
     readonly init: (a: number, b: number) => [number, number, number];
     readonly item_view: (a: number, b: number) => [number, number, number];
+    readonly kt_verify_consistency: (a: bigint, b: bigint, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+    readonly kt_verify_inclusion: (a: number, b: number, c: bigint, d: bigint, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly list_items: () => [number, number, number];
     readonly lock: () => [number, number, number];
     readonly matches_for_url: (a: number, b: number) => [number, number, number];
@@ -125,6 +141,11 @@ export interface InitOutput {
     readonly rp_id_allowed: (a: number, b: number, c: number, d: number) => number;
     readonly search_items: (a: number, b: number) => [number, number, number];
     readonly set_device_seed: (a: number, b: number) => [number, number];
+    readonly share_acceptance: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly share_invite_create: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly share_kt_entry_publish: () => [number, number, number, number];
+    readonly share_safety_code: (a: number, b: number) => [number, number, number, number];
+    readonly share_verify_acceptance: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly sign_assertion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => [number, number, number];
     readonly status: () => [number, number, number];
     readonly totp_code: (a: number, b: number) => [number, number, number];
@@ -138,6 +159,7 @@ export interface InitOutput {
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

@@ -35,6 +35,13 @@ export type Msg =
   // only when the opt-in HIBP setting is on AND the optional host permission
   // for api.pwnedpasswords.com is granted, the k-anonymity breach check.
   | { type: "health-report" }
+  // Phase 11 sharing (SPEC §9): client-side flows computed by the wasm core
+  // in the worker; relay submission is follow-up issue #80.
+  | { type: "share-kt-entry" }
+  | { type: "share-invite-create"; role: string }
+  | { type: "share-build-acceptance"; link: string; code: string }
+  | { type: "share-verify-acceptance"; link: string; code: string; acceptanceHex: string }
+  | { type: "share-safety-code"; otherEntryHex: string }
   // Phase 9 passkeys: content script forwards a page's WebAuthn request
   // (options already in JSON-safe wire form); the picker window lists pending
   // requests and returns the user's choice.

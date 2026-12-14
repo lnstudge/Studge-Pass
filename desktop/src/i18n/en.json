@@ -8,7 +8,8 @@
     "settings": "Settings",
     "import": "Import",
     "generator": "Generator",
-    "health": "Health"
+    "health": "Health",
+    "share": "Share"
   },
   "vault": {
     "title": "Vault",
@@ -159,5 +160,54 @@
     "noRoots": "No shared recovery email or phone detected.",
     "portabilityTitle": "Passkey portability",
     "portabilityText": "{{passkeys}} passkeys stored here, {{fallback}} accounts with a fallback password, {{elsewhere}} passkeys known to live in another manager (from import)."
+  },
+  "share": {
+    "title": "Share this vault",
+    "text": "Members come from signed membership entries only — the relay's list is never trusted. Relay submission from this app is a planned follow-up (#80); payloads below are ready to submit.",
+    "epoch": "Key epoch: {{epoch}}",
+    "you": "You (owner)",
+    "addMember": "Add a member",
+    "memberAccount": "Member account id (hex)",
+    "memberFingerprint": "Member key fingerprint (hex, from their KT entry)",
+    "role": "Role",
+    "editor": "Editor",
+    "viewer": "Viewer",
+    "add": "Add member",
+    "removeWrapsHint": "Remaining members' X-Wing pubkeys, one per line: MEMBER_HEX=XWING_PUB_HEX (from their KT entries)",
+    "invite": {
+      "title": "Invite someone",
+      "create": "Create invite"
+    },
+    "accept": {
+      "title": "Accept an invite",
+      "text": "Paste the link and the one-time code you received (by a different app than the link). The code never goes to the relay.",
+      "link": "Invite link",
+      "code": "One-time code",
+      "build": "Build acceptance",
+      "summary": "Invite for role {{role}}, vault {{vault}}…, expires {{expires}}",
+      "copy": "Copy acceptance"
+    },
+    "verify": {
+      "title": "Verify an acceptance (owner)",
+      "code": "One-time code",
+      "acceptance": "Acceptance (hex)",
+      "button": "Verify code",
+      "result": "Verified: account {{account}}…, fingerprint {{fp}}…",
+      "warningTitle": "Verify the safety code first",
+      "warningBody": "Before accepting, compare the safety code with the invitee in person or over a trusted call. Accept is blocked until you confirm you did. Never auto-accepted.",
+      "confirmSafety": "I compared the safety codes with this person and they match",
+      "accept": "Accept member"
+    },
+    "safety": {
+      "otherEntry": "Other account's KT entry (hex CBOR)",
+      "show": "Show safety code",
+      "otherPerson": "the other person"
+    },
+    "kt": {
+      "title": "Publish your key (key transparency)",
+      "text": "Your signed identity keys go to the append-only KT log. Relay submission is a follow-up (#80); copy the payload to submit it via the CLI meanwhile.",
+      "button": "Build my KT entry",
+      "copy": "Copy entry:sig"
+    }
   }
 }

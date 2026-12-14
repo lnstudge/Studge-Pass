@@ -13,9 +13,10 @@ import {
   SelectField,
   VaultListRow,
 } from "@studge/design";
-import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon, ShieldCheck } from "lucide-react";
+import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon, ShieldCheck, Users } from "lucide-react";
 import PasskeyPicker from "./PasskeyPicker";
 import { HealthPanel } from "./Health";
+import { SharePanel } from "./Share";
 
 // All vault access goes through the background worker via runtime messages;
 // the popup never loads the wasm module and never receives the submitted
@@ -75,7 +76,7 @@ function MainApp() {
   const [revealed, setRevealed] = useState<{ field: string; value: string } | null>(null);
   const [totp, setTotp] = useState<{ code: string; remaining_seconds: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [screen, setScreen] = useState<"vault" | "generator" | "settings" | "health">("vault");
+  const [screen, setScreen] = useState<"vault" | "generator" | "settings" | "health" | "share">("vault");
 
   const refresh = useCallback(async () => {
     const st = await call<{ status: Status }>({ type: "popup-ready" });
@@ -130,6 +131,9 @@ function MainApp() {
           <Button size="sm" variant="ghost" onClick={() => setScreen("health")} aria-label="Health">
             <ShieldCheck size={16} aria-hidden="true" />
           </Button>
+          <Button size="sm" variant="ghost" onClick={() => setScreen("share")} aria-label="Share">
+            <Users size={16} aria-hidden="true" />
+          </Button>
           <Button size="sm" variant="ghost" onClick={() => setScreen("settings")} aria-label="Settings">
             <SettingsIcon size={16} aria-hidden="true" />
           </Button>
@@ -150,6 +154,7 @@ function MainApp() {
       {screen === "generator" && <Generator onBack={() => setScreen("vault")} />}
       {screen === "settings" && <Settings onBack={() => setScreen("vault")} />}
       {screen === "health" && <HealthPanel onBack={() => setScreen("vault")} />}
+      {screen === "share" && <SharePanel onBack={() => setScreen("vault")} />}
 
       {screen === "vault" && (
         <>

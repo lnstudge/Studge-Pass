@@ -196,6 +196,8 @@ struct StatusView {
     configured: bool,
     unlocked: bool,
     account_id: Option<String>,
+    /// The active vault id (hex); needed by the Phase 11 share flows.
+    vault_id: Option<String>,
     item_count: usize,
 }
 
@@ -578,6 +580,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             configured: true,
             unlocked: true,
             account_id: Some(account_id_hex),
+            vault_id: Some(hex(&vid)),
             item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0),
         })
     })
@@ -616,6 +619,7 @@ fn lock_inner() -> WResult<StatusView> {
             configured: account_id.is_some(),
             unlocked: false,
             account_id,
+            vault_id: None,
             item_count: 0,
         })
     })
@@ -630,14 +634,20 @@ pub fn lock() -> Result<JsValue, JsError> {
 fn status_inner() -> WResult<StatusView> {
     with_app(|app| {
         let configured = get_config(app)?.is_some();
-        let (unlocked, account_id, item_count) = match &app.session {
-            Some(s) => (true, Some(s.account_id_hex.clone()), s.items.len()),
-            None => (false, None, 0),
+        let (unlocked, account_id, vault_id, item_count) = match &app.session {
+            Some(s) => (
+                true,
+                Some(s.account_id_hex.clone()),
+                Some(hex(&s.vault_id)),
+                s.items.len(),
+            ),
+            None => (false, None, None, 0),
         };
         Ok(StatusView {
             configured,
             unlocked,
             account_id,
+            vault_id,
             item_count,
         })
     })
