@@ -329,6 +329,128 @@ pub struct Cancellation {
 /// The cancellation record type tag.
 pub const CANCELLATION_TYPE: &str = "recovery-cancellation";
 
+/// The completion record type tag: a signed statement that a recovery
+/// finished, which gates OPAQUE re-registration on the relay (§10.9, R-1210).
+pub const COMPLETION_TYPE: &str = "recovery-completion";
+
+/// A signed statement that a recovery completed (SPEC §10.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCompletion {
+    /// The recovered account.
+    pub account_id: [u8; 16],
+    /// The request that was finished.
+    pub request_id: [u8; 16],
+    /// When the new OPAQUE record was created.
+    pub completed_at: crate::crypto::signing::Timestamp,
+    /// Identity-key signature.
+    pub signature: [u8; SIGNATURE_BYTES],
+}
+
+impl RecoveryCompletion {
+    /// Signs a completion statement with the account identity key.
+    pub fn create(
+        signer: &SigningKeyPair,
+        account_id: [u8; 16],
+        request_id: [u8; 16],
+        now: &crate::crypto::signing::Timestamp,
+    ) -> CoreResult<Self> {
+        let mut c = RecoveryCompletion {
+            account_id,
+            request_id,
+            completed_at: now.clone(),
+            signature: [0u8; SIGNATURE_BYTES],
+        };
+        c.signature = c.sign(signer)?;
+        Ok(c)
+    }
+
+    /// Canonical CBOR without the signature.
+    pub fn to_cbor_without_sig(&self) -> CoreResult<Vec<u8>> {
+        let map = canonical_map(vec![
+            ("suite", cbor_text(SUITE_V1_XWING_D06)),
+            ("type", cbor_text(COMPLETION_TYPE)),
+            ("account_id", cbor_bytes(&self.account_id)),
+            ("request_id", cbor_bytes(&self.request_id)),
+            ("completed_at", cbor_text(self.completed_at.as_str())),
+        ]);
+        Ok(canonical_bytes(&map)?)
+    }
+
+    /// Canonical CBOR with the signature.
+    pub fn to_cbor(&self) -> CoreResult<Vec<u8>> {
+        let map = canonical_map(vec![
+            ("suite", cbor_text(SUITE_V1_XWING_D06)),
+            ("type", cbor_text(COMPLETION_TYPE)),
+            ("account_id", cbor_bytes(&self.account_id)),
+            ("request_id", cbor_bytes(&self.request_id)),
+            ("completed_at", cbor_text(self.completed_at.as_str())),
+            ("signature", Value::Bytes(self.signature.to_vec())),
+        ]);
+        Ok(canonical_bytes(&map)?)
+    }
+
+    /// Strict parser.
+    pub fn from_cbor(bytes: &[u8]) -> CoreResult<Self> {
+        let entries = parse_map(bytes).map_err(|_| CoreError::RecoveryRequestRejected)?;
+        let mut account_id = None;
+        let mut request_id = None;
+        let mut completed_at = None;
+        let mut signature = None;
+        let mut type_ok = false;
+        for (key, val) in &entries {
+            match key.as_str() {
+                "type" => {
+                    if as_text(val)? == COMPLETION_TYPE {
+                        type_ok = true;
+                    }
+                }
+                "account_id" => {
+                    account_id = Some(as_id16(val)?.ok_or(CoreError::RecoveryRequestRejected)?)
+                }
+                "request_id" => {
+                    request_id = Some(as_id16(val)?.ok_or(CoreError::RecoveryRequestRejected)?)
+                }
+                "completed_at" => {
+                    completed_at = Some(
+                        crate::crypto::signing::Timestamp::parse(as_text(val)?)
+                            .map_err(CoreError::Crypto)?,
+                    )
+                }
+                "signature" => signature = Some(as_bytes(val)?),
+                "suite" => {}
+                _ => return Err(CoreError::RecoveryRequestRejected),
+            }
+        }
+        if !type_ok {
+            return Err(CoreError::RecoveryRequestRejected);
+        }
+        let sig = signature.ok_or(CoreError::RecoveryRequestRejected)?;
+        if sig.len() != SIGNATURE_BYTES {
+            return Err(CoreError::RecoveryRequestRejected);
+        }
+        let mut s = [0u8; SIGNATURE_BYTES];
+        s.copy_from_slice(sig);
+        Ok(RecoveryCompletion {
+            account_id: account_id.ok_or(CoreError::RecoveryRequestRejected)?,
+            request_id: request_id.ok_or(CoreError::RecoveryRequestRejected)?,
+            completed_at: completed_at.ok_or(CoreError::RecoveryRequestRejected)?,
+            signature: s,
+        })
+    }
+
+    fn sign(&self, signer: &SigningKeyPair) -> CoreResult<[u8; SIGNATURE_BYTES]> {
+        let digest = blake3::hash(&self.to_cbor_without_sig()?);
+        Ok(signer.sign(digest.as_bytes()))
+    }
+
+    /// Verifies against the account identity public key.
+    pub fn verify(&self, owner_public: &[u8; PUBLIC_KEY_BYTES]) -> CoreResult<()> {
+        let digest = blake3::hash(&self.to_cbor_without_sig()?);
+        verify(owner_public, digest.as_bytes(), &self.signature)
+            .map_err(|_| CoreError::RecoveryRequestRejected)
+    }
+}
+
 impl Cancellation {
     /// Signs a cancellation with the owner identity key.
     pub fn create(

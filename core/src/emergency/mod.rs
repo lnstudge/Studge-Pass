@@ -144,7 +144,7 @@ impl EmergencyGrant {
         new_epoch: u64,
         contact_xwing_pub: &[u8],
     ) -> CoreResult<Self> {
-        let mut fields = GrantFields {
+        let fields = GrantFields {
             account_id: self.account_id,
             contact_id: self.contact_id,
             vault_id: self.vault_id,

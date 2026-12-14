@@ -12,7 +12,7 @@
 //! `tokio::task::spawn_blocking` so the async runtime is never blocked.
 
 use crate::error::ApiError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -267,6 +267,116 @@ CREATE TABLE invite_acceptances (
     created_at TEXT NOT NULL,
     PRIMARY KEY (invite_id, attempt)
 );"#,
+    // 0005 — Phase 12: recovery and emergency access (SPEC §10). Same text as
+    // migrations/0005_recovery_emergency.sql.
+    r##"-- The owner-signed recovery policy (SPEC §10.6). One row per account; the
+-- epoch column makes rollback visible at the SQL level.
+CREATE TABLE recovery_policy (
+    account_id BLOB PRIMARY KEY,
+    policy     BLOB NOT NULL,   -- canonical CBOR of the policy (no sig)
+    sig        BLOB NOT NULL,   -- 64-byte Ed25519 by the owner identity key
+    epoch      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- The k_rec envelope: the AK sealed under HKDF(S, "studge/v1/recovery-ak").
+CREATE TABLE recovery_envelope (
+    account_id BLOB PRIMARY KEY,
+    envelope   BLOB NOT NULL,
+    epoch      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- One sealed share per guardian (SPEC §10.2). Deleted on guardian change.
+CREATE TABLE recovery_shares (
+    account_id         BLOB NOT NULL,
+    share_index        INTEGER NOT NULL CHECK (share_index BETWEEN 1 AND 3),
+    guardian_account_id BLOB NOT NULL,
+    sealed             BLOB NOT NULL,
+    epoch              INTEGER NOT NULL,
+    PRIMARY KEY (account_id, share_index),
+    FOREIGN KEY (account_id) REFERENCES accounts (account_id) ON DELETE CASCADE
+);
+
+-- Recovery requests. Creation is unauthenticated by necessity (the new device
+-- has no session), so the route rate-limits hard and answers identically for
+-- unknown accounts (R-1209). At most one active request per account.
+CREATE TABLE recovery_requests (
+    request_id       BLOB PRIMARY KEY,
+    account_id       BLOB NOT NULL,
+    request          BLOB NOT NULL,  -- canonical CBOR of the request
+    recovery_epoch   INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('open','approved','completed','cancelled','expired')),
+    window_seconds   INTEGER NOT NULL,
+    window_started_at TEXT,           -- set when the 2nd approval lands
+    created_at       TEXT NOT NULL,
+    expires_at       TEXT NOT NULL,
+    completed_at     TEXT,
+    cancelled_at     TEXT,
+    FOREIGN KEY (account_id) REFERENCES accounts (account_id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX recovery_one_active_per_account
+    ON recovery_requests (account_id) WHERE status IN ('open','approved');
+
+-- Guardian approvals: one per guardian per request; the sealed share is
+-- re-sealed to the request public key (SPEC §10.8). Released to the requester
+-- only after the cancellation window ends.
+CREATE TABLE recovery_approvals (
+    request_id          BLOB NOT NULL REFERENCES recovery_requests (request_id),
+    guardian_account_id BLOB NOT NULL,
+    share_index         INTEGER NOT NULL,
+    approval            BLOB NOT NULL,  -- canonical CBOR of the approval
+    created_at          TEXT NOT NULL,
+    PRIMARY KEY (request_id, guardian_account_id)
+);
+
+-- Signed cancellations (SPEC §10.3); the relay honours them.
+CREATE TABLE recovery_cancellations (
+    request_id   BLOB PRIMARY KEY REFERENCES recovery_requests (request_id),
+    cancellation BLOB NOT NULL,
+    created_at   TEXT NOT NULL
+);
+
+-- Emergency grants (SPEC §10.4): vault-scoped pre-wrapped VKs, owner-signed.
+CREATE TABLE emergency_grants (
+    grant_id     BLOB PRIMARY KEY,
+    account_id   BLOB NOT NULL,
+    contact_id   BLOB NOT NULL,
+    vault_id     BLOB NOT NULL,
+    grant        BLOB NOT NULL,   -- full signed grant CBOR (sealed VK inside)
+    wait_seconds INTEGER NOT NULL,
+    created_at   TEXT NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts (account_id) ON DELETE CASCADE
+);
+CREATE INDEX emergency_grants_by_contact ON emergency_grants (contact_id);
+
+-- Emergency access requests: the contact asks; the owner may reject before
+-- release_at; afterwards the relay releases the grant's sealed key and grants
+-- read-only vault access (the emergency_vault_access table, like
+-- vault_members but a separate table so the role CHECK in 0004 is untouched).
+CREATE TABLE emergency_requests (
+    request_id BLOB PRIMARY KEY,
+    grant_id   BLOB NOT NULL REFERENCES emergency_grants (grant_id),
+    contact_id BLOB NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('open','rejected','released')),
+    release_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+CREATE UNIQUE INDEX emergency_one_open_per_grant
+    ON emergency_requests (grant_id) WHERE status = 'open';
+
+-- Read-only access granted to a contact after an emergency release. Access
+-- control only; clients still verify everything they read (D-1104 pattern).
+CREATE TABLE emergency_vault_access (
+    account_id        BLOB NOT NULL,  -- the vault owner's account
+    vault_id          BLOB NOT NULL,
+    contact_account_id BLOB NOT NULL,
+    granted_at        TEXT NOT NULL,
+    PRIMARY KEY (account_id, vault_id, contact_account_id),
+    FOREIGN KEY (account_id, vault_id) REFERENCES vaults (account_id, vault_id)
+        ON DELETE CASCADE
+);"##,
 ];
 
 /// Why opening or upgrading the database failed.
@@ -1295,10 +1405,21 @@ impl RelayStore {
                     let n: i64 = conn.query_row(
                         "SELECT COUNT(*) FROM vault_members
                          WHERE account_id = ?1 AND vault_id = ?2 AND member_account_id = ?3",
+                        rusqlite::params![owner.clone(), vault_id.clone(), account_id.clone()],
+                        |row| row.get(0),
+                    )?;
+                    if n > 0 {
+                        return Ok(true);
+                    }
+                    // Emergency read-only access (Phase 12, SPEC §10.4): granted
+                    // only by the release path in 0005.
+                    let m: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM emergency_vault_access
+                         WHERE account_id = ?1 AND vault_id = ?2 AND contact_account_id = ?3",
                         rusqlite::params![owner, vault_id, account_id],
                         |row| row.get(0),
                     )?;
-                    Ok(n > 0)
+                    Ok(m > 0)
                 }
             }
         })
@@ -1566,6 +1687,789 @@ impl RelayStore {
                 rusqlite::params![invite_id, owner_account_id],
             )?;
             Ok(n > 0)
+        })
+        .await
+    }
+}
+
+// Phase 12 store methods: recovery and emergency access (migration 0005,
+// SPEC §10.11). Inserted into `store.rs` before the test module.
+
+/// One row of `recovery_requests`, for route code.
+pub struct RecoveryRequestRow {
+    /// The request id (16 bytes).
+    pub request_id: Vec<u8>,
+    /// The request CBOR bytes.
+    pub request: Vec<u8>,
+    /// The account (16 bytes).
+    pub account_id: Vec<u8>,
+    /// Policy epoch the request applies to.
+    pub recovery_epoch: i64,
+    /// `open|approved|completed|cancelled|expired`.
+    pub status: String,
+    /// Cancellation window length.
+    pub window_seconds: i64,
+    /// When the window started (2nd approval), if ever.
+    pub window_started_at: Option<String>,
+    /// Expiry of the request itself.
+    pub expires_at: String,
+    /// Completion time.
+    pub completed_at: Option<String>,
+    /// Cancellation time.
+    pub cancelled_at: Option<String>,
+}
+
+/// One row of `recovery_approvals`.
+pub struct RecoveryApprovalRow {
+    /// Approving guardian account (16 bytes).
+    pub guardian_account_id: Vec<u8>,
+    /// Share index 1..=3.
+    pub share_index: i64,
+    /// Approval CBOR bytes.
+    pub approval: Vec<u8>,
+}
+
+/// One row of `emergency_grants`.
+pub struct EmergencyGrantRow {
+    /// Grant id (16 bytes).
+    pub grant_id: Vec<u8>,
+    /// Owner account.
+    pub account_id: Vec<u8>,
+    /// Contact account.
+    pub contact_id: Vec<u8>,
+    /// Vault.
+    pub vault_id: Vec<u8>,
+    /// Full signed grant CBOR.
+    pub grant: Vec<u8>,
+    /// Waiting period.
+    pub wait_seconds: i64,
+}
+
+/// One row of `emergency_requests`.
+pub struct EmergencyRequestRow {
+    /// Request id.
+    pub request_id: Vec<u8>,
+    /// Grant id.
+    pub grant_id: Vec<u8>,
+    /// Contact account.
+    pub contact_id: Vec<u8>,
+    /// `open|rejected|released`.
+    pub status: String,
+    /// When the relay may release.
+    pub release_at: String,
+}
+
+impl RelayStore {
+    // ── recovery policy / envelope / shares ────────────────────────────────
+
+    /// Stores the owner-signed policy; refuses a lower-or-equal epoch (R-1203).
+    pub async fn put_recovery_policy(
+        &self,
+        account_id: &[u8],
+        policy: &[u8],
+        sig: &[u8],
+        epoch: i64,
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let account_id = account_id.to_vec();
+        let policy = policy.to_vec();
+        let sig = sig.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT epoch FROM recovery_policy WHERE account_id = ?1",
+                    [&account_id as &dyn rusqlite::ToSql],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(current) = existing {
+                if epoch <= current {
+                    return Ok(false);
+                }
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO recovery_policy (account_id, policy, sig, epoch, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![account_id, policy, sig, epoch, now],
+            )?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The current policy (policy CBOR, sig, epoch) for an account.
+    pub async fn recovery_policy(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, i64)>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT policy, sig, epoch FROM recovery_policy WHERE account_id = ?1")?;
+            let mut rows = stmt.query([&account_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Stores the `k_rec` envelope at the given epoch.
+    pub async fn put_recovery_envelope(
+        &self,
+        account_id: &[u8],
+        envelope: &[u8],
+        epoch: i64,
+        now: &str,
+    ) -> Result<(), ApiError> {
+        let account_id = account_id.to_vec();
+        let envelope = envelope.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO recovery_envelope (account_id, envelope, epoch, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![account_id, envelope, epoch, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The current `k_rec` envelope (bytes, epoch).
+    pub async fn recovery_envelope(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Option<(Vec<u8>, i64)>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT envelope, epoch FROM recovery_envelope WHERE account_id = ?1")?;
+            let mut rows = stmt.query([&account_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get(0)?, row.get(1)?))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Replaces all sealed shares of an account (guardian change deletes the
+    /// old ones, SPEC §10.2). `shares` = (share_index, guardian_account_id, sealed).
+    pub async fn replace_recovery_shares(
+        &self,
+        account_id: &[u8],
+        epoch: i64,
+        shares: &[(i64, Vec<u8>, Vec<u8>)],
+        now: &str,
+    ) -> Result<(), ApiError> {
+        let account_id = account_id.to_vec();
+        let shares: Vec<(i64, Vec<u8>, Vec<u8>)> = shares.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+
+            conn.execute(
+                "DELETE FROM recovery_shares WHERE account_id = ?1",
+                [&account_id as &dyn rusqlite::ToSql],
+            )?;
+            for (index, guardian, sealed) in &shares {
+                conn.execute(
+                    "INSERT INTO recovery_shares (account_id, share_index, guardian_account_id, sealed, epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![account_id.clone(), index, guardian.clone(), sealed.clone(), epoch],
+                )?;
+            }
+            conn.execute(
+                "UPDATE recovery_envelope SET epoch = ?1, updated_at = ?2 WHERE account_id = ?3",
+                rusqlite::params![epoch, now, account_id],
+            )?;
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// The sealed share addressed to `guardian_account_id` (share_index, sealed, epoch).
+    pub async fn recovery_share_for_guardian(
+        &self,
+        account_id: &[u8],
+        guardian_account_id: &[u8],
+    ) -> Result<Option<(i64, Vec<u8>, i64)>, ApiError> {
+        let account_id = account_id.to_vec();
+        let guardian = guardian_account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT share_index, sealed, epoch FROM recovery_shares
+                 WHERE account_id = ?1 AND guardian_account_id = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![&account_id, &guardian])?;
+            match rows.next()? {
+                Some(row) => Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    // ── recovery requests / approvals / cancellations ──────────────────────
+
+    /// Creates a request. Returns `Ok(false)` when the account already has an
+    /// active request (the unique partial index enforces it too).
+    pub async fn create_recovery_request(
+        &self,
+        request_id: &[u8],
+        account_id: &[u8],
+        request: &[u8],
+        epoch: i64,
+        window_seconds: i64,
+        now: &str,
+        expires_at: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let account_id = account_id.to_vec();
+        let request = request.to_vec();
+        let now = now.to_string();
+        let expires_at = expires_at.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "INSERT INTO recovery_requests
+                   (request_id, account_id, request, recovery_epoch, status, window_seconds, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7)",
+                rusqlite::params![request_id, account_id, request, epoch, window_seconds, now, expires_at],
+            );
+            match n {
+                Ok(_) => Ok(true),
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// A request row by id.
+    pub async fn recovery_request(
+        &self,
+        request_id: &[u8],
+    ) -> Result<Option<RecoveryRequestRow>, ApiError> {
+        let request_id = request_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, request, account_id, recovery_epoch, status, window_seconds,
+                        window_started_at, expires_at, completed_at, cancelled_at
+                 FROM recovery_requests WHERE request_id = ?1",
+            )?;
+            let mut rows = stmt.query([&request_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(RecoveryRequestRow {
+                    request_id: row.get(0)?,
+                    request: row.get(1)?,
+                    account_id: row.get(2)?,
+                    recovery_epoch: row.get(3)?,
+                    status: row.get(4)?,
+                    window_seconds: row.get(5)?,
+                    window_started_at: row.get(6)?,
+                    expires_at: row.get(7)?,
+                    completed_at: row.get(8)?,
+                    cancelled_at: row.get(9)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// The active (open/approved) request of an account, for the pending banner.
+    pub async fn recovery_pending_for_account(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Option<RecoveryRequestRow>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, request, account_id, recovery_epoch, status, window_seconds,
+                        window_started_at, expires_at, completed_at, cancelled_at
+                 FROM recovery_requests
+                 WHERE account_id = ?1 AND status IN ('open','approved')
+                 ORDER BY created_at DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query([&account_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(RecoveryRequestRow {
+                    request_id: row.get(0)?,
+                    request: row.get(1)?,
+                    account_id: row.get(2)?,
+                    recovery_epoch: row.get(3)?,
+                    status: row.get(4)?,
+                    window_seconds: row.get(5)?,
+                    window_started_at: row.get(6)?,
+                    expires_at: row.get(7)?,
+                    completed_at: row.get(8)?,
+                    cancelled_at: row.get(9)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Adds an approval. Returns the new approval count; when it reaches 2 the
+    /// window starts (status -> approved, window_started_at set).
+    pub async fn add_recovery_approval(
+        &self,
+        request_id: &[u8],
+        guardian_account_id: &[u8],
+        share_index: i64,
+        approval: &[u8],
+        now: &str,
+    ) -> Result<i64, ApiError> {
+        let request_id = request_id.to_vec();
+        let guardian = guardian_account_id.to_vec();
+        let approval = approval.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+
+            conn.execute(
+                "INSERT INTO recovery_approvals (request_id, guardian_account_id, share_index, approval, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![request_id.clone(), guardian, share_index, approval, now.clone()],
+            )?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM recovery_approvals WHERE request_id = ?1",
+                [&request_id as &dyn rusqlite::ToSql],
+                |row| row.get(0),
+            )?;
+            if count >= 2 {
+                conn.execute(
+                    "UPDATE recovery_requests SET status = 'approved', window_started_at = ?1
+                     WHERE request_id = ?2 AND status = 'open'",
+                    rusqlite::params![now, request_id],
+                )?;
+            }
+
+            Ok(count)
+        })
+        .await
+    }
+
+    /// All approvals of a request.
+    pub async fn recovery_approvals(
+        &self,
+        request_id: &[u8],
+    ) -> Result<Vec<RecoveryApprovalRow>, ApiError> {
+        let request_id = request_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT guardian_account_id, share_index, approval FROM recovery_approvals
+                 WHERE request_id = ?1 ORDER BY created_at",
+            )?;
+            let rows = stmt.query_map([&request_id as &dyn rusqlite::ToSql], |row| {
+                Ok(RecoveryApprovalRow {
+                    guardian_account_id: row.get(0)?,
+                    share_index: row.get(1)?,
+                    approval: row.get(2)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Marks a request cancelled (signed cancellation verified by the route).
+    pub async fn cancel_recovery_request(
+        &self,
+        request_id: &[u8],
+        cancellation: &[u8],
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let cancellation = cancellation.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+
+            let n = conn.execute(
+                "UPDATE recovery_requests SET status = 'cancelled', cancelled_at = ?1
+                 WHERE request_id = ?2 AND status IN ('open','approved')",
+                rusqlite::params![now.clone(), request_id],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO recovery_cancellations (request_id, cancellation, created_at)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![request_id, cancellation, now],
+            )?;
+
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Marks a request completed (called from the register/finish gate, R-1210).
+    pub async fn complete_recovery_request(
+        &self,
+        request_id: &[u8],
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE recovery_requests SET status = 'completed', completed_at = ?1
+                 WHERE request_id = ?2 AND status = 'approved' AND cancelled_at IS NULL",
+                rusqlite::params![now, request_id],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// R-1210 gate: the request must be approved (or already completed) and
+    /// uncancelled for this account.
+    pub async fn recovery_request_gate(
+        &self,
+        account_id: &[u8],
+        request_id: &[u8],
+    ) -> Result<bool, ApiError> {
+        let account_id = account_id.to_vec();
+        let request_id = request_id.to_vec();
+        self.with_conn(move |conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM recovery_requests
+                 WHERE account_id = ?1 AND request_id = ?2
+                   AND status IN ('approved','completed') AND cancelled_at IS NULL",
+                rusqlite::params![account_id, request_id],
+                |row| row.get(0),
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    /// The sweeper: expire old requests and purge finished/cancelled rows.
+    pub async fn purge_expired_recovery_requests(&self, now: &str) -> Result<u64, ApiError> {
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE recovery_requests SET status = 'expired'
+                 WHERE status IN ('open','approved') AND expires_at <= ?1",
+                [&now as &dyn rusqlite::ToSql],
+            )?;
+            let p = conn.execute(
+                "DELETE FROM recovery_requests
+                 WHERE status IN ('completed','cancelled','expired') AND expires_at <= ?1",
+                [&now as &dyn rusqlite::ToSql],
+            )?;
+            Ok(n as u64 + p as u64)
+        })
+        .await
+    }
+
+    /// Deletes every session of an account (recovery re-registration, R-1210).
+    pub async fn delete_sessions_for_account(&self, account_id: &[u8]) -> Result<u64, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "DELETE FROM sessions WHERE account_id = ?1",
+                [&account_id as &dyn rusqlite::ToSql],
+            )?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    /// Replaces the OPAQUE password file + account record after a completed
+    /// recovery (R-1210). The route has already verified the completion proof.
+    pub async fn replace_account_credentials(
+        &self,
+        account_id: &[u8],
+        record: &[u8],
+        password_file: &[u8],
+    ) -> Result<bool, ApiError> {
+        let account_id = account_id.to_vec();
+        let record = record.to_vec();
+        let password_file = password_file.to_vec();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE accounts SET record = ?1, record_version = record_version + 1,
+                     password_file = ?2, deleted_at = NULL
+                 WHERE account_id = ?3",
+                rusqlite::params![record, password_file, account_id],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    // ── emergency grants / requests ────────────────────────────────────────
+
+    /// Stores a signed grant.
+    pub async fn put_emergency_grant(
+        &self,
+        grant_id: &[u8],
+        account_id: &[u8],
+        contact_id: &[u8],
+        vault_id: &[u8],
+        grant: &[u8],
+        wait_seconds: i64,
+        now: &str,
+    ) -> Result<(), ApiError> {
+        let grant_id = grant_id.to_vec();
+        let account_id = account_id.to_vec();
+        let contact_id = contact_id.to_vec();
+        let vault_id = vault_id.to_vec();
+        let grant = grant.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO emergency_grants
+                   (grant_id, account_id, contact_id, vault_id, grant, wait_seconds, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    grant_id,
+                    account_id,
+                    contact_id,
+                    vault_id,
+                    grant,
+                    wait_seconds,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One grant by id.
+    pub async fn emergency_grant(
+        &self,
+        grant_id: &[u8],
+    ) -> Result<Option<EmergencyGrantRow>, ApiError> {
+        let grant_id = grant_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT grant_id, account_id, contact_id, vault_id, grant, wait_seconds
+                 FROM emergency_grants WHERE grant_id = ?1",
+            )?;
+            let mut rows = stmt.query([&grant_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(EmergencyGrantRow {
+                    grant_id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    contact_id: row.get(2)?,
+                    vault_id: row.get(3)?,
+                    grant: row.get(4)?,
+                    wait_seconds: row.get(5)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// All grants of an owner account.
+    pub async fn emergency_grants_for_owner(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Vec<EmergencyGrantRow>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT grant_id, account_id, contact_id, vault_id, grant, wait_seconds
+                 FROM emergency_grants WHERE account_id = ?1 ORDER BY created_at",
+            )?;
+            let rows = stmt.query_map([&account_id as &dyn rusqlite::ToSql], |row| {
+                Ok(EmergencyGrantRow {
+                    grant_id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    contact_id: row.get(2)?,
+                    vault_id: row.get(3)?,
+                    grant: row.get(4)?,
+                    wait_seconds: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Deletes a grant and everything hanging off it (owner revocation).
+    pub async fn delete_emergency_grant(&self, grant_id: &[u8]) -> Result<u64, ApiError> {
+        let grant_id = grant_id.to_vec();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "DELETE FROM emergency_grants WHERE grant_id = ?1",
+                [&grant_id as &dyn rusqlite::ToSql],
+            )?;
+            conn.execute(
+                "DELETE FROM emergency_requests WHERE grant_id = ?1",
+                [&grant_id as &dyn rusqlite::ToSql],
+            )?;
+            conn.execute(
+                "DELETE FROM emergency_vault_access WHERE account_id IN
+                   (SELECT account_id FROM vaults WHERE vault_id IN
+                     (SELECT vault_id FROM emergency_grants WHERE grant_id = ?1))",
+                [&grant_id as &dyn rusqlite::ToSql],
+            )?;
+
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    /// The contact opens a request for a grant. One open request per grant.
+    pub async fn create_emergency_request(
+        &self,
+        request_id: &[u8],
+        grant_id: &[u8],
+        contact_id: &[u8],
+        release_at: &str,
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let grant_id = grant_id.to_vec();
+        let contact_id = contact_id.to_vec();
+        let release_at = release_at.to_string();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "INSERT INTO emergency_requests (request_id, grant_id, contact_id, status, release_at, created_at)
+                 VALUES (?1, ?2, ?3, 'open', ?4, ?5)",
+                rusqlite::params![request_id, grant_id, contact_id, release_at, now],
+            );
+            match n {
+                Ok(_) => Ok(true),
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// One emergency request by id.
+    pub async fn emergency_request(
+        &self,
+        request_id: &[u8],
+    ) -> Result<Option<EmergencyRequestRow>, ApiError> {
+        let request_id = request_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request_id, grant_id, contact_id, status, release_at FROM emergency_requests WHERE request_id = ?1",
+            )?;
+            let mut rows = stmt.query([&request_id as &dyn rusqlite::ToSql])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(EmergencyRequestRow {
+                    request_id: row.get(0)?,
+                    grant_id: row.get(1)?,
+                    contact_id: row.get(2)?,
+                    status: row.get(3)?,
+                    release_at: row.get(4)?,
+                })),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// The owner rejects an open request.
+    pub async fn reject_emergency_request(
+        &self,
+        request_id: &[u8],
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+            let n = conn.execute(
+                "UPDATE emergency_requests SET status = 'rejected', decided_at = ?1
+                 WHERE request_id = ?2 AND status = 'open'",
+                rusqlite::params![now, request_id],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Releases a request whose waiting period has ended: marks it released and
+    /// grants read-only vault access to the contact (R-1206: an honest relay
+    /// never releases early — this is the only release path).
+    pub async fn release_emergency_request_if_due(
+        &self,
+        request_id: &[u8],
+        now: &str,
+    ) -> Result<bool, ApiError> {
+        let request_id = request_id.to_vec();
+        let now = now.to_string();
+        self.with_conn(move |conn| {
+
+            let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, String)> = conn
+                .query_row(
+                    "SELECT r.grant_id, g.account_id, g.vault_id, g.contact_id
+                     FROM emergency_requests r JOIN emergency_grants g ON g.grant_id = r.grant_id
+                     WHERE r.request_id = ?1 AND r.status = 'open' AND r.release_at <= ?2",
+                    rusqlite::params![&request_id, &now],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((_grant_id, owner, vault_id, contact)) = row else {
+                return Ok(false);
+            };
+            conn.execute(
+                "UPDATE emergency_requests SET status = 'released', decided_at = ?1 WHERE request_id = ?2",
+                rusqlite::params![now, request_id],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO emergency_vault_access (account_id, vault_id, contact_account_id, granted_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![owner, vault_id, contact, now],
+            )?;
+
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Open emergency requests for grants of an owner account (the owner's inbox).
+    pub async fn emergency_pending_for_owner(
+        &self,
+        account_id: &[u8],
+    ) -> Result<Vec<EmergencyRequestRow>, ApiError> {
+        let account_id = account_id.to_vec();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT r.request_id, r.grant_id, r.contact_id, r.status, r.release_at
+                 FROM emergency_requests r JOIN emergency_grants g ON g.grant_id = r.grant_id
+                 WHERE g.account_id = ?1 AND r.status = 'open' ORDER BY r.created_at",
+            )?;
+            let rows = stmt.query_map([&account_id as &dyn rusqlite::ToSql], |row| {
+                Ok(EmergencyRequestRow {
+                    request_id: row.get(0)?,
+                    grant_id: row.get(1)?,
+                    contact_id: row.get(2)?,
+                    status: row.get(3)?,
+                    release_at: row.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
         .await
     }

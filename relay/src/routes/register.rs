@@ -69,6 +69,10 @@ pub struct RegisterFinishIn {
     pub account_record: AccountRecordIn,
     /// The first device: id, public key and certificate, all hex.
     pub first_device: FirstDeviceIn,
+    /// Phase 12 (R-1210): for an EXISTING account, a hex-encoded signed
+    /// RecoveryCompletion proving a completed, uncancelled recovery.
+    #[serde(default)]
+    pub recovery_proof: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,6 +145,62 @@ pub async fn finish(
         "version": body.account_record.version,
     }))
     .map_err(|_| ApiError::Unavailable)?;
+
+    // Phase 12 gate (R-1210): re-registering an EXISTING account is allowed only
+    // with a signed RecoveryCompletion for a completed, uncancelled recovery.
+    // Old sessions are revoked and the credentials replaced.
+    if state.store().account(&account_id).await?.is_some() {
+        let proof_hex = body.recovery_proof.as_deref().ok_or(ApiError::Conflict)?;
+        let proof_bytes = crate::extract::hex_bytes_max(proof_hex, 4096)?;
+        let proof = studge_core::recovery::approval::RecoveryCompletion::from_cbor(&proof_bytes)
+            .map_err(|_| ApiError::InvalidRequest)?;
+        if proof.account_id != account_id {
+            return Err(ApiError::InvalidRequest);
+        }
+        let owner_key = crate::routes::kt::account_identity_key(&state, &account_id).await?;
+        proof
+            .verify(&owner_key)
+            .map_err(|_| ApiError::InvalidRequest)?;
+        let gate_ok = state
+            .store()
+            .recovery_request_gate(&account_id, &proof.request_id)
+            .await?;
+        if !gate_ok {
+            return Err(ApiError::Forbidden);
+        }
+        let now = state.now()?;
+        state
+            .store()
+            .complete_recovery_request(&proof.request_id, now.as_str())
+            .await?;
+        let replaced = state
+            .store()
+            .replace_account_credentials(&account_id, &record_bytes, &password_file)
+            .await?;
+        if !replaced {
+            return Err(ApiError::Unavailable);
+        }
+        state
+            .store()
+            .delete_sessions_for_account(&account_id)
+            .await?;
+        state
+            .store()
+            .add_device(
+                &account_id,
+                &device_id,
+                &public_key,
+                &certificate,
+                now.as_str(),
+            )
+            .await?;
+        return Ok((
+            axum::http::StatusCode::OK,
+            Json(RegisterFinishOut {
+                account_id: body.account_id,
+            }),
+        ));
+    }
 
     let created = state
         .store()
