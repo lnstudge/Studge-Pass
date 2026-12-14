@@ -498,8 +498,8 @@ aad = { "suite": "v1",
 
 `record_type` is a closed enumeration: `ak`, `bundle/<entry>`, `vk-owner`,
 `vk-share`, `ik`, `item-field`, `op/item`, `op/item-delete`, `op/item-move`,
-`op/membership`, `op/key-rotation`, `recovery-share`, `emergency-grant`,
-`kt-entry`. Anything else is rejected.
+`op/membership`, `op/key-rotation`, `recovery-share`, `recovery-envelope`,
+`emergency-grant`, `kt-entry`. Anything else is rejected.
 
 Rules:
 

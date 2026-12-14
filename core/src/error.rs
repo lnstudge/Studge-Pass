@@ -188,6 +188,39 @@ pub enum CoreError {
     /// A capability signature did not verify against the owner key (SPEC §9.1).
     #[error("capability signature verification failed")]
     CapabilityVerificationFailed,
+
+    /// A recovery policy is malformed, badly signed or epoch-regressed (§10.6).
+    #[error("recovery policy rejected")]
+    RecoveryPolicyRejected,
+
+    /// A recovery request is malformed or rejected (§10.7).
+    #[error("recovery request rejected")]
+    RecoveryRequestRejected,
+
+    /// The typed confirmation code does not match the request (D-1203, R-1201).
+    #[error("confirmation code mismatch")]
+    ConfirmationCodeMismatch,
+
+    /// A guardian approval failed verification (§10.8, R-1204).
+    #[error("recovery approval rejected")]
+    RecoveryApprovalRejected,
+
+    /// Fewer than two distinct guardians approved (§10.8).
+    #[error("insufficient approvals")]
+    InsufficientApprovals,
+
+    /// A valid signed cancellation exists for the request (§10.3).
+    #[error("recovery cancelled")]
+    RecoveryCancelled,
+
+    /// The cancellation window has not ended yet (§10.3).
+    #[error("recovery window still active")]
+    RecoveryWindowActive,
+
+    /// An emergency grant is malformed, badly signed or bound to the wrong
+    /// vault/epoch (§10.4).
+    #[error("emergency grant rejected")]
+    EmergencyGrantRejected,
 }
 
 /// Convenient alias for core results.
