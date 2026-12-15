@@ -320,7 +320,9 @@ pub fn request(account_hex: String, device: String, epoch: u64, out: Option<Stri
     println!("confirmation code: {code}");
     println!("Read this code to each guardian yourself (phone/in person). The guardian's");
     println!("client refuses to approve without it. Never send it to the relay.");
-    println!("(POST /v1/recovery/request with account_id={account_hex} and the request blob; unauthenticated)");
+    println!(
+        "(POST /v1/recovery/request with the account id and the request blob; unauthenticated)"
+    );
     Ok(())
 }
 
