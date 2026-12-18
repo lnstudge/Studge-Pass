@@ -1699,29 +1699,12 @@ pub fn recovery_kit_data(state: &AppState, password: &str) -> Result<KitDataView
     })
 }
 
-/// `recovery_kit_write`: write the self-contained HTML kit to the
-/// user-picked absolute path. Returns `cloud_warning` when the path looks
-/// like a cloud-synced folder (OneDrive/Dropbox/Google Drive/iCloud/...),
-/// which the UI surfaces as a critical warning banner (R-1208). Residual
-/// (recorded in THREAT_MODEL Phase 12b): the frontend supplies both path and
-/// HTML, so a compromised frontend could write attacker-chosen HTML to an
-/// arbitrary absolute path; the approved follow-up is an OS file dialog so
-/// the frontend never supplies the path (D-1207 keeps the JS-side QR).
-pub fn recovery_kit_write(
-    state: &AppState,
-    path: &str,
-    html: &str,
-) -> Result<KitWriteView, ApiError> {
-    let _ = state;
-    if html.len() > 256 * 1024 || !html.contains("<!DOCTYPE html>") {
-        return Err(ApiError::Internal);
-    }
-    let p = Path::new(path);
-    if !p.is_absolute() {
-        return Err(ApiError::Internal);
-    }
+/// True when the path looks like a cloud-synced folder (OneDrive/Dropbox/
+/// Google Drive/iCloud/Box/MEGAsync) — the kit holds the Secret Key and must
+/// not land in a synced folder (R-1208).
+fn looks_cloud_synced(path: &str) -> bool {
     let lower = path.to_lowercase();
-    let cloud = [
+    [
         "onedrive",
         "dropbox",
         "google drive",
@@ -1731,11 +1714,28 @@ pub fn recovery_kit_write(
         "megasync",
     ]
     .iter()
-    .any(|k| lower.contains(k));
-    std::fs::write(p, html).map_err(|_| ApiError::Internal)?;
+    .any(|k| lower.contains(k))
+}
+
+/// `recovery_kit_write`'s testable core: write the self-contained HTML kit to
+/// `path`. The path is chosen by the user in the OS save dialog on the Rust
+/// side (see `commands::recovery_kit_write`) — the frontend never supplies
+/// it, which closes the arbitrary-path write found in the Phase 12b
+/// self-attack review (THREAT_MODEL item 5). Keeps the 256 KiB cap and the
+/// DOCTYPE check; returns `cloud_warning` for cloud-synced folders, which the
+/// UI surfaces as a critical warning banner (R-1208, D-1207).
+pub fn write_kit_file(path: &Path, html: &str) -> Result<KitWriteView, ApiError> {
+    if html.len() > 256 * 1024 || !html.contains("<!DOCTYPE html>") {
+        return Err(ApiError::Internal);
+    }
+    if !path.is_absolute() {
+        return Err(ApiError::Internal);
+    }
+    let cloud = looks_cloud_synced(&path.to_string_lossy());
+    std::fs::write(path, html).map_err(|_| ApiError::Internal)?;
     Ok(KitWriteView {
         cloud_warning: cloud,
-        path: path.to_string(),
+        path: path.to_string_lossy().into_owned(),
     })
 }
 
@@ -2064,4 +2064,71 @@ pub fn emergency_revoke(state: &AppState, grant_hex: &str) -> Result<(), ApiErro
     }
     cfg["emergency_grants"] = serde_json::Value::Array(rows);
     write_config(&state.home, &cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIT_HTML: &str = "<!DOCTYPE html><html><body>kit</body></html>";
+
+    #[test]
+    fn kit_write_rejects_oversized_html() {
+        let big = format!("<!DOCTYPE html>{}", "x".repeat(256 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        assert_eq!(write_kit_file(&path, &big).unwrap_err(), ApiError::Internal);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn kit_write_rejects_non_doctype_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        assert_eq!(
+            write_kit_file(&path, "<html>no doctype</html>").unwrap_err(),
+            ApiError::Internal
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn kit_write_rejects_relative_paths() {
+        assert_eq!(
+            write_kit_file(Path::new("kit.html"), KIT_HTML).unwrap_err(),
+            ApiError::Internal
+        );
+    }
+
+    #[test]
+    fn cloud_detection_flags_synced_folders_only() {
+        assert!(looks_cloud_synced("C:/Users/you/OneDrive/kit.html"));
+        assert!(looks_cloud_synced("/home/you/Dropbox/kit.html"));
+        assert!(looks_cloud_synced("/home/you/Google Drive/kit.html"));
+        assert!(looks_cloud_synced("/home/you/iCloud/kit.html"));
+        assert!(!looks_cloud_synced("C:/Users/you/Desktop/kit.html"));
+        assert!(!looks_cloud_synced("/home/you/Documents/kit.html"));
+    }
+
+    #[test]
+    fn kit_write_writes_and_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        let view = write_kit_file(&path, KIT_HTML).unwrap();
+        assert!(!view.cloud_warning);
+        assert!(view.path.ends_with("kit.html"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), KIT_HTML);
+    }
+
+    #[test]
+    fn kit_write_flags_cloud_warning_for_synced_paths() {
+        // A synced folder that actually exists: tempdir inside a folder whose
+        // name contains a cloud marker.
+        let base = tempfile::tempdir().unwrap();
+        let synced = base.path().join("OneDrive");
+        std::fs::create_dir_all(&synced).unwrap();
+        let path = synced.join("kit.html");
+        let view = write_kit_file(&path, KIT_HTML).unwrap();
+        assert!(view.cloud_warning);
+    }
 }

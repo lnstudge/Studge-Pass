@@ -1189,8 +1189,9 @@ X-Wing `v1-xw-d06` per D-1101, out-of-band 10-digit code per D-1203).
 - **Desktop** (`desktop/src-tauri/src/api.rs`, `commands.rs`, `lib.rs`,
   `desktop/src/screens/Recovery.tsx`, `App.tsx`, `lib/api.ts`, `lib/state.ts`,
   `isolation/isolation.js`): 12 new Tauri commands (isolation allowlist
-  27 → 39, parity-tested): password-gated recovery-kit data + write (absolute
-  path, 256 KiB cap, cloud-folder warning banner; self-contained CSP-locked
+  27 → 39, parity-tested): password-gated recovery-kit data + write (save
+  path picked in the Rust-side OS save dialog per D-1209; 256 KiB cap,
+  cloud-folder warning banner; self-contained CSP-locked
   HTML kit with a QR of the Secret Key only, via the approved qrcode@1.5.4 —
   D-1207), kit confirm, guardians setup (3 KT entries + window hours →
   policy/envelope/share blobs), status (lockout guard; the keystore device
@@ -1215,11 +1216,12 @@ X-Wing `v1-xw-d06` per D-1101, out-of-band 10-digit code per D-1203).
 
 ### How to try it
 
-- Desktop: `pnpm tauri dev` → Recovery screen (LifeBuoy nav): write a kit to
-  a local path, arm guardians with three KT entries, create a request and
-  read the code out of band, approve as a guardian, finish, grant emergency
-  access. The lockout warning also appears on the home and health screens
-  when only one unlock way remains.
+- Desktop: `pnpm tauri dev` → Recovery screen (LifeBuoy nav): write a kit
+  (the native save dialog opens — pick the location yourself), arm guardians
+  with three KT entries, create a request and read the code out of band,
+  approve as a guardian, finish, grant emergency access. The lockout warning
+  also appears on the home and health screens when only one unlock way
+  remains.
 - Preview: `pnpm preview` → http://localhost:4400 → “Phase 12 demo” section.
   Regenerate the demo data with
   `cargo run -p studge-core --example recovery_tour -- --json=docs/preview/demo-phase-12.json`.
@@ -1237,15 +1239,15 @@ X-Wing `v1-xw-d06` per D-1101, out-of-band 10-digit code per D-1203).
 - Relay submission of recovery/emergency blobs from desktop and extension is
   follow-up #80; the pending-recovery banner on the home screen is blocked by
   it (pending requests live on the relay).
-- `recovery_kit_write` takes path + HTML from the frontend, so a compromised
-  frontend could write attacker-chosen HTML to an arbitrary absolute path
-  (mitigations: absolute path required, 256 KiB cap, `<!DOCTYPE html>`
-  required, SK only via the password-gated kit-data command). Recorded in
-  THREAT_MODEL Phase 12b item 5; proposed fix is an OS file dialog so the
-  frontend never supplies the path.
-- The confirmation code stays readable on screen across the 72 h window and
-  `CopyButton` does not clear the OS clipboard (unlike invite/safety codes) —
-  accepted residual, open question in THREAT_MODEL Phase 12b item 10.
+- Fixed in this phase (D-1209): the `recovery_kit_write` arbitrary-path write
+  (THREAT_MODEL Phase 12b item 5, closed) — the command no longer takes a
+  frontend path; the Rust side opens the OS save dialog
+  (`tauri-plugin-dialog` 2.9.0) and writes to the user-picked location.
+- Fixed in this phase (D-1209): copied codes lingering on the OS clipboard —
+  `CopyButton`'s new `clearOnExpire` clears it when the 30 s countdown ends,
+  enabled for the recovery confirmation code and the invite/safety codes.
+  Residual: the request seed, ciphertext blobs, links and the password flow
+  still wipe only JS state — open question in THREAT_MODEL Phase 12b item 10.
 - The cloud-folder warning does not block kit confirmation (D-1207 says
   “warning”).
 

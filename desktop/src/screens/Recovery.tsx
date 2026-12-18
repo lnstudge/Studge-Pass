@@ -84,7 +84,6 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
 
   // Kit flow.
   const [kitPassword, setKitPassword] = useState("");
-  const [kitPath, setKitPath] = useState("");
   const [kitWrite, setKitWrite] = useState<KitWriteView | null>(null);
   const [kitConfirmed, setKitConfirmed] = useState(false);
 
@@ -155,7 +154,9 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
       const data = await api.recoveryKitData(kitPassword);
       setKitPassword(""); // clear the password copy immediately
       const html = await buildKitHtml(data);
-      const written = await api.recoveryKitWrite(kitPath, html);
+      // The save path is picked in the native OS dialog on the Rust side.
+      const written = await api.recoveryKitWrite(html);
+      if (written === null) return; // user cancelled the dialog
       setKitWrite(written);
       await refresh();
     });
@@ -259,15 +260,8 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
               autoComplete="current-password"
             />
           </Field>
-          <Field label={t("recovery.kitPath")} hint={t("recovery.kitPathHint")}>
-            <Input
-              value={kitPath}
-              onChange={(e) => setKitPath(e.target.value)}
-              placeholder={t("recovery.kitPathPlaceholder")}
-            />
-          </Field>
           <div className="sd-row">
-            <Button onClick={() => void doKit()} disabled={busy || !kitPassword || !kitPath}>
+            <Button onClick={() => void doKit()} disabled={busy || !kitPassword}>
               {t("recovery.kitWrite")}
             </Button>
             {kitWrite && !kitConfirmed && (
@@ -426,7 +420,7 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
                 {t("recovery.codeBanner")}
               </Banner>
               <p className="sd-confirm-code">{request.confirmation_code}</p>
-              <CopyButton value={request.confirmation_code} label={t("common.copy")} />
+              <CopyButton value={request.confirmation_code} label={t("common.copy")} clearOnExpire />
               <Field label={t("recovery.requestBlob")}>
                 <Input readOnly value={request.request} />
               </Field>

@@ -375,9 +375,14 @@ export async function recoveryKitData(password: string): Promise<KitDataView> {
   return invoke<KitDataView>("recovery_kit_data", { password });
 }
 
-export async function recoveryKitWrite(path: string, html: string): Promise<KitWriteView> {
+/**
+ * Writes the kit HTML via the Rust-side OS save dialog — the user picks the
+ * path, the frontend never supplies one (Phase 12b fix). Resolves to null
+ * when the user cancels the dialog.
+ */
+export async function recoveryKitWrite(html: string): Promise<KitWriteView | null> {
   if (!isTauri()) throw new Error("not running inside Tauri");
-  return invoke<KitWriteView>("recovery_kit_write", { path, html });
+  return invoke<KitWriteView | null>("recovery_kit_write", { html });
 }
 
 export async function recoveryKitConfirm(): Promise<void> {

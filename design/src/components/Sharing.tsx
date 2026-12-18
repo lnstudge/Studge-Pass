@@ -21,8 +21,9 @@ export type SafetyCodePanelProps = {
 
 /**
  * Safety-code panel (SPEC §9.4). The code is held in component state and
- * wiped when the clipboard auto-clear fires (same 30 s timeout as passwords,
- * CopyButton/COPY_SECONDS) — after expiry the digits are no longer in the DOM.
+ * wiped when the copy countdown fires (same 30 s timeout as passwords,
+ * CopyButton/COPY_SECONDS) — after expiry the digits are no longer in the
+ * DOM and the OS clipboard is cleared (clearOnExpire).
  */
 export function SafetyCodePanel({ code, otherLabel, className }: SafetyCodePanelProps) {
   const [shown, setShown] = useState<string | null>(code);
@@ -42,7 +43,7 @@ export function SafetyCodePanel({ code, otherLabel, className }: SafetyCodePanel
             {shown}
           </p>
           <div className="sd-row">
-            <CopyButton value={shown} label="Copy code" onExpire={() => setShown(null)} />
+            <CopyButton value={shown} label="Copy code" clearOnExpire onExpire={() => setShown(null)} />
             <QrCode value={shown} label="Safety code QR" size={128} />
           </div>
         </>
@@ -73,7 +74,8 @@ export type InviteCardProps = {
  * Invite card (SPEC §9.6). The link and the code are shown as separate,
  * separately-copyable values; the QR encodes the code only, never the link —
  * the two travel by different channels, and the UI says so (D-1109).
- * Both copies auto-clear after COPY_SECONDS.
+ * Both copies wipe from the DOM after COPY_SECONDS; the code copy also
+ * clears the OS clipboard (clearOnExpire) — the link does not.
  */
 export function InviteCard({ link, code, role, expiresAt, className }: InviteCardProps) {
   const [linkShown, setLinkShown] = useState<string | null>(link);
@@ -118,7 +120,7 @@ export function InviteCard({ link, code, role, expiresAt, className }: InviteCar
                 {codeShown}
               </p>
               <div className="sd-row">
-                <CopyButton value={codeShown} label="Copy code" onExpire={() => setCodeShown(null)} />
+                <CopyButton value={codeShown} label="Copy code" clearOnExpire onExpire={() => setCodeShown(null)} />
                 <QrCode value={codeShown} label="Invite code QR (code only, never the link)" size={128} />
               </div>
             </>

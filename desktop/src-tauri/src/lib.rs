@@ -12,6 +12,7 @@ pub fn run() {
     let home = api::home_dir();
     let state = api::AppState::new(home);
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::init_account,

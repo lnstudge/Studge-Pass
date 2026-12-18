@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 // Phase 12 Recovery screen regression tests: hostile device names and grant
 // data render as inert text (no markup execution), the approve action stays
-// gated on an explicitly typed 10-digit code (never auto-approves), and the
+// gated on an explicitly typed 10-digit code (never auto-approves), the
 // lockout-guard banner renders on the Recovery screen and the home/health
-// banner only when the guard warns.
+// banner only when the guard warns, the kit write never takes a path from
+// the frontend (Rust-side OS save dialog), and copying the confirmation code
+// clears the OS clipboard after the countdown.
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoot, type Root } from "react-dom/client";
+
+// jsdom has no clipboard; stub it so copy flows resolve and can be asserted.
+const writeText = vi.fn().mockResolvedValue(undefined);
+Object.assign(navigator, { clipboard: { writeText } });
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -61,6 +67,7 @@ const PAYLOAD = '<img src=x onerror=window.__xss=1>';
 
 beforeEach(() => {
   (window as unknown as { __xss?: number }).__xss = 0;
+  writeText.mockClear();
 });
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -134,5 +141,118 @@ describe("Recovery screen (SPEC 10)", () => {
       await Promise.resolve();
     });
     expect(container.textContent).toBe("");
+  });
+
+  // --- Kit write: the frontend never supplies a path (Rust-side dialog) ---
+
+  function setInputValue(input: HTMLInputElement, value: string) {
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    act(() => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  function clickButton(container: HTMLElement, text: string): HTMLButtonElement {
+    const btn = [...container.querySelectorAll("button")].find((b) => b.textContent === text);
+    expect(btn, `button "${text}" exists`).toBeDefined();
+    return btn as HTMLButtonElement;
+  }
+
+  const KIT_DATA = {
+    account_id: "ab".repeat(16),
+    secret_key: "SP1-DEMO-ONLY-DEMO-ONLY-DEMO",
+    relay_url: "https://relay.invalid",
+    created_at: "2026-01-01T00:00:00Z",
+  };
+
+  it("kit write sends only the HTML — no path from the frontend", async () => {
+    vi.mocked(api.recoveryKitData).mockResolvedValue(KIT_DATA);
+    vi.mocked(api.recoveryKitWrite).mockResolvedValue({
+      path: "C:/safe/kit.html",
+      cloud_warning: false,
+    });
+    const onError = vi.fn();
+    const { container } = mount(createElement(Recovery, { onError }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    setInputValue(
+      container.querySelector('input[type="password"]') as HTMLInputElement,
+      "correct horse battery staple",
+    );
+    const writeBtn = clickButton(container, "recovery.kitWrite");
+    expect(writeBtn.hasAttribute("disabled")).toBe(false);
+    await act(async () => {
+      writeBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      // kitData -> QR build -> kitWrite are async; let them settle.
+      await new Promise((r) => setTimeout(r, 250));
+    });
+    expect(onError).not.toHaveBeenCalled();
+    const write = vi.mocked(api.recoveryKitWrite);
+    expect(write).toHaveBeenCalledTimes(1);
+    // Exactly one argument: the HTML. No path parameter exists anymore.
+    expect(write.mock.calls[0]).toHaveLength(1);
+    expect(write.mock.calls[0][0]).toContain("<!DOCTYPE html>");
+    expect(container.textContent).toContain("recovery.kitWritten");
+  });
+
+  it("cancelling the save dialog shows no banner and no error", async () => {
+    vi.mocked(api.recoveryKitData).mockResolvedValue(KIT_DATA);
+    vi.mocked(api.recoveryKitWrite).mockResolvedValue(null);
+    const onError = vi.fn();
+    const { container } = mount(createElement(Recovery, { onError }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    setInputValue(
+      container.querySelector('input[type="password"]') as HTMLInputElement,
+      "correct horse battery staple",
+    );
+    await act(async () => {
+      clickButton(container, "recovery.kitWrite").dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+      await new Promise((r) => setTimeout(r, 250));
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain("recovery.kitWritten");
+  });
+
+  it("copying the confirmation code clears the OS clipboard after the countdown", async () => {
+    const { container } = mount(createElement(Recovery, { onError: () => undefined }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      clickButton(container, "recovery.createRequest").dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    const codeEl = container.querySelector(".sd-confirm-code");
+    expect(codeEl?.textContent).toBe("1234567890");
+    const copyBtn = codeEl!.nextElementSibling as HTMLButtonElement;
+    expect(copyBtn.tagName).toBe("BUTTON");
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        copyBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(writeText).toHaveBeenCalledWith("1234567890");
+      act(() => {
+        vi.advanceTimersByTime(31 * 1000);
+      });
+      expect(writeText).toHaveBeenCalledWith("");
+      // The code stays readable on screen (out-of-band flow); only the OS
+      // clipboard is cleared.
+      expect(container.querySelector(".sd-confirm-code")?.textContent).toBe("1234567890");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

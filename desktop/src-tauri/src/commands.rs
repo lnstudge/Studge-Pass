@@ -240,13 +240,36 @@ pub async fn recovery_kit_data(
     api::recovery_kit_data(&state, &password).map_err(map_err)
 }
 
+/// `recovery_kit_write`: the save path is chosen by the user in the native
+/// OS save dialog on the Rust side — the frontend never supplies a path
+/// (Phase 12b fix; THREAT_MODEL Phase 12b self-attack item 5). The dialog
+/// blocks, so pick + write run on a blocking thread. Returns `None` when the
+/// user cancels the dialog (not an error).
 #[tauri::command]
 pub async fn recovery_kit_write(
-    state: State<'_, AppState>,
-    path: String,
+    app: tauri::AppHandle,
     html: String,
-) -> Result<api::KitWriteView, String> {
-    api::recovery_kit_write(&state, &path, &html).map_err(map_err)
+) -> Result<Option<api::KitWriteView>, String> {
+    let html = Zeroizing::new(html);
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("Save Studge Pass recovery kit")
+            .set_file_name("studge-recovery-kit.html")
+            .add_filter("HTML", &["html"])
+            .blocking_save_file();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let path = picked
+            .into_path()
+            .map_err(|_| map_err(api::ApiError::Internal))?;
+        api::write_kit_file(&path, &html).map(Some).map_err(map_err)
+    })
+    .await
+    .map_err(|_| map_err(api::ApiError::Internal))?
 }
 
 #[tauri::command]
