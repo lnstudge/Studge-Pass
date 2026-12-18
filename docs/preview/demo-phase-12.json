@@ -1,0 +1,69 @@
+{
+  "accounts": [
+    {
+      "account_id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+      "name": "Owner (demo)",
+      "role": "owner"
+    },
+    {
+      "account_id": "61616161616161616161616161616161",
+      "name": "Guardian 1 (demo)",
+      "role": "guardian"
+    },
+    {
+      "account_id": "62626262626262626262626262626262",
+      "name": "Guardian 2 (demo)",
+      "role": "guardian"
+    },
+    {
+      "account_id": "63636363636363636363636363636363",
+      "name": "Guardian 3 (demo)",
+      "role": "guardian"
+    }
+  ],
+  "confirmation_code": "3083177075",
+  "demo_only": true,
+  "emergency": {
+    "contact": "63636363636363636363636363636363",
+    "grant_id": "cc886e41dba0133443fdd3064cdff253",
+    "vault_id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+    "wait_days": 7
+  },
+  "generated_by": "cargo run -p studge-core --example recovery_tour -- --json=<path>",
+  "lockout": {
+    "warn": false,
+    "ways": 4
+  },
+  "timeline": [
+    {
+      "detail": "epoch 1 · window 72 h · 3 sealed shares",
+      "step": 1,
+      "title": "Guardian set armed"
+    },
+    {
+      "detail": "request 99edc3c37e5601e987ce01dc6fea417c · device 'new laptop'",
+      "step": 2,
+      "title": "New device creates a request"
+    },
+    {
+      "detail": "10-digit code 3083177075 — never sent to the relay",
+      "step": 3,
+      "title": "Confirmation code read out of band"
+    },
+    {
+      "detail": "guardian 1 (share 1) + guardian 2 (share 2); a wrong code is refused",
+      "step": 4,
+      "title": "Two guardians approve"
+    },
+    {
+      "detail": "72 h — the owner could cancel any time before this",
+      "step": 5,
+      "title": "Cancellation window elapses"
+    },
+    {
+      "detail": "finish_recovery unwrapped the account key; new Secret Key issued (D-1204)",
+      "step": 6,
+      "title": "Recovered"
+    }
+  ]
+}

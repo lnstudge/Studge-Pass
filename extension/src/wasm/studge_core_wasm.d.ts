@@ -13,6 +13,16 @@ export function create_passkey(origin_url: string, rp_id: string, user_handle_b6
  */
 export function delete_item(id_hex: string): void;
 
+export function emergency_grant(contact_entry_hex: string, vault_id_hex: string, wait_days: bigint): any;
+
+export function emergency_list(): string;
+
+export function emergency_reject(request_hex: string): any;
+
+export function emergency_request(grant_hex: string): any;
+
+export function emergency_revoke(grant_hex: string): void;
+
 export function export_cxf(): string;
 
 export function export_store(): string;
@@ -72,6 +82,22 @@ export function matches_for_url(page_url: string): any;
 
 export function passkeys_for_rp(rp_id: string): any;
 
+export function recovery_approve(request_hex: string, code: string, share_hex: string, share_index: number): string;
+
+export function recovery_cancel(request_hex: string): string;
+
+export function recovery_confirmation_code(request_hex: string): string;
+
+export function recovery_finish(request_hex: string, envelope_hex: string, bundle_hex: string, approvals_json: string, request_seed_hex: string, policy_hex: string, kt_entries_json: string): any;
+
+export function recovery_guardians_setup(entries_json: string, window_hours: bigint): any;
+
+export function recovery_kit_confirm(): void;
+
+export function recovery_request_create(account_hex: string, device_name: string, epoch: bigint): any;
+
+export function recovery_status(): any;
+
 export function reveal_field(id_hex: string, field: string): string;
 
 export function rp_id_allowed(origin_url: string, rp_id: string): boolean;
@@ -115,6 +141,11 @@ export interface InitOutput {
     readonly add_item: (a: any) => [number, number, number];
     readonly create_passkey: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: any) => [number, number, number];
     readonly delete_item: (a: number, b: number) => [number, number];
+    readonly emergency_grant: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly emergency_list: () => [number, number, number, number];
+    readonly emergency_reject: (a: number, b: number) => [number, number, number];
+    readonly emergency_request: (a: number, b: number) => [number, number, number];
+    readonly emergency_revoke: (a: number, b: number) => [number, number];
     readonly export_cxf: () => [number, number, number, number];
     readonly export_store: () => [number, number, number, number];
     readonly generate_password: (a: number, b: number) => [number, number, number, number];
@@ -137,6 +168,14 @@ export interface InitOutput {
     readonly lock: () => [number, number, number];
     readonly matches_for_url: (a: number, b: number) => [number, number, number];
     readonly passkeys_for_rp: (a: number, b: number) => [number, number, number];
+    readonly recovery_approve: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly recovery_cancel: (a: number, b: number) => [number, number, number, number];
+    readonly recovery_confirmation_code: (a: number, b: number) => [number, number, number, number];
+    readonly recovery_finish: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
+    readonly recovery_guardians_setup: (a: number, b: number, c: bigint) => [number, number, number];
+    readonly recovery_kit_confirm: () => [number, number];
+    readonly recovery_request_create: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
+    readonly recovery_status: () => [number, number, number];
     readonly reveal_field: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly rp_id_allowed: (a: number, b: number, c: number, d: number) => number;
     readonly search_items: (a: number, b: number) => [number, number, number];

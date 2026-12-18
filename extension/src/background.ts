@@ -772,6 +772,11 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         if (typeof msg.otherEntryHex !== "string") return { type: "error", error: "bad input" };
         return { type: "share-safety-code", code: c.share_safety_code(msg.otherEntryHex) };
       }
+      case "recovery-status": {
+        // Banner only (SPEC §10.10): armed state + lockout guard. No secrets.
+        const status = c.recovery_status() as Record<string, unknown>;
+        return { type: "recovery-status", status };
+      }
       case "get-settings":
         settings = await loadSettings();
         return { type: "settings", settings };
