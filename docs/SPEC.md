@@ -172,7 +172,8 @@ different content (§6.1).
 
 **Material.** The Secret Key is **128 random bits** (16 bytes) from `OsRng`,
 generated once on the first device and never changed for the life of the
-account. It is shown once at creation, printed in the recovery kit, and stored
+account, **except at a completed recovery (§10.9), where a new Secret Key is
+generated and a new recovery kit is printed** (D-1204). It is shown once at creation, printed in the recovery kit, and stored
 on each device in the OS keystore where one exists. Because 128 bits need 26
 base32 characters (130 bits), the two most significant bits are always zero and
 a decoder MUST reject a string where either is set.
@@ -437,6 +438,7 @@ keys](diagrams/key-hierarchy.svg)
 | Event | What happens |
 | --- | --- |
 | Password change | New `account_salt`, new Argon2id run, new MUK; the AK envelope is re-wrapped and the old one deleted. The Secret Key is unchanged. |
+| Completed recovery | New Secret Key + new kit (§10.9, D-1204); new `account_salt`, new MUK, new AK envelope, new OPAQUE record signed by the identity key; old sessions revoked; guardians re-armed at `recovery_epoch + 1` |
 | KDF parameter upgrade | Same flow as a password change, with stronger parameters. Forward-only. |
 | Adding a device | New device key + certificate; the AK is *not* rotated (the new device receives the bundle through the normal encrypted sync). |
 | Revoking a device | Signed revocation; no key rotation (a revoked device already had the keys). |
@@ -496,8 +498,8 @@ aad = { "suite": "v1",
 
 `record_type` is a closed enumeration: `ak`, `bundle/<entry>`, `vk-owner`,
 `vk-share`, `ik`, `item-field`, `op/item`, `op/item-delete`, `op/item-move`,
-`op/membership`, `op/key-rotation`, `recovery-share`, `emergency-grant`,
-`kt-entry`. Anything else is rejected.
+`op/membership`, `op/key-rotation`, `recovery-share`, `recovery-envelope`,
+`emergency-grant`, `kt-entry`. Anything else is rejected.
 
 Rules:
 
@@ -526,6 +528,9 @@ one file (`core/src/crypto/labels.rs`, Phase 2):
 | `studge/v1/op-payload` | op payload key from VK | `vault_id` |
 | `studge/v1/vk-share` | HPKE `info` context for shared vaults | — |
 | `studge/v1/recovery-share` | guardian share encryption context | — |
+| `studge/v1/recovery-ak` | `k_rec` envelope wrap key from the Recovery Key `S` (§10.2) | `account_id` |
+| `studge/v1/recovery-confirm` | recovery confirmation-code XOF input (§10.7) | — |
+| `studge/v1/recovery-policy` | signature domain for the recovery policy (§10.6) | — |
 | `studge/v1/emergency-grant` | emergency-access grant context | — |
 | `studge/v1/kt-entry` | key-transparency leaf context | — |
 | `studge/v1/safety-code` | safety-code digest | — |
@@ -816,6 +821,24 @@ Token rules:
 | `POST /v1/invites/:invite_id/accept` | token | `acceptance` (§9.6; never the code) | `202` or `410`/`429` |
 | `GET /v1/invites/pending` | token | — | array of pending acceptances for the caller's invites |
 | `POST /v1/invites/:invite_id/consume` | token | — | `200` (marks single-use; owner's client calls this after the MAC verifies) |
+| `PUT /v1/recovery/policy` | token (owner) | signed recovery policy (§10.6) | `200` |
+| `GET /v1/recovery/policy` | token | — | policy or `404` |
+| `PUT /v1/recovery/envelope` | token (owner) | `k_rec` envelope (§10.2) | `200` |
+| `POST /v1/recovery/shares` | token (owner) | sealed guardian shares (§10.2) | `201` |
+| `GET /v1/recovery/share` | token (guardian) | — | own sealed share or `404` |
+| `POST /v1/recovery/request` | — (unauthenticated; §10.11) | recovery request (§10.7) | `202`, same shape for unknown accounts |
+| `GET /v1/recovery/request/:id` | — | — | request status |
+| `POST /v1/recovery/request/:id/approve` | token (guardian) | sealed approval + signature (§10.8) | `201` |
+| `GET /v1/recovery/request/:id/approvals` | — | — | released only after the window ends (§10.3) |
+| `POST /v1/recovery/request/:id/cancel` | token (owner device) | signed cancellation | `200` |
+| `GET /v1/recovery/pending` | token | — | active request for the account (§10.3, R-0111) |
+| `POST /v1/emergency/grants` | token (owner) | signed grants (§10.4) | `201` |
+| `GET /v1/emergency/grants` | token | — | list |
+| `DELETE /v1/emergency/grants/:id` | token (owner) | signed revocation | `200` |
+| `POST /v1/emergency/requests` | token (contact) | access request | `201` |
+| `POST /v1/emergency/requests/:id/reject` | token (owner) | signed rejection | `200` |
+| `GET /v1/emergency/requests/:id` | token (contact) | — | wrapped keys only after the waiting period (§10.4) |
+| `GET /v1/emergency/pending` | token (owner) | — | open emergency requests |
 
 Phase 11 additions (D-1104/D-1105/D-1107):
 
@@ -848,6 +871,10 @@ Semantics that matter:
   the `vault_members` access table (§9.1); the relay validates their structure,
   sizes, auth, quotas and rate limits, and the KT entry's signature against the
   pinned log rules, but never trusts the table or the log for plaintext.
+- Phase 12 adds the recovery and emergency endpoints listed above (§10.11).
+  `POST /v1/register/finish` for an **existing** account is accepted only when
+  a completed, uncancelled recovery exists for it and the new record is signed
+  by the account identity key (§10.9, R-1210); old sessions are revoked.
 
 ### 7.5 Account record shape
 
@@ -1250,71 +1277,227 @@ new-vault flow. Templates are part of the signed core and are never fetched
 from the network. The UI (Part B) offers the template in the vault-creation
 dialog.
 
-## 10. Recovery and emergency access (summary; full design in Phase 12)
+## 10. Recovery and emergency access (Phase 12 design)
 
 ### 10.1 The recovery kit
 
-A printable page holding: the `account_id`, the `SP1-…` Secret Key, the date, and
-instructions. It never holds the master password. Losing the kit but keeping a
-device is fine; losing every device *and* the kit is unrecoverable by design (G4).
+The kit is a single self-contained HTML file generated locally: inline CSS,
+no external fonts, scripts or images, and a strict CSP meta tag
+(`default-src 'none'; style-src 'unsafe-inline'`). It holds the
+`account_id`, the `SP1-…` Secret Key, a QR code encoding the same kit payload,
+the relay URL, the date and plain instructions. It **never** holds the master
+password. Showing it again requires the master password (§4.2). “PDF” means
+the OS print-to-PDF of that page; no PDF library is used (D-1207).
+
+The kit is saved only to a path the user picks, with a warning against
+cloud-synced folders (R-1208). The CLI never writes it implicitly: `studge
+init` prints a reminder, and `studge recovery kit --out <path>` writes it
+explicitly. The CLI kit carries no QR code (no Rust QR crate; D-1207).
+
+Losing the kit but keeping a device is fine; losing every device *and* the
+kit is unrecoverable unless a guardian set is armed (§10.2) — that is G4.
 
 ### 10.2 Guardian recovery (2-of-3)
 
-**Primitive.** Replicated XOR secret sharing, built only from approved
-primitives: `OsRng` and XOR. No third-party crate is used (D-0115, approved).
-
-**Sharing.** At setup the client generates a random 256-bit **Recovery Key** `S`
-and stores an additional AK envelope under
-`k_rec = HKDF(S, "studge/v1/recovery-ak")` on the relay. Recovery therefore
-restores the account key, not the old password; the user sets a new password
-afterwards. Then:
+**Primitive (D-0115, D-1201).** Replicated XOR secret sharing, built only from
+approved primitives (`OsRng` and XOR); no third-party crate. The phase brief's
+`vsss-rs` suggestion is superseded by D-0115. At setup the client generates a
+random 256-bit **Recovery Key** `S` (held in `Zeroizing` buffers) and stores an
+additional AK envelope on the relay, sealed with
+`k_rec = HKDF-SHA256(ikm = S, salt = account_id, info = "studge/v1/recovery-ak", L = 32)`
+under the account-scoped `ak` AAD with `field_name = "k_rec"` (§5.3). Recovery
+therefore restores the account key, not the old password; the user sets a new
+password afterwards (§10.9). Then:
 
 1. Draw two 32-byte pads `R1`, `R2` from `OsRng`; compute `R3 = R1 ⊕ R2 ⊕ S`.
 2. Guardian `i` (`i` ∈ {1, 2, 3}) receives the pair `(R_i, R_(i+1 mod 3))` —
    two of the three pads, 64 bytes, labelled with `share_index = i`.
-3. Each share is sealed with HPKE (RFC 9180, X25519 / HKDF-SHA256 /
-   ChaCha20-Poly1305) to that guardian's identity encryption key, with
-   `aad = CBOR{suite, account_id, guardian_id, share_index,
-   record_type: "recovery-share"}`. The sealed share is stored on the relay.
+3. Each share is sealed with HPKE (RFC 9180) base mode, suite **`v1-xw-d06`**
+   (X-Wing hybrid KEM; D-1202 extends D-1101 from share-wraps to recovery), to
+   that guardian's X-Wing public key resolved through key transparency (§9.3),
+   fail-closed on any proof failure, with `info = CBOR{suite, scope:
+   account_id, record_type: "recovery-share", guardian_id,
+   guardian_key_fingerprint, share_index, recovery_epoch}` and the
+   account-scoped `recovery-share` AAD (§5.3). The sealed share is stored on the
+   relay; the relay never sees a pad or `S`.
 
 **Reconstruction.** Any two guardians hold all three pads between them: XOR the
 three pads and the result is `S`. A single share is two uniform 32-byte values
 and reveals nothing about `S` — the scheme is information-theoretically 2-of-3.
-A wrong or corrupted combination fails the AEAD on the `k_rec` envelope, which is
-a hard error; there is no partial recovery and no “try another pair” path that
-silently accepts bad data.
+A wrong or corrupted combination fails the AEAD on the `k_rec` envelope, which
+is a hard error; there is no partial recovery and no “try another pair” path
+that silently accepts bad data.
 
-**Approval flow.** Two guardians approve; the client reconstructs `S`, unwraps
-the account key, and re-wraps it to the recovering device after the cancellation
-window (§10.3).
+**Known-answer vectors.** The Phase 12 tests pin KATs with patterned,
+low-entropy inputs (`S = [0x11; 32]`, `R1 = 0x00..=0x1f`, `R2 = [0xa5; 32]`):
+the expected `R3`, the exact share bytes for each index, the HPKE `info`/AAD
+bytes, and reconstruction for pairs (1,2), (2,3) and (3,1). The vectors live in
+the tests, not in this document.
 
-**Test vectors (Phase 12).** Phase 12 MUST publish known-answer vectors: a fixed
-`S`, `R1` and `R2` with the expected `R3`, the exact share bytes for each index,
-the HPKE AAD bytes, and reconstruction results for pairs (1,2), (2,3) and (3,1).
-The vectors live in the Phase 12 tests, not in this document.
+**Guardian setup and the recovery policy.** Three distinct accounts, none of
+them the owner, each with a KT entry; the UI strongly prefers contacts already
+verified with a safety code (§9.4) and warns on unverified ones. The guardian
+set, `recovery_epoch` and the cancellation window are stored in an
+**owner-signed recovery policy** (§10.6) so the relay cannot change them.
+Changing guardians generates a new `S`, a new `k_rec` envelope and new shares at
+`recovery_epoch + 1`, and asks the relay to delete the old shares. Residual,
+stated plainly: the AK does not change, so if a malicious relay kept the old
+envelope, two **old** guardians could still recover (R-1203); §10.9 therefore
+re-arms with a fresh `S` immediately after every completed recovery.
 
-### 10.3 The 72-hour cancellation window
+### 10.3 The cancellation window and notification (R-0111)
 
-After two guardian approvals, every other device of the owner is notified and
-has 72 hours to cancel. Only after the window does the recovering device receive
-the re-wrapped key. The window is enforced by the relay (it withholds the
-wrapped key until it expires) **and** by clients (a device that sees a recovery
-in progress warns the user). A malicious relay can shorten the wait; the client
-warning is the backstop.
+After the second guardian approval the relay starts the window (default 72 h;
+the owner picks 24 h–30 days in the signed policy) and withholds the sealed
+approvals until it ends. Every client of the account checks
+`GET /v1/recovery/pending` on unlock and on every sync (§10.11) and shows a
+blocking banner with the request's device name, time and confirmation code,
+plus a Cancel action. Cancellation is signed by the identity key or a certified
+device key; the relay MUST honour it, and the requester's client MUST refuse to
+finish once it sees a valid cancellation — even if the relay released the
+approvals anyway. Guardians' apps also show the request state. No email, SMS or
+push: no PII on the relay.
 
-### 10.4 Emergency access
+Residuals, stated plainly: a malicious relay can shorten the window, release
+early, or hide the request from the owner's devices (R-1202). Client-side
+backstops: after any completed recovery, every old device sees the signed
+“recovered” event and the new device certificate on its next sync and shows a
+blocking alert; the window is enforced by the relay **and** by clients.
 
-An owner-defined contact receives a copy of the account key wrapped to their
-identity key, sealed until a waiting period the owner chose (for example 7 days)
-has passed without cancellation. Same cancellation rule as §10.3. Details in
-Phase 12.
+### 10.4 Emergency access (vault-scoped grants, D-1205)
+
+An earlier draft wrapped the whole **account key** to the contact; that also
+hands over the identity signing key, so the contact could impersonate the
+owner. v1 therefore uses **vault-scoped grants**: the owner picks vaults, and
+the client pre-wraps each chosen vault's current VK to the contact's X-Wing
+public key (resolved through KT, §9.3), suite `v1-xw-d06`, record type
+`emergency-grant`, `info = CBOR{suite, account_id, contact_id, vault_id,
+key_epoch, grant_id}`, signed by the owner's identity key. The contact never
+gets identity keys, other vaults, or the ability to sign as the owner.
+
+The contact requests access; if the owner does not reject within the waiting
+period (1–30 days, fixed in the signed grant), the relay releases the wrapped
+keys and grants read-only relay access to those vaults (an `emergency` role in
+the access table, migration 0005, §9.1-style; honest clients treat it like a
+viewer). Pre-wrapping is what makes this work when the owner is dead or
+unreachable, but it makes the relay the time lock: a relay colluding with the
+contact can release early (R-1206, accepted for v1; drand-style outside
+beacons are out of scope).
+
+Rules: a vault-key rotation (§9.5) MUST re-wrap every active grant for that
+vault to the new epoch; revoking a contact deletes their grants, and if the
+contact ever had a request open, the client offers a vault-key rotation,
+because the relay may already have released the key (R-1207).
 
 ### 10.5 Recovery threat notes
 
 Guardians never hold the vault key, only shares of a recovery key that is
-useless without a second guardian. A guardian who is compromised contributes one
-share; two colluding guardians can recover — that is the design. The printed kit
-is the weakest link against physical theft (R-0109).
+useless without a second guardian. A guardian who is compromised contributes
+one share; two colluding guardians can recover — that is the design (R-1203).
+The printed kit is the weakest link against physical theft (R-0109, R-1208).
+The relay-forged request is the attack the summary missed: §10.7's confirmation
+code is the defense (R-1201).
+
+### 10.6 The recovery policy
+
+```cddl
+recovery_policy = { "suite": "v1", "type": "recovery-policy",
+                    "account_id": bstr .size 16,
+                    "guardians": [ { "account_id": bstr .size 16,
+                                     "key_fingerprint": bstr .size 32 } ], ; exactly 3, distinct, != owner
+                    "recovery_epoch": uint,
+                    "window_seconds": uint,   ; 24 h .. 30 d
+                    "issued_at": uint }
+```
+
+Signed by the owner's identity key over the BLAKE3 digest with domain string
+`studge/v1/recovery-policy` (§5.4, D-0207). Stored on the relay, which
+verifies structure and signature against the account record but never trusts
+it for plaintext. `recovery_epoch` increases by exactly 1 on every guardian
+change; clients refuse a policy with a lower epoch than one already applied
+(same rule as §9.1 membership).
+
+### 10.7 Recovery request and the confirmation code (D-1203, R-1201)
+
+A new device generates a fresh X-Wing request key pair and a request
+`{account_id, request_id, request_pubkey, device_name, created_at,
+recovery_epoch}`. The relay could create its own request, or swap
+`request_pubkey`, and collect two guardian shares; with the `k_rec` envelope
+it already stores, that is the account key. Defense: the new device shows a
+**recovery confirmation code**
+
+```
+code = decimal( BE_uint64( XOF("studge/v1/recovery-confirm" || canonical_cbor(request))[0..8] )
+                mod 10^10 )
+```
+
+rendered as 10 digits with leading zeros, where XOF is BLAKE3-XOF. 10 digits ≈
+2^33.2 — enough for a one-shot binding: each request is displayed once and can
+be approved at most once per guardian, and the code is computed locally on both
+sides and **never sent to the relay**. The owner reads it to each guardian out
+of band (phone or in person); the guardian's client refuses to approve until
+the guardian has typed the matching code (constant-time compare, §10.8). There
+is no auto-approve path.
+
+### 10.8 Approval
+
+A guardian's client opens its sealed share (X-Wing, with the §10.2 `info`/AAD
+binding), re-seals the share to `request_pubkey` with `info = CBOR{suite,
+account_id, request_id, request_hash = BLAKE3(canonical_cbor(request)),
+share_index, recovery_epoch, record_type: "recovery-approval"}`, and signs the
+approval with the guardian's identity key. The requester verifies the signature
+against the guardian's KT entry (§9.3), refuses approvals for another request or
+an older epoch, refuses two approvals with the same `share_index`, and requires
+two distinct guardians — one approval is never enough. A wrong pair fails the
+`k_rec` AEAD as a hard error (§10.2).
+
+### 10.9 Finishing recovery; Secret Key rotation (D-1204)
+
+After the window ends and no valid cancellation exists, the requester combines
+two approvals, obtains `S`, unwraps the AK, sets a new master password (new
+`account_salt`, new Argon2id run, new MUK, re-wrapped AK envelope), registers a
+new OPAQUE record, and certifies itself with the identity key. The relay allows
+OPAQUE re-registration for an existing account **only** when a completed,
+uncancelled recovery exists and the new record is signed by the account identity
+key; old sessions are revoked (R-1210). Then the client generates a **new
+Secret Key** — the one exception to §4.2 — prints a new kit (the old kit is
+presumed lost or compromised, and the AK does not depend on the Secret Key),
+and immediately re-arms the guardians with a fresh `S` at `recovery_epoch + 1`,
+so the used shares and approvals become worthless (§10.2).
+
+### 10.10 Lockout guard (D-1208)
+
+Core computes an account's “ways to unlock”: a device with the Secret Key
+stored in the keystore, a printed kit the user confirmed they saved, an armed
+guardian set (policy present, `recovery_epoch ≥ 1`, shares stored), and active
+emergency grants. When only one way remains, the UI warns. The check lives in
+core (`recovery::lockout_guard`) and is used by the health dashboard (§8) and
+the desktop home screen.
+
+### 10.11 Relay surface for recovery and emergency access
+
+Migration `0005` adds: `recovery_policy`, `recovery_envelope`,
+`recovery_shares`, `recovery_requests`, `recovery_approvals`,
+`recovery_cancellations`, `emergency_grants`, `emergency_requests`. Endpoints
+(§7.4): `PUT/GET /v1/recovery/policy`, `PUT /v1/recovery/envelope`,
+`POST /v1/recovery/shares`, `GET /v1/recovery/share`,
+`POST /v1/recovery/request` (unauthenticated by necessity), `GET
+/v1/recovery/request/:id`, `POST /v1/recovery/request/:id/approve`, `GET
+/v1/recovery/request/:id/approvals` (released only after the window), `POST
+/v1/recovery/request/:id/cancel`, `GET /v1/recovery/pending`, `POST/GET/DELETE
+/v1/emergency/grants[/:id]`, `POST /v1/emergency/requests`, `POST
+/v1/emergency/requests/:id/reject`, `GET /v1/emergency/requests/:id` (wrapped
+keys only after the waiting period), `GET /v1/emergency/pending`.
+
+- `POST /v1/recovery/request` gets strict per-IP and per-account rate limits,
+  one active request per account, a request expiry and body size caps, and
+  returns the same response shape and timing for unknown accounts — no account
+  enumeration (R-1209).
+- The relay's clock is the window's clock; tests inject the clock. Expired and
+  cancelled requests are purged by the sweeper; audit-row caps must never evict
+  active rate-limit counters (Phase 4 finding, R-0603).
+- The relay validates every signature against the account record / KT pins and
+  never stores a pad, `S`, a confirmation code, or a request private key.
 
 ## 11. Crypto inventory and versioning
 

@@ -138,6 +138,10 @@ pub struct RelayConfig {
     pub kt_write_per_account_hour: u32,
     /// Invite acceptance attempts per hour per IP.
     pub invite_accept_per_ip_hour: u32,
+    /// Recovery-request creations per hour per IP (unauthenticated endpoint, R-1209).
+    pub recovery_request_per_ip_hour: u32,
+    /// Recovery-request creations per hour per account (R-1209).
+    pub recovery_request_per_account_hour: u32,
 }
 
 impl Default for RelayConfig {
@@ -166,6 +170,8 @@ impl Default for RelayConfig {
             kt_log_key_path: PathBuf::from("kt-log-key.bin"),
             kt_write_per_account_hour: 10,
             invite_accept_per_ip_hour: 30,
+            recovery_request_per_ip_hour: 10,
+            recovery_request_per_account_hour: 5,
         }
     }
 }
@@ -360,6 +366,14 @@ impl RelayConfig {
                     self.invite_accept_per_ip_hour =
                         value.parse().map_err(|_| ConfigError::Invalid)?
                 }
+                "RECOVERY_REQUEST_PER_IP_HOUR" => {
+                    self.recovery_request_per_ip_hour =
+                        value.parse().map_err(|_| ConfigError::Invalid)?
+                }
+                "RECOVERY_REQUEST_PER_ACCOUNT_HOUR" => {
+                    self.recovery_request_per_account_hour =
+                        value.parse().map_err(|_| ConfigError::Invalid)?
+                }
                 _ => return Err(ConfigError::UnknownVariable),
             }
         }
@@ -379,6 +393,8 @@ impl RelayConfig {
             || self.login_state_ttl_seconds > 86_400
             || self.kt_write_per_account_hour == 0
             || self.invite_accept_per_ip_hour == 0
+            || self.recovery_request_per_ip_hour == 0
+            || self.recovery_request_per_account_hour == 0
         {
             return Err(ConfigError::OutOfRange);
         }

@@ -1101,6 +1101,84 @@ Applied in response to founder review of PR #54:
 - The FAMILY_CARETAKER template is compiled-in core data surfaced through
   the existing `templates` command; no extra UI was invented for it.
 
+## Phase 12a — recovery and emergency access protocol (branch phase-12a-recovery-protocol, Refs #19)
+
+SPEC §10 rewrite + side-edits, DECISIONS D-1201..D-1208, THREAT_MODEL
+R-1201..R-1210 (R-0111 → Mitigated) landed in the first commit; this phase
+implements the protocol end to end. The relay stores only ciphertext blobs.
+
+- **Core** (`core/src/recovery/`, `core/src/emergency/`): 2-of-3 XOR split with
+  constant-time combine (D-1201); owner-signed recovery policy with monotonic
+  epoch (D-1206); recovery request + local 10-digit confirmation code
+  (BLAKE3-XOF over the canonical CBOR, constant-time check, never sent to the
+  relay, code gate first in `Approval::build` — D-1203, R-1201); guardian
+  approvals re-sealed to the request key, two distinct guardians required
+  (R-1204); `finish_recovery` unwraps the AK as a hard error on any AEAD
+  failure; signed cancellation + `RecoveryCompletion` for the OPAQUE
+  re-registration gate (R-1210); new Secret Key at completed recovery (D-1204);
+  lockout guard (D-1208); vault-scoped emergency grants sealed with X-Wing
+  `v1-xw-d06`, bound to vault+epoch+grant id, re-wrap on rotation, 1–30 d
+  waiting period (D-1205, R-1206/R-1207). New labels `RECOVERY_AK`,
+  `RECOVERY_CONFIRM`, `RECOVERY_POLICY`; new `RecordType::RecoveryEnvelope` /
+  `EmergencyGrant`; `#![forbid(unsafe_code)]`, strict CBOR, redacted Debug.
+- **Relay**: migration 0005 (recovery_policy/envelope/shares/requests/
+  approvals/cancellations, emergency_grants/requests/vault_access) + routes
+  under `/v1/recovery/*` and `/v1/emergency/*`; unauthenticated request creation
+  with per-IP (10/h) and per-account (5/h) limits, one active request per
+  account, uniform `202` for unknown accounts, 7-day TTL sweeper (R-1209);
+  approvals released only after the 72 h window and never when cancelled
+  (R-1202); emergency release is the only path and only after `release_at`
+  (R-1206); `register/finish` for an existing account requires a signed
+  `RecoveryCompletion` for a completed, uncancelled request, then replaces
+  credentials and revokes sessions (R-1210); injectable clock for tests.
+- **CLI**: `studge recovery kit --out <path>` (password-gated, self-contained
+  CSP-locked HTML kit — D-1207; `studge init` no longer writes
+  `recovery-kit.txt` and prints a reminder instead), `guardians set`,
+  `status` (lockout guard), `request`, `approve`, `cancel`, `finish`;
+  `studge emergency grant|list|revoke|request|reject|status`. Like `share`,
+  these build artifacts locally and print the exact relay call (no HTTP
+  transport in the CLI yet — same follow-up as `sync`).
+- **core-wasm**: `recovery_*` / `emergency_*` exports for Part B (wasm32
+  release build: 6,713,439 bytes).
+
+### How to try it
+
+- `cargo run -p studge-core --example recovery_tour` — full guided flow with
+  DEMO ONLY patterned data: arm guardians, request + 10-digit code, wrong-code
+  refusal, two approvals, finish unwrapping the demo AK, lockout guard,
+  emergency grant open.
+- CLI: `studge recovery kit --out kit.html`, `studge recovery guardians set
+  --entry <hex> --entry <hex> --entry <hex>`, `studge recovery request
+  --account <hex> --device laptop --epoch 1 --out seed.hex`, …
+
+### Tests
+
+- core lib 334+ passed (sharing KATs with patterned inputs only, policy epoch
+  rollback, approval replay/duplicate guards, grant binding/re-wrap); harness
+  `test-harness/tests/recovery_attacks.rs`: 8 adversarial tests named in
+  THREAT_MODEL (`relay_forged_request_is_refused_without_code`,
+  `old_epoch_shares_cannot_open_new_envelope`, `replayed_approval_is_rejected`,
+  `one_approval_is_not_enough`, `guardian_key_substitution_is_detected`,
+  `stale_grant_cannot_open_new_epoch`, …); relay HTTP
+  `relay/tests/recovery.rs`: 5 tests (unknown-account uniformity, per-IP rate
+  limit, window/cancel via clock override, emergency early-release refusal +
+  reject + revoke, re-registration gate); core-wasm: 2 native tests driving
+  the full flow through the wasm inner functions.
+- Full workspace suite green; `cargo deny` clean; gitleaks clean on every
+  commit in the range.
+
+### Known gaps / follow-ups
+
+- Part B (branch phase-12b-recovery-ui): desktop recovery-kit/guardian-inbox/
+  recover-on-new-device/emergency UI + extension banner + preview demo.
+- Relay submission of recovery/emergency blobs from desktop and extension is
+  the same follow-up as issue #80 (local-vault CLI/CLI-printed calls first).
+- The cancellation window length is fixed at 72 h on the relay row; the
+  policy's `window_seconds` (24 h–30 d) is enforced client-side and recorded on
+  the request — a follow-up should make the relay read it from the policy.
+- drand-style external beacons for the emergency time lock are out of scope
+  for v1 (R-1206 accepted residual).
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

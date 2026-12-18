@@ -64,6 +64,49 @@ impl Relay {
         }
     }
 
+    /// Spawns a relay with a custom config and optional clock override,
+    /// returning the state handle for tests that move time (recovery windows,
+    /// emergency time-locks) or tune rate limits.
+    pub async fn start_with_state(
+        mut config: studge_relay::RelayConfig,
+        clock: Option<signing::Timestamp>,
+    ) -> (Self, studge_relay::RelayState) {
+        use std::net::SocketAddr;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        config.listen = addr;
+        let store = studge_relay::test_helpers::in_memory_store()
+            .await
+            .expect("in-memory store");
+        let store_for_test = store.clone();
+        let setup = opaque::ServerSetupKey::generate().expect("setup");
+        let state = studge_relay::RelayState::new(config, store, setup).expect("state");
+        state.set_clock_override(clock);
+        let state_for_test = state.clone();
+        let handle = tokio::spawn(async move {
+            let app = studge_relay::app(state);
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("serve");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        (
+            Self {
+                base: format!("http://{addr}"),
+                client: Client::builder().no_proxy().build().expect("client"),
+                store: store_for_test,
+                _handle: handle,
+            },
+            state_for_test,
+        )
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base, path)
     }
@@ -133,6 +176,16 @@ impl TestAccount {
 
     /// Returns the HTTP status from /v1/register/finish.
     pub async fn register_raw(&self, relay: &Relay) -> u16 {
+        self.register_raw_opts(relay, None).await
+    }
+
+    /// Like `register_raw`, but attaches a `recovery_proof` (hex CBOR) for the
+    /// Phase 12 re-registration gate (R-1210).
+    pub async fn register_raw_with_proof(&self, relay: &Relay, proof_hex: &str) -> u16 {
+        self.register_raw_opts(relay, Some(proof_hex)).await
+    }
+
+    async fn register_raw_opts(&self, relay: &Relay, recovery_proof: Option<&str>) -> u16 {
         // --- register/start ---
         let (req, client_state) =
             opaque::client_registration_start(&self.auth_secret).expect("reg start");
@@ -196,6 +249,7 @@ impl TestAccount {
                     "device_pubkey": hex(&device_pub),
                     "certificate": b64(&cert.to_cbor().expect("cert cbor")),
                 },
+                "recovery_proof": recovery_proof,
             }))
             .send()
             .await

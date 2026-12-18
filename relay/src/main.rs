@@ -106,6 +106,12 @@ async fn main() -> std::process::ExitCode {
                 .store()
                 .purge_login_states_before(login_cutoff.as_str())
                 .await;
+            // Phase 12: expire old recovery requests and drop finished rows
+            // (the audit cap below still never evicts active rate limits, R-0603).
+            let _ = sweeper_state
+                .store()
+                .purge_expired_recovery_requests(now.as_str())
+                .await;
             // Table-wide audit housekeeping (R-0603): sweep expired windows
             // and cap the table — off the request path. The cap only ever
             // deletes expired windows, so it cannot reset active limits.

@@ -27,6 +27,9 @@ pub struct RelayState {
     /// The KT log signing key (D-1105). Read from a file path in the config;
     /// never committed, never in the database.
     kt_log_key: Arc<SigningKeyPair>,
+    /// Test-only clock override so window/expiry logic is deterministic
+    /// (SPEC §10.11: tests inject the clock). `None` means the real clock.
+    clock: Arc<std::sync::RwLock<Option<Timestamp>>>,
 }
 
 impl RelayState {
@@ -55,6 +58,14 @@ impl RelayState {
             store,
             setup: Arc::new(setup),
             kt_log_key: Arc::new(kt_log_key),
+            clock: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Overrides the clock (tests only; SPEC §10.11). `None` restores real time.
+    pub fn set_clock_override(&self, ts: Option<Timestamp>) {
+        if let Ok(mut guard) = self.clock.write() {
+            *guard = ts;
         }
     }
 
@@ -94,6 +105,10 @@ impl RelayState {
 
     /// The current UTC timestamp (D-0202 format).
     pub fn now(&self) -> Result<Timestamp, ApiError> {
+        let override_ts = self.clock.read().ok().and_then(|guard| guard.clone());
+        if let Some(ts) = override_ts {
+            return Ok(ts);
+        }
         Timestamp::now().map_err(|_| ApiError::Unavailable)
     }
 

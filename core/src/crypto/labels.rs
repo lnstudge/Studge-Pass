@@ -41,6 +41,15 @@ pub const VK_SHARE: &str = "studge/v1/vk-share";
 /// Guardian share encryption context (Phase 12).
 pub const RECOVERY_SHARE: &str = "studge/v1/recovery-share";
 
+/// `k_rec` envelope wrap key from the Recovery Key `S` (Phase 12, SPEC §10.2).
+pub const RECOVERY_AK: &str = "studge/v1/recovery-ak";
+
+/// Recovery confirmation-code XOF input (Phase 12, SPEC §10.7, D-1203).
+pub const RECOVERY_CONFIRM: &str = "studge/v1/recovery-confirm";
+
+/// Signature domain for the owner-signed recovery policy (Phase 12, §10.6).
+pub const RECOVERY_POLICY: &str = "studge/v1/recovery-policy";
+
 /// Emergency-access grant context (Phase 12).
 pub const EMERGENCY_GRANT: &str = "studge/v1/emergency-grant";
 
@@ -89,6 +98,9 @@ mod tests {
             OP_PAYLOAD,
             VK_SHARE,
             RECOVERY_SHARE,
+            RECOVERY_AK,
+            RECOVERY_CONFIRM,
+            RECOVERY_POLICY,
             EMERGENCY_GRANT,
             KT_ENTRY,
             SAFETY_CODE,
@@ -120,6 +132,9 @@ mod tests {
             OP_PAYLOAD,
             VK_SHARE,
             RECOVERY_SHARE,
+            RECOVERY_AK,
+            RECOVERY_CONFIRM,
+            RECOVERY_POLICY,
             EMERGENCY_GRANT,
             KT_ENTRY,
             SAFETY_CODE,

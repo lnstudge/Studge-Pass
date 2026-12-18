@@ -87,6 +87,9 @@ pub enum RecordType {
     OpKeyRotation,
     /// A guardian's recovery share (Phase 12).
     RecoveryShare,
+    /// The `k_rec` AK envelope stored on the relay (Phase 12, §10.2).
+    /// Account-scoped, no item, no field.
+    RecoveryEnvelope,
     /// An emergency-access grant (Phase 12).
     EmergencyGrant,
     /// A key-transparency leaf (Phase 11).
@@ -116,6 +119,7 @@ impl RecordType {
             Self::OpMembership => "op/membership".to_string(),
             Self::OpKeyRotation => "op/key-rotation".to_string(),
             Self::RecoveryShare => "recovery-share".to_string(),
+            Self::RecoveryEnvelope => "recovery-envelope".to_string(),
             Self::EmergencyGrant => "emergency-grant".to_string(),
             Self::KtEntry => "kt-entry".to_string(),
             Self::HibpCache => "hibp-cache".to_string(),
@@ -131,6 +135,7 @@ impl RecordType {
                 | Self::Session
                 | Self::Bundle(_)
                 | Self::RecoveryShare
+                | Self::RecoveryEnvelope
                 | Self::EmergencyGrant
                 | Self::KtEntry
         )
