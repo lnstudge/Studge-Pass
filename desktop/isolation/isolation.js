@@ -38,6 +38,18 @@
     "share_overview",
     "share_add_member",
     "share_remove_member",
+    "recovery_kit_data",
+    "recovery_kit_write",
+    "recovery_kit_confirm",
+    "recovery_guardians_setup",
+    "recovery_status",
+    "recovery_request_create",
+    "recovery_approve",
+    "recovery_cancel",
+    "recovery_finish",
+    "emergency_grant",
+    "emergency_list",
+    "emergency_revoke",
   ];
 
   window.__TAURI_ISOLATION_HOOK__ = function (payload) {

@@ -306,3 +306,161 @@ export async function setSettings(settings: Settings): Promise<Settings> {
   if (!isTauri()) throw new Error("not running inside Tauri");
   return invoke<Settings>("set_settings", { settings });
 }
+
+// ----- Phase 12: recovery + emergency access (SPEC §10) -----
+// Client-side flows; relay submission is follow-up issue #80. The
+// confirmation code and kit Secret Key cross IPC as plain strings in the
+// same residual-copy class as the onboarding key (R-0702); callers must
+// clear their copies. The new Secret Key from recoveryFinish never crosses
+// IPC (stored in the OS keyring by the Rust side).
+
+export interface RecoveryStatusView {
+  guardian_set_armed: boolean;
+  recovery_epoch: number;
+  window_seconds: number;
+  emergency_grants: number;
+  kit_confirmed: boolean;
+  lockout_ways: number;
+  lockout_warn: boolean;
+}
+
+export interface RecoverySetupView {
+  policy: string;
+  policy_sig: string;
+  envelope: string;
+  shares: string[];
+  epoch: number;
+}
+
+export interface RecoveryRequestView {
+  request: string;
+  request_id: string;
+  request_seed: string;
+  confirmation_code: string;
+}
+
+export interface RecoveryFinishView {
+  recovery_proof: string;
+  new_key_stored: boolean;
+}
+
+export interface KitDataView {
+  account_id: string;
+  secret_key: string;
+  relay_url: string;
+  created_at: string;
+}
+
+export interface KitWriteView {
+  cloud_warning: boolean;
+  path: string;
+}
+
+export interface EmergencyGrantView {
+  grant: string;
+  grant_id: string;
+}
+
+export interface EmergencyGrantRowView {
+  grant_id: string;
+  contact_id: string;
+  vault_id: string;
+  key_epoch: number;
+  wait_seconds: number;
+  revoked: boolean;
+}
+
+export async function recoveryKitData(password: string): Promise<KitDataView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<KitDataView>("recovery_kit_data", { password });
+}
+
+export async function recoveryKitWrite(path: string, html: string): Promise<KitWriteView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<KitWriteView>("recovery_kit_write", { path, html });
+}
+
+export async function recoveryKitConfirm(): Promise<void> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<void>("recovery_kit_confirm");
+}
+
+export async function recoveryGuardiansSetup(
+  entriesJson: string,
+  windowHours: number,
+): Promise<RecoverySetupView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<RecoverySetupView>("recovery_guardians_setup", {
+    entriesJson,
+    windowHours,
+  });
+}
+
+export async function recoveryStatus(): Promise<RecoveryStatusView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<RecoveryStatusView>("recovery_status");
+}
+
+export async function recoveryRequestCreate(
+  accountHex: string,
+  deviceName: string,
+  epoch: number,
+): Promise<RecoveryRequestView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<RecoveryRequestView>("recovery_request_create", {
+    accountHex,
+    deviceName,
+    epoch,
+  });
+}
+
+export async function recoveryApprove(
+  requestHex: string,
+  code: string,
+  shareHex: string,
+  shareIndex: number,
+): Promise<string> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<string>("recovery_approve", { requestHex, code, shareHex, shareIndex });
+}
+
+export async function recoveryCancel(requestHex: string): Promise<string> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<string>("recovery_cancel", { requestHex });
+}
+
+export async function recoveryFinish(args: {
+  requestHex: string;
+  envelopeHex: string;
+  bundleHex: string;
+  approvalsJson: string;
+  requestSeedHex: string;
+  policyHex: string;
+  ktEntriesJson: string;
+}): Promise<RecoveryFinishView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<RecoveryFinishView>("recovery_finish", args);
+}
+
+export async function emergencyGrant(
+  contactEntryHex: string,
+  vaultIdHex: string,
+  waitDays: number,
+): Promise<EmergencyGrantView> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<EmergencyGrantView>("emergency_grant", {
+    contactEntryHex,
+    vaultIdHex,
+    waitDays,
+  });
+}
+
+export async function emergencyList(): Promise<EmergencyGrantRowView[]> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<EmergencyGrantRowView[]>("emergency_list");
+}
+
+export async function emergencyRevoke(grantHex: string): Promise<void> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<void>("emergency_revoke", { grantHex });
+}

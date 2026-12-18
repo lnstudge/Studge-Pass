@@ -224,3 +224,125 @@ pub async fn share_remove_member(
 ) -> Result<ShareOverview, String> {
     api::share_remove_member(&state, member_hex, wraps).map_err(map_err)
 }
+
+// ── Phase 12: recovery + emergency access (SPEC §10). Client-side flows;
+// relay submission is follow-up issue #80. The confirmation code and the
+// kit Secret Key cross IPC as plain strings in the same residual-copy class
+// as the onboarding key (R-0702); the new Secret Key from recovery_finish
+// never crosses IPC (stored in the keyring by the Rust side).
+
+#[tauri::command]
+pub async fn recovery_kit_data(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<api::KitDataView, String> {
+    let password = Zeroizing::new(password);
+    api::recovery_kit_data(&state, &password).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_kit_write(
+    state: State<'_, AppState>,
+    path: String,
+    html: String,
+) -> Result<api::KitWriteView, String> {
+    api::recovery_kit_write(&state, &path, &html).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_kit_confirm(state: State<'_, AppState>) -> Result<(), String> {
+    api::recovery_kit_confirm(&state).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_guardians_setup(
+    state: State<'_, AppState>,
+    entries_json: String,
+    window_hours: u64,
+) -> Result<api::RecoverySetupView, String> {
+    api::recovery_guardians_setup(&state, &entries_json, window_hours).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_status(
+    state: State<'_, AppState>,
+) -> Result<api::RecoveryStatusView, String> {
+    api::recovery_status(&state).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_request_create(
+    state: State<'_, AppState>,
+    account_hex: String,
+    device_name: String,
+    epoch: u64,
+) -> Result<api::RecoveryRequestView, String> {
+    let _ = state;
+    api::recovery_request_create(&account_hex, &device_name, epoch).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_approve(
+    state: State<'_, AppState>,
+    request_hex: String,
+    code: String,
+    share_hex: String,
+    share_index: u8,
+) -> Result<String, String> {
+    api::recovery_approve(&state, &request_hex, &code, &share_hex, share_index).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn recovery_cancel(
+    state: State<'_, AppState>,
+    request_hex: String,
+) -> Result<String, String> {
+    api::recovery_cancel(&state, &request_hex).map_err(map_err)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn recovery_finish(
+    state: State<'_, AppState>,
+    request_hex: String,
+    envelope_hex: String,
+    bundle_hex: String,
+    approvals_json: String,
+    request_seed_hex: String,
+    policy_hex: String,
+    kt_entries_json: String,
+) -> Result<api::RecoveryFinishView, String> {
+    api::recovery_finish(
+        &state,
+        &request_hex,
+        &envelope_hex,
+        &bundle_hex,
+        &approvals_json,
+        &request_seed_hex,
+        &policy_hex,
+        &kt_entries_json,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn emergency_grant(
+    state: State<'_, AppState>,
+    contact_entry_hex: String,
+    vault_id_hex: String,
+    wait_days: u64,
+) -> Result<api::EmergencyGrantView, String> {
+    api::emergency_grant(&state, &contact_entry_hex, &vault_id_hex, wait_days).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn emergency_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<api::EmergencyGrantRowView>, String> {
+    api::emergency_list(&state).map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn emergency_revoke(state: State<'_, AppState>, grant_hex: String) -> Result<(), String> {
+    api::emergency_revoke(&state, &grant_hex).map_err(map_err)
+}
