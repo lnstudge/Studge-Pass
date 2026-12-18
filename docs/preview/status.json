@@ -11,49 +11,56 @@
       "title": "Desktop: 12 recovery/emergency Tauri commands + Recovery screen (kit, guardians, inbox, recover, emergency)",
       "state": "done",
       "summary": "api.rs/commands.rs/lib.rs; password-gated kit with cloud-folder warning; code-gated approve; new Secret Key stored in the keyring, never over IPC",
-      "commit_sha": "0b32ec1"
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 2,
       "title": "Isolation allowlist 27 -> 39 commands with parity test (R-0711/R-1121)",
       "state": "done",
       "summary": "desktop/isolation/isolation.js + lib.rs kept in sync; desktop/tests/isolation.test.ts passes",
-      "commit_sha": "0b32ec1"
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 3,
       "title": "XSS vitest with hostile grant contact data + code-gate and lockout-banner tests",
       "state": "done",
       "summary": "desktop/tests/recovery-xss.test.tsx (6 tests)",
-      "commit_sha": "0b32ec1"
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 4,
       "title": "Extension: recovery banner (lockout warning / armed info) via worker message + wasm recovery_status",
       "state": "done",
       "summary": "messages.ts, background.ts, popup App.tsx; en/hi banner strings; wasm bindings regenerated",
-      "commit_sha": "e5c481f"
+      "commit_sha": "c715e01"
     },
     {
       "n": 5,
       "title": "Preview: Phase 12 DEMO ONLY demo (4 fake accounts, timeline) + screenshots",
       "state": "done",
       "summary": "tools/preview/src/recovery-demo.ts; docs/preview/demo-phase-12.json from recovery_tour --json; docs/screenshots/phase-12/",
-      "commit_sha": "e5c481f"
+      "commit_sha": "c715e01"
     },
     {
       "n": 6,
       "title": "en/hi i18n for the Recovery screen (desktop)",
       "state": "done",
       "summary": "desktop/src/i18n/en.json + hi.json recovery.* keys",
-      "commit_sha": "0b32ec1"
+      "commit_sha": "ec4eae0"
+    },
+    {
+      "n": 7,
+      "title": "Security fixes (D-1209): kit save path via Rust-side OS dialog; code copies clear the OS clipboard",
+      "state": "done",
+      "summary": "recovery_kit_write no longer takes a frontend path (tauri-plugin-dialog 2.9.0, Rust-side only); CopyButton clearOnExpire for the confirmation + invite/safety codes; THREAT_MODEL items 5/10 closed",
+      "commit_sha": "ea9f9d0"
     }
   ],
   "checks": {
     "fmt": "pass",
     "clippy": "pass",
     "tests": {
-      "passed": 481,
+      "passed": 487,
       "failed": 0,
       "ignored": 2
     },
@@ -62,14 +69,24 @@
   },
   "commits": [
     {
-      "sha": "0b32ec1",
+      "sha": "ec4eae0",
       "message": "feat(desktop): Phase 12b recovery + emergency screen and 12 Tauri commands (Refs #19)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/0b32ec1"
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/ec4eae0"
     },
     {
-      "sha": "e5c481f",
+      "sha": "c715e01",
       "message": "feat(extension,preview): Phase 12b recovery banner, demo section and screenshots (Refs #19)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/e5c481f"
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/c715e01"
+    },
+    {
+      "sha": "1dd600c",
+      "message": "chore(preview): Phase 12b status.json with real SHAs and test counts; robust screenshot capture",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/1dd600c"
+    },
+    {
+      "sha": "ea9f9d0",
+      "message": "fix(desktop,design): kit save path via Rust-side OS dialog; code copies clear the OS clipboard (D-1209)",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/ea9f9d0"
     }
   ],
   "screenshots": [
