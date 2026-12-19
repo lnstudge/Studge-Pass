@@ -46,9 +46,20 @@ for (const theme of ["light", "dark"]) {
 
     const scrollId = target.searchParams.get("scroll");
     if (scrollId !== null) {
+      // Wait for the SPA to mount the target section before scrolling; a
+      // fixed timeout raced the async render and produced blank captures.
+      try {
+        await page.waitForSelector(`#${scrollId}`, { timeout: 15000 });
+      } catch {
+        // Target section absent (stale status data); capture the top.
+      }
       await page.evaluate((id) => {
         document.getElementById(id)?.scrollIntoView({ block: "start" });
       }, scrollId);
+    } else {
+      await page.waitForFunction(() => document.body.innerHTML.length > 2000, null, {
+        timeout: 15000,
+      });
     }
     // Let lazy images and the smooth scroll settle before capturing.
     await page.waitForTimeout(300);

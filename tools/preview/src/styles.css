@@ -1086,3 +1086,13 @@ h3 {
 .muted { color: var(--ink-3); }
 .warn { color: var(--warn, #9a6a00); }
 
+
+/* Phase 12 recovery demo */
+.demo-section { margin: var(--space-3) 0; padding: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-sm); min-width: 0; overflow-wrap: anywhere; }
+.demo-accounts { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) 0; }
+.demo-account { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); flex: 1 1 160px; min-width: min(160px, 100%); }
+.demo-timeline { margin: var(--space-2) 0; padding-left: 20px; }
+.demo-timeline-step { display: flex; flex-direction: column; margin: 6px 0; min-width: 0; }
+.demo-recovery-code { display: flex; flex-direction: column; gap: 4px; margin: var(--space-2) 0; padding: 10px; background: var(--surface-2); border-radius: var(--radius-sm); }
+.demo-recovery-code-value { font-family: var(--font-mono); font-size: 20px; letter-spacing: 0.2em; }
+.demo-meta { margin: var(--space-2) 0; }

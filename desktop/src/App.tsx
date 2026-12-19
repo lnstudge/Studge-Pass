@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Banner, Button, IconButton } from "@studge/design";
 import logoUrl from "@studge/design/brand/logo.svg";
-import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users } from "lucide-react";
+import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users, LifeBuoy } from "lucide-react";
 import * as api from "./lib/api";
 import { filterItems, initialState, reducer } from "./lib/state";
 import { initI18n, setLanguage } from "./i18n";
@@ -17,6 +17,7 @@ import { Devices } from "./screens/Devices";
 import { Settings } from "./screens/Settings";
 import { Health } from "./screens/Health";
 import { Share } from "./screens/Share";
+import { Recovery, LockoutGuardBanner } from "./screens/Recovery";
 
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState);
@@ -207,6 +208,9 @@ export default function App() {
       <Button size="sm" variant={state.screen === "share" ? "primary" : "ghost"} onClick={() => void openShare()}>
         <Users size={16} aria-hidden="true" /> {t("nav.share")}
       </Button>
+      <Button size="sm" variant={state.screen === "recovery" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "recovery" })}>
+        <LifeBuoy size={16} aria-hidden="true" /> {t("nav.recovery")}
+      </Button>
       <Button size="sm" variant={state.screen === "health" ? "primary" : "ghost"} onClick={openHealth}>
         <ShieldCheck size={16} aria-hidden="true" /> {t("nav.health")}
       </Button>
@@ -245,18 +249,21 @@ export default function App() {
         <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
       )}
       {state.screen === "vault" && (
-        <VaultList
-          items={state.items}
-          query={state.query}
-          activeIndex={state.activeIndex}
-          onQuery={(q) => dispatch({ type: "query", query: q })}
-          onActiveIndex={(i) => dispatch({ type: "activeIndex", index: i })}
-          onSelect={(id) => void openItem(id)}
-          onKeyDown={onVaultKeyDown}
-          clipboardSecondsLeft={state.clipboard?.secondsLeft ?? null}
-          clipboardField={state.clipboard?.field ?? null}
-          clipboardTotal={state.settings.clipboard_seconds}
-        />
+        <>
+          <LockoutGuardBanner />
+          <VaultList
+            items={state.items}
+            query={state.query}
+            activeIndex={state.activeIndex}
+            onQuery={(q) => dispatch({ type: "query", query: q })}
+            onActiveIndex={(i) => dispatch({ type: "activeIndex", index: i })}
+            onSelect={(id) => void openItem(id)}
+            onKeyDown={onVaultKeyDown}
+            clipboardSecondsLeft={state.clipboard?.secondsLeft ?? null}
+            clipboardField={state.clipboard?.field ?? null}
+            clipboardTotal={state.settings.clipboard_seconds}
+          />
+        </>
       )}
       {state.screen === "detail" && state.itemView && (
         <ItemDetail
@@ -310,13 +317,19 @@ export default function App() {
           onError={(message) => dispatch({ type: "error", message })}
         />
       )}
+      {state.screen === "recovery" && (
+        <Recovery onError={(message) => dispatch({ type: "error", message })} />
+      )}
       {state.screen === "health" && (
-        <Health
-          view={state.health}
-          loading={state.healthLoading}
-          onOpenItem={(id) => void openItem(id)}
-          onRefresh={() => void openHealth()}
-        />
+        <>
+          <LockoutGuardBanner />
+          <Health
+            view={state.health}
+            loading={state.healthLoading}
+            onOpenItem={(id) => void openItem(id)}
+            onRefresh={() => void openHealth()}
+          />
+        </>
       )}
     </main>
   );

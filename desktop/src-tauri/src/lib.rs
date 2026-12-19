@@ -12,6 +12,7 @@ pub fn run() {
     let home = api::home_dir();
     let state = api::AppState::new(home);
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::init_account,
@@ -41,6 +42,18 @@ pub fn run() {
             commands::share_overview,
             commands::share_add_member,
             commands::share_remove_member,
+            commands::recovery_kit_data,
+            commands::recovery_kit_write,
+            commands::recovery_kit_confirm,
+            commands::recovery_guardians_setup,
+            commands::recovery_status,
+            commands::recovery_request_create,
+            commands::recovery_approve,
+            commands::recovery_cancel,
+            commands::recovery_finish,
+            commands::emergency_grant,
+            commands::emergency_list,
+            commands::emergency_revoke,
         ])
         .run(tauri::generate_context!());
     if let Err(error) = result {

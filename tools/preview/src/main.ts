@@ -2,6 +2,7 @@ import statusJson from "../../../docs/preview/status.json";
 import { buildDocView, isDocKey, type DocKey } from "./docs";
 import "./styles.css";
 import { buildShareDemo } from "./share-demo";
+import { buildRecoveryDemo } from "./recovery-demo";
 import {
   checkLabel,
   checkTone,
@@ -569,6 +570,7 @@ function main(): void {
     buildCommits(),
     ...(buildOplog() === null ? [] : [buildOplog() as HTMLElement]),
     ...(buildShareDemo() === null ? [] : [buildShareDemo() as HTMLElement]),
+    ...(buildRecoveryDemo() === null ? [] : [buildRecoveryDemo() as HTMLElement]),
     buildScreenshots(lightbox),
     buildTryIt(),
     buildRisks(),

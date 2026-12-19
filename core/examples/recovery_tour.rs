@@ -58,6 +58,10 @@ fn guardian_entry(seed: [u8; 32]) -> KtEntry {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let json_path = std::env::args()
+        .nth(1)
+        .and_then(|a| a.strip_prefix("--json=").map(str::to_owned));
+
     println!("=== Studge Pass Phase 12 tour: recovery + emergency access (DEMO ONLY) ===\n");
 
     // 1. The owner arms a 2-of-3 guardian set (SPEC §10.6).
@@ -221,5 +225,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("   the relay only ever holds the sealed grant and enforces the time lock (R-1206)");
 
     println!("\n=== end of demo (all values DEMO ONLY) ===");
+
+    if let Some(path) = json_path {
+        let json = serde_json::json!({
+            "demo_only": true,
+            "generated_by": "cargo run -p studge-core --example recovery_tour -- --json=<path>",
+            "accounts": [
+                { "name": "Owner (demo)", "account_id": hex(&OWNER_ACCOUNT), "role": "owner" },
+                { "name": "Guardian 1 (demo)", "account_id": hex(&guardians[0].account_id), "role": "guardian" },
+                { "name": "Guardian 2 (demo)", "account_id": hex(&guardians[1].account_id), "role": "guardian" },
+                { "name": "Guardian 3 (demo)", "account_id": hex(&guardians[2].account_id), "role": "guardian" },
+            ],
+            "timeline": [
+                { "step": 1, "title": "Guardian set armed", "detail": format!("epoch {} · window {} h · 3 sealed shares", setup.policy.recovery_epoch, setup.policy.window_seconds / 3600) },
+                { "step": 2, "title": "New device creates a request", "detail": format!("request {} · device 'new laptop'", hex(&request.request_id)) },
+                { "step": 3, "title": "Confirmation code read out of band", "detail": format!("10-digit code {code} — never sent to the relay") },
+                { "step": 4, "title": "Two guardians approve", "detail": "guardian 1 (share 1) + guardian 2 (share 2); a wrong code is refused" },
+                { "step": 5, "title": "Cancellation window elapses", "detail": format!("{} h — the owner could cancel any time before this", setup.policy.window_seconds / 3600) },
+                { "step": 6, "title": "Recovered", "detail": "finish_recovery unwrapped the account key; new Secret Key issued (D-1204)" },
+            ],
+            "confirmation_code": code,
+            "lockout": { "ways": g.ways, "warn": g.warn },
+            "emergency": {
+                "wait_days": 7,
+                "grant_id": hex(&grant.grant_id),
+                "contact": hex(&guardians[2].account_id),
+                "vault_id": hex(&DEMO_VAULT),
+            },
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&json)?)?;
+        println!("demo JSON written to {path}");
+    }
     Ok(())
 }

@@ -63,8 +63,36 @@ export default function App() {
   return <MainApp />;
 }
 
+interface RecoveryStatus {
+  guardian_set_armed: boolean;
+  recovery_epoch: number;
+  emergency_grants: number;
+  lockout_ways: number;
+  lockout_warn: boolean;
+}
+
+// Phase 12 banner strings (en/hi; the popup has no i18n framework, so the
+// pair lives here and follows navigator.language).
+const RECOVERY_STRINGS = {
+  en: {
+    lockoutWarn: "Only one way to unlock remains. Save a recovery kit or arm guardians in the desktop app.",
+    armed: "Guardian recovery is armed (epoch {epoch}). {ways} way(s) to unlock.",
+  },
+  hi: {
+    lockoutWarn: "अनलॉक का केवल एक ही तरीका बचा है। डेस्कटॉप ऐप में रिकवरी किट सेव करें या गार्जियन सेट करें।",
+    armed: "गार्जियन रिकवरी चालू है (युग {epoch})। अनलॉक के {ways} तरीके।",
+  },
+} as const;
+
+function recoveryStrings(): { lockoutWarn: string; armed: string } {
+  return navigator.language.toLowerCase().startsWith("hi")
+    ? RECOVERY_STRINGS.hi
+    : RECOVERY_STRINGS.en;
+}
+
 function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [recovery, setRecovery] = useState<RecoveryStatus | null>(null);
   const [context, setContext] = useState<{
     tab: { tabId: number; url: string; origin: string } | null;
     matches: Matches | null;
@@ -90,6 +118,12 @@ function MainApp() {
     setContext({ tab: ctx.tab, matches: ctx.matches, pendingSave: ctx.pendingSave });
     const list = await call<{ items: ItemSummary[] }>({ type: "list" });
     setItems(list.items);
+    try {
+      const r = await call<{ status: RecoveryStatus }>({ type: "recovery-status" });
+      setRecovery(r.status);
+    } catch {
+      /* older worker without the recovery export: no banner */
+    }
   }, []);
 
   useEffect(() => {
@@ -221,6 +255,17 @@ function MainApp() {
           </div>
 
           {error && <Banner variant="critical" title={error} />}
+
+          {recovery?.lockout_warn && (
+            <Banner variant="warning" title={recoveryStrings().lockoutWarn} />
+          )}
+          {recovery && !recovery.lockout_warn && recovery.guardian_set_armed && (
+            <Banner variant="info"
+              title={recoveryStrings().armed
+                .replace("{epoch}", String(recovery.recovery_epoch))
+                .replace("{ways}", String(recovery.lockout_ways))}
+            />
+          )}
 
           {selected ? (
             <ItemDetail
