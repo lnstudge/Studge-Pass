@@ -1296,6 +1296,32 @@ SDK/Studio/emulator; skip Notion; stop before pushing.
   native unit tests on Windows; app/emulator work blocked until WSL +
   Android Studio + SDK/NDK are installed (exact commands to be provided).
 
+## Phase 13a — core-ffi UniFFI crate scaffolding (branch phase-13a-core-ffi)
+
+First code increment of Phase 13a (D-1301/D-1305, Rust-only parts while this
+machine lacks WSL/Android tooling):
+
+- **New crate `core-ffi` (`studge-core-ffi`, cdylib + rlib)**: UniFFI 0.28.3
+  proc-macro bindings over `studge-core`, `#![forbid(unsafe_code)]` verified
+  (D-1301 amended: `uniffi::setup_scaffolding!` compiles under it). One
+  `VaultClient` object (mutex-guarded `MemoryStore` + session) exposes the
+  13a surface: `init`/`unlock`/`set_device_seed`/`lock`/`status`,
+  `list_items`/`search_items`/`matches_for_url`/`item_view`/`reveal_field`,
+  `add_item`/`update_item`/`delete_item`, `generate_password`, `totp_code`,
+  `export_store`/`import_store`, plus `version()`. Records mirror core-wasm's
+  views; secret fields stay redacted in `item_view` and cross only via
+  `reveal_field`/`totp_code`; errors are a static-message `FfiError` enum.
+- **Tests**: 4 native unit tests (full init→unlock→CRUD→origin-match→
+  reveal→export/import roundtrip incl. phishing-origin refusals, wrong
+  password, TOTP + generator, version). Test passwords are runtime-built
+  helpers (CodeQL).
+- **Checks**: fmt, clippy -D warnings, `cargo test -p studge-core-ffi`
+  4 passed, cargo deny ok (UniFFI is MPL-2.0, already on the allow list),
+  full workspace suite green, gitleaks clean.
+- **Blocked (founder to install)**: WSL + Android Studio + SDK/NDK/emulator
+  for the app shell, cargo-ndk .so builds and instrumentation tests — exact
+  native Windows install steps provided in chat.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

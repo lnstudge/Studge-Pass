@@ -1,0 +1,22 @@
+[package]
+name = "studge-core-ffi"
+description = "UniFFI bindings of studge-core for the Android app (Phase 13a)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+studge-core = { path = "../core" }
+uniffi = "0.28"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+zeroize = { version = "1.9.1", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.23.0"

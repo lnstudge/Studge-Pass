@@ -1187,8 +1187,10 @@ with the approved SPEC; the founder approves them by merging PR #47.
   bindings). Options considered: hand-written JNI (rejected: unsafe,
   error-prone, large surface), Flutter (rejected: second UI stack against the
   design system), UniFFI (chosen: maintained by Mozilla, safe generated
-  bindings, small surface). `core-ffi` keeps `#![forbid(unsafe_code)]` where
-  the UniFFI macros allow it; a panic across the boundary aborts the call.
+  bindings, small surface). `core-ffi` keeps `#![forbid(unsafe_code)]` —
+  verified in 13a: UniFFI 0.28.3 proc-macro scaffolding
+  (`uniffi::setup_scaffolding!`) compiles under it with no unsafe blocks.
+  A panic across the boundary aborts the call.
 - **Affects:** new `/core-ffi` crate, `/android`. **Status:** Approved by
   founder (Phase 13 planning).
 
@@ -1219,13 +1221,17 @@ with the approved SPEC; the founder approves them by merging PR #47.
   by default.
 - **Status:** Approved by founder (Phase 13 planning).
 
-## D-1305 — Build split: cargo-ndk in WSL, Gradle on Windows; Rust-only parts first (Phase 13, draft)
+## D-1305 — Build split: cargo-ndk on native Windows first, WSL deferred (Phase 13)
 
-- **Decision:** the Android native libraries are built with cargo-ndk inside
-  WSL (NDK under the user home, no sudo) and copied into `jniLibs` by a
-  script; Android Studio/Gradle/emulator run on Windows. This machine
-  currently has no WSL and no Android SDK, so 13a starts with the Rust-only
-  parts (core-ffi crate, UniFFI scaffolding, native unit tests, specs) on
-  native Windows; the app/emulator work waits until the founder installs WSL
-  + Android Studio + SDK/NDK (exact commands to be provided).
-- **Status:** Approved by founder (Phase 13 planning).
+- **Decision:** the Android native libraries are built with cargo-ndk and
+  copied into `jniLibs` by a script; Android Studio/Gradle/emulator run on
+  Windows. This machine has no WSL and no Android SDK, so the original
+  WSL-based split is deferred: 13a started with the Rust-only parts
+  (core-ffi crate, UniFFI scaffolding, native unit tests, specs) on native
+  Windows, and the Android toolchain is installed natively on Windows per
+  `docs/android-setup.md` (host Rust builds keep the MinGW gnu toolchain;
+  Smart App Control may block the self-built `cargo-ndk.exe` — approve it in
+  Windows Security if prompted). If native cargo-ndk proves blocked by Smart
+  App Control, fall back to the WSL split (NDK under the user home, no sudo).
+- **Status:** Approved by founder (Phase 13 planning); native-Windows steps
+  requested by founder.
