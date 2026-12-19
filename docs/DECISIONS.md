@@ -1156,3 +1156,26 @@ with the approved SPEC; the founder approves them by merging PR #47.
   dashboard (§8) and the desktop home screen.
 - **Affects:** SPEC §10.10, `core/src/recovery/`, desktop, extension banner.
   **Status:** Approved by founder (Phase 12 plan).
+
+## D-1209 — Kit save path is chosen in the Rust-side OS save dialog; code copies clear the OS clipboard (Phase 12b fix)
+
+- **Decision:** `recovery_kit_write` no longer accepts a path from the
+  frontend. The Rust command opens the native OS save dialog
+  (`tauri-plugin-dialog` 2.9.0, registered in `lib.rs`; invoked from Rust
+  only, so no frontend capability is granted) and writes to the user-picked
+  path via `api::write_kit_file` (256 KiB cap, `<!DOCTYPE html>` check,
+  absolute path, cloud-folder warning kept). Cancelling the dialog returns
+  `None`, not an error. This closes the arbitrary-path write found in the
+  Phase 12b self-attack review (THREAT_MODEL item 5); the JS-side QR is
+  unchanged (D-1207). Separately, `CopyButton` gained `clearOnExpire`: the
+  OS clipboard is cleared when the 30 s countdown ends, enabled for the
+  recovery confirmation code and the invite/safety codes (previously no copy
+  flow in the app cleared the OS clipboard — only DOM state was wiped).
+- **Why:** a compromised frontend could otherwise write attacker-chosen HTML
+  to an arbitrary absolute path (R-0711 class: the command is allowlisted, so
+  the allowlist alone does not constrain its arguments); and copied secrets
+  lingered on the OS clipboard indefinitely.
+- **Affects:** `desktop/src-tauri/src/{api,commands,lib}.rs`,
+  `desktop/src/{lib/api.ts,screens/Recovery.tsx}`, `design/src/components/
+  {CopyButton,Sharing}.tsx`, i18n, tests. **Status:** Approved by founder
+  (Phase 12b fix instruction).

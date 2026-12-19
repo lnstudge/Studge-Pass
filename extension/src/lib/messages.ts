@@ -42,6 +42,8 @@ export type Msg =
   | { type: "share-build-acceptance"; link: string; code: string }
   | { type: "share-verify-acceptance"; link: string; code: string; acceptanceHex: string }
   | { type: "share-safety-code"; otherEntryHex: string }
+  // Phase 12 recovery banner (SPEC §10): lockout guard + armed state only.
+  | { type: "recovery-status" }
   // Phase 9 passkeys: content script forwards a page's WebAuthn request
   // (options already in JSON-safe wire form); the picker window lists pending
   // requests and returns the user's choice.

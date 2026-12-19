@@ -8,7 +8,7 @@
 import type { DeviceView, HealthView, ItemSummary, ItemView, KindView, Settings, ShareOverview } from "./api";
 
 export interface UiState {
-  screen: "onboarding" | "unlock" | "vault" | "detail" | "editor" | "generator" | "import" | "devices" | "settings" | "health" | "share";
+  screen: "onboarding" | "unlock" | "vault" | "detail" | "editor" | "generator" | "import" | "devices" | "settings" | "health" | "share" | "recovery";
   unlocked: boolean;
   configured: boolean;
   items: ItemSummary[];

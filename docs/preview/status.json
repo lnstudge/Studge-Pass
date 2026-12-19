@@ -1,270 +1,157 @@
 {
   "phase": {
-    "id": 11,
-    "name": "Sharing UI: invites with code+QR, safety codes, KT viewer (SPEC §9, Part B)",
-    "branch": "phase-11b-sharing-ui",
+    "id": 12,
+    "name": "Recovery & emergency UI (SPEC §10, Part B)",
+    "branch": "phase-12b-recovery-ui",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "qrcode@1.5.4 pinned in @studge/design + preview (D-1109); pnpm audit 0",
+      "title": "Desktop: 12 recovery/emergency Tauri commands + Recovery screen (kit, guardians, inbox, recover, emergency)",
       "state": "done",
-      "summary": "design/package.json, pnpm-lock.yaml; D-1109 records the code-only QR rule",
-      "commit_sha": "0905dd8"
+      "summary": "api.rs/commands.rs/lib.rs; password-gated kit with cloud-folder warning; code-gated approve; new Secret Key stored in the keyring, never over IPC",
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 2,
-      "title": "share_tour demo example + docs/preview/demo-phase-11.json (DEMO ONLY, deterministic)",
+      "title": "Isolation allowlist 27 -> 39 commands with parity test (R-0711/R-1121)",
       "state": "done",
-      "summary": "core/examples/share_tour.rs: 2 fake accounts, KT log + STH + proofs, symmetric safety codes, fixed invite",
-      "commit_sha": "d51ea9d"
+      "summary": "desktop/isolation/isolation.js + lib.rs kept in sync; desktop/tests/isolation.test.ts passes",
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 3,
-      "title": "@studge/design sharing components: QrCode (rects only), InviteCard (code-only QR + two-channel warning), SafetyCodePanel, MembersList, KtLogViewer",
+      "title": "XSS vitest with hostile grant contact data + code-gate and lockout-banner tests",
       "state": "done",
-      "summary": "11 vitest incl. XSS + QR-encodes-code-only + 30s clipboard auto-clear; storybook build green",
-      "commit_sha": "17e2f5a"
+      "summary": "desktop/tests/recovery-xss.test.tsx (6 tests)",
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 4,
-      "title": "desktop: 8 share Tauri commands (allowlist 19->27) + Share screen + en/hi i18n",
+      "title": "Extension: recovery banner (lockout warning / armed info) via worker message + wasm recovery_status",
       "state": "done",
-      "summary": "api.rs/commands.rs/lib.rs + screens/Share.tsx; blocking safety-code confirm (never auto-accept); 13 vitest green",
-      "commit_sha": "1d7d505"
+      "summary": "messages.ts, background.ts, popup App.tsx; en/hi banner strings; wasm bindings regenerated",
+      "commit_sha": "c715e01"
     },
     {
       "n": 5,
-      "title": "extension: wasm bindings regenerated, worker share messages, popup Share panel",
+      "title": "Preview: Phase 12 DEMO ONLY demo (4 fake accounts, timeline) + screenshots",
       "state": "done",
-      "summary": "status() exposes vault_id; SharePanel with invite/verify/safety/KT; 26 vitest green",
-      "commit_sha": "25f70b5"
+      "summary": "tools/preview/src/recovery-demo.ts; docs/preview/demo-phase-12.json from recovery_tour --json; docs/screenshots/phase-12/",
+      "commit_sha": "c715e01"
     },
     {
       "n": 6,
-      "title": "preview page: Phase 11 demo section (accounts, safety codes side by side, KT log viewer, invite card)",
+      "title": "en/hi i18n for the Recovery screen (desktop)",
       "state": "done",
-      "summary": "tools/preview/src/share-demo.ts renders demo-phase-11.json; textContent-only DOM + rect QR; preview lint/build/test(46) green",
-      "commit_sha": "971315d"
+      "summary": "desktop/src/i18n/en.json + hi.json recovery.* keys",
+      "commit_sha": "ec4eae0"
     },
     {
       "n": 7,
-      "title": "docs: PROGRESS Phase 11b + #80 ref, THREAT_MODEL R-12xx + self-attack review, R-0711 allowlist 27",
+      "title": "Security fixes (D-1209): kit save path via Rust-side OS dialog; code copies clear the OS clipboard",
       "state": "done",
-      "summary": "PROGRESS Phase 11b entry (refs issue #80); THREAT_MODEL R-1113..R-1121 + 12-attack self-attack review; R-0711 allowlist 27",
-      "commit_sha": "0486578"
-    },
-    {
-      "n": 8,
-      "title": "full suite + Playwright screenshots (light/dark, narrow) into docs/screenshots/phase-11b/",
-      "state": "done",
-      "summary": "fmt/clippy -D warnings/test --workspace (448 passed, 0 failed, 2 ignored)/deny green; audit = 2 known baseline advisories; wasm32 release 6.19 MiB; pnpm -r lint/test green (46/78/16/26); pnpm audit 0; Playwright screenshots in docs/screenshots/phase-11b/",
-      "commit_sha": "af64962"
-    },
-    {
-      "n": 9,
-      "title": "push + PR 'Phase 11b: sharing UI' (ASK FIRST)",
-      "state": "next",
-      "summary": "pushed; PR #81 open (CI fixes: rustfmt + gitleaks field rename pushed as 0b6b999/38d3b1e); do not merge",
-      "commit_sha": null
+      "summary": "recovery_kit_write no longer takes a frontend path (tauri-plugin-dialog 2.9.0, Rust-side only); CopyButton clearOnExpire for the confirmation + invite/safety codes; THREAT_MODEL items 5/10 closed",
+      "commit_sha": "ea9f9d0"
     }
   ],
   "checks": {
     "fmt": "pass",
     "clippy": "pass",
     "tests": {
-      "passed": 448,
+      "passed": 487,
       "failed": 0,
       "ignored": 2
     },
     "deny": "pass",
-    "updated_at": "2026-12-14"
+    "updated_at": "2026-12-18"
   },
   "commits": [
     {
-      "sha": "0905dd8",
-      "message": "chore(design): pin qrcode@1.5.4 for code-only invite/safety QRs (D-1109)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/0905dd8"
+      "sha": "ec4eae0",
+      "message": "feat(desktop): Phase 12b recovery + emergency screen and 12 Tauri commands (Refs #19)",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/ec4eae0"
     },
     {
-      "sha": "d51ea9d",
-      "message": "feat(core): share_tour demo example (DEMO ONLY) + preview demo JSON",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/d51ea9d"
+      "sha": "c715e01",
+      "message": "feat(extension,preview): Phase 12b recovery banner, demo section and screenshots (Refs #19)",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/c715e01"
     },
     {
-      "sha": "17e2f5a",
-      "message": "feat(design): Phase 11 sharing components (SPEC 9 UI)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/17e2f5a"
+      "sha": "1dd600c",
+      "message": "chore(preview): Phase 12b status.json with real SHAs and test counts; robust screenshot capture",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/1dd600c"
     },
     {
-      "sha": "1d7d505",
-      "message": "feat(desktop): sharing screen + commands (SPEC 9 UI)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/1d7d505"
-    },
-    {
-      "sha": "25f70b5",
-      "message": "feat(extension): popup Share panel + worker share messages (SPEC 9 UI)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/25f70b5"
-    },
-    {
-      "sha": "971315d",
-      "message": "feat(preview): Phase 11 demo section on the dashboard",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/971315d"
-    },
-    {
-      "sha": "e7bbd48",
-      "message": "chore(extension): regenerate wasm bindings for Phase 11a/11b exports",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/e7bbd48"
-    },
-    {
-      "sha": "aae9adc",
-      "message": "style(core-wasm): rustfmt the StatusView vault_id tuple",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/aae9adc"
-    },
-    {
-      "sha": "af64962",
-      "message": "fix(desktop): allowlist the 8 share commands in the isolation hook (R-0711, R-1121)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/af64962"
-    },
-    {
-      "sha": "0486578",
-      "message": "docs: Phase 11b entry (PROGRESS) + R-1113..R-1121 and self-attack review (THREAT_MODEL)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/0486578"
-    },
-    {
-      "sha": "0b6b999",
-      "message": "fix(phase-11b): rustfmt share_tour; rename demo JSON key_fingerprint field (gitleaks generic-api-key)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/0b6b999"
-    },
-    {
-      "sha": "38d3b1e",
-      "message": "fix(design): story reads renamed fingerprint field in demo-phase-11.json",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/38d3b1e"
+      "sha": "ea9f9d0",
+      "message": "fix(desktop,design): kit save path via Rust-side OS dialog; code copies clear the OS clipboard (D-1209)",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/ea9f9d0"
     }
   ],
   "screenshots": [
     {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-light.png",
-      "caption": "Health dashboard, demo vault, light"
+      "path": "screenshots/phase-12/recovery-demo-light.png",
+      "caption": "Phase 12 recovery demo (4 fake accounts + timeline), light, 1440px"
     },
     {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-dark.png",
-      "caption": "Health dashboard, demo vault, dark"
+      "path": "screenshots/phase-12/recovery-demo-dark.png",
+      "caption": "Phase 12 recovery demo, dark, 1440px"
     },
     {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-demo-vault-breach-check-on-light.png",
-      "caption": "Breach check on, light"
+      "path": "screenshots/phase-12/recovery-demo-narrow-light.png",
+      "caption": "Phase 12 recovery demo, light, 390px"
     },
     {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-empty-vault-light.png",
-      "caption": "Empty vault state"
-    },
-    {
-      "path": "screenshots/phase-10/phase-10-health-dashboard-hostile-title-light.png",
-      "caption": "Hostile imported title renders inert"
-    },
-    {
-      "path": "screenshots/phase-11b/share-demo-light.png",
-      "caption": "Phase 11 demo: accounts, safety codes, KT log, invite card with code-only QR (light)"
-    },
-    {
-      "path": "screenshots/phase-11b/share-demo-dark.png",
-      "caption": "Phase 11 demo section (dark)"
-    },
-    {
-      "path": "screenshots/phase-11b/share-demo-narrow-light.png",
-      "caption": "Phase 11 demo section, narrow 390px (light)"
-    },
-    {
-      "path": "screenshots/phase-11b/share-demo-narrow-dark.png",
-      "caption": "Phase 11 demo section, narrow 390px (dark)"
-    },
-    {
-      "path": "screenshots/phase-11b/overview-light.png",
-      "caption": "Preview dashboard top, Phase 11b status (light)"
-    },
-    {
-      "path": "screenshots/phase-11b/overview-dark.png",
-      "caption": "Preview dashboard top (dark)"
+      "path": "screenshots/phase-12/recovery-demo-narrow-dark.png",
+      "caption": "Phase 12 recovery demo, dark, 390px"
     }
   ],
   "try_it": [
     {
-      "label": "Run the sharing demo tour (DEMO ONLY)",
-      "command_or_url": "cargo run -p studge-core --example share_tour",
-      "expect": "prints the DEMO-ONLY sharing tour: KT log, safety codes, invite; all demo checks pass"
+      "label": "Run the recovery demo tour (DEMO ONLY)",
+      "command_or_url": "cargo run -p studge-core --example recovery_tour",
+      "expect": "prints the DEMO-ONLY recovery tour: arm guardians, request + 10-digit code, wrong-code refusal, two approvals, finish, lockout guard, emergency grant"
     },
     {
-      "label": "Adversarial sharing tests (harness)",
-      "command_or_url": "cargo test -p studge-test-harness --test sharing_attacks",
-      "expect": "8 adversarial sharing tests pass"
+      "label": "Regenerate the demo JSON",
+      "command_or_url": "cargo run -p studge-core --example recovery_tour -- --json=docs/preview/demo-phase-12.json",
+      "expect": "writes docs/preview/demo-phase-12.json rendered by the preview dashboard"
     },
     {
-      "label": "Design system tests incl. sharing components",
-      "command_or_url": "pnpm --filter @studge/design test",
-      "expect": "78 tests pass incl. sharing components (XSS, code-only QR, clipboard auto-clear)"
-    },
-    {
-      "label": "Desktop tests incl. Share screen gating",
-      "command_or_url": "pnpm --filter studge-desktop test",
-      "expect": "16 tests pass incl. Share screen gating + isolation allowlist parity"
-    },
-    {
-      "label": "Extension tests incl. SharePanel",
-      "command_or_url": "pnpm --filter studge-extension test",
-      "expect": "26 tests pass incl. SharePanel"
-    },
-    {
-      "label": "Preview dashboard (local)",
-      "command_or_url": "http://localhost:4400 (pnpm --filter studge-preview preview)",
-      "expect": "Phase 11 demo section: two accounts, safety codes side by side, KT log viewer, invite card"
-    },
-    {
-      "label": "Storybook 'Phase 11 / Sharing' stories",
-      "command_or_url": "pnpm --filter @studge/design storybook",
-      "expect": "invite QR is code-only; two-channel warning shown"
+      "label": "Open the preview dashboard",
+      "command_or_url": "pnpm preview (http://localhost:4400)",
+      "expect": "Phase 12 demo section with 4 fake accounts and the recovery timeline"
     }
   ],
   "risks": [
     {
-      "title": "R-1110 withheld ops/KT entries are detectable but can still stall sync",
+      "title": "R-1201..R-1210 recovery + emergency rows: the UI adds the out-of-band code gate, cloud-folder warning and lockout banner on top of the 12a protocol mitigations",
       "severity": "medium",
       "status": "accepted"
     },
     {
-      "title": "KT_LOG_PUBLIC_KEY is the marked DEVELOPMENT key until the founder ships the real relay log pubkey (pre-release checklist)",
-      "severity": "high",
-      "status": "open"
-    },
-    {
-      "title": "Relay submission of invites/KT entries from desktop+extension not wired yet",
+      "title": "Relay submission of recovery/emergency blobs from desktop and extension is follow-up #80; payloads are produced locally and printed for manual submission",
       "severity": "medium",
       "status": "open"
-    },
-    {
-      "title": "Malicious viewer still reads everything (VK holder); rotation is the cut-off (R-0105)",
-      "severity": "medium",
-      "status": "accepted"
-    },
-    {
-      "title": "R-1121 isolation allowlist drift (share commands were missing from isolation.js) — fixed and locked by desktop/tests/isolation.test.ts",
-      "severity": "high",
-      "status": "fixed"
     }
   ],
   "links": [
     {
-      "label": "SPEC §9",
+      "label": "SPEC §10",
       "url": "docs/SPEC.md"
     },
     {
-      "label": "THREAT_MODEL R-1101..R-1112 + self-attack review",
+      "label": "THREAT_MODEL R-1201..R-1210 + Phase 12 self-attack review",
       "url": "docs/THREAT_MODEL.md"
     },
     {
-      "label": "PROGRESS.md Phase 11a",
+      "label": "PROGRESS.md Phase 12a/12b",
       "url": "docs/PROGRESS.md"
+    },
+    {
+      "label": "Phase issue #19",
+      "url": "https://github.com/lnstudge/Studge-Pass/issues/19"
     }
   ]
 }

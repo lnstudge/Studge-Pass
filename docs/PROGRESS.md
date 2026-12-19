@@ -1179,6 +1179,78 @@ implements the protocol end to end. The relay stores only ciphertext blobs.
 - drand-style external beacons for the emergency time lock are out of scope
   for v1 (R-1206 accepted residual).
 
+## Phase 12b — recovery and emergency UI (branch phase-12b-recovery-ui, Refs #19)
+
+Part B of Phase 12. Branched off `fix/vite-8.3.7` (PR #90) so pnpm audit stays
+green; this PR depends on that one. Client-side flows only — relay submission
+is follow-up #80. The 12a decisions are kept as merged (XOR 2-of-3 per D-0115,
+X-Wing `v1-xw-d06` per D-1101, out-of-band 10-digit code per D-1203).
+
+- **Desktop** (`desktop/src-tauri/src/api.rs`, `commands.rs`, `lib.rs`,
+  `desktop/src/screens/Recovery.tsx`, `App.tsx`, `lib/api.ts`, `lib/state.ts`,
+  `isolation/isolation.js`): 12 new Tauri commands (isolation allowlist
+  27 → 39, parity-tested): password-gated recovery-kit data + write (save
+  path picked in the Rust-side OS save dialog per D-1209; 256 KiB cap,
+  cloud-folder warning banner; self-contained CSP-locked
+  HTML kit with a QR of the Secret Key only, via the approved qrcode@1.5.4 —
+  D-1207), kit confirm, guardians setup (3 KT entries + window hours →
+  policy/envelope/share blobs), status (lockout guard; the keystore device
+  counts only when the SK is actually present), request create (shows the
+  10-digit out-of-band code + request seed), approve (button gated on a typed
+  10-digit code; Rust re-checks through `Approval::build`), cancel, finish
+  (new Secret Key generated and stored in the OS keyring inside Rust — only
+  the proof + `new_key_stored` cross IPC, D-1204), emergency grant/list/revoke
+  (grant refused for a vault other than the session's). `LockoutGuardBanner`
+  surfaces `lockout_warn` on the home and health screens. en + hi strings.
+- **Extension**: banner only — the popup shows the lockout warning / armed
+  state from a new `recovery-status` worker message (no secrets); en/hi
+  strings by `navigator.language`; wasm bindings regenerated.
+- **Preview**: `recovery_tour --json=<path>` writes
+  `docs/preview/demo-phase-12.json` (DEMO ONLY, 4 fake accounts, 6-step
+  timeline, confirmation code, lockout, emergency grant); new
+  `recovery-demo` section on the dashboard (textContent-only renderer);
+  screenshots in `docs/screenshots/phase-12/` (light/dark, 1440 + 390 px).
+- **Tests**: `desktop/tests/recovery-xss.test.tsx` (6 tests: hostile grant
+  data renders inert, no raw markup in SSR, approve gated on a typed code,
+  lockout banner on the Recovery screen, home/health banner both ways).
+
+### How to try it
+
+- Desktop: `pnpm tauri dev` → Recovery screen (LifeBuoy nav): write a kit
+  (the native save dialog opens — pick the location yourself), arm guardians
+  with three KT entries, create a request and read the code out of band,
+  approve as a guardian, finish, grant emergency access. The lockout warning
+  also appears on the home and health screens when only one unlock way
+  remains.
+- Preview: `pnpm preview` → http://localhost:4400 → “Phase 12 demo” section.
+  Regenerate the demo data with
+  `cargo run -p studge-core --example recovery_tour -- --json=docs/preview/demo-phase-12.json`.
+
+### Tests
+
+- `cargo test --workspace`: 481 passed, 0 failed, 2 ignored; `cargo fmt --check`
+  and `clippy --workspace --all-targets --all-features -D warnings` clean;
+  `cargo deny check` ok (advisories/bans/licenses/sources).
+- `pnpm -r lint` + `pnpm -r test`: design 79, desktop 22, extension 26,
+  preview 46 passed; `pnpm audit` 0 findings.
+
+### Known gaps / follow-ups
+
+- Relay submission of recovery/emergency blobs from desktop and extension is
+  follow-up #80; the pending-recovery banner on the home screen is blocked by
+  it (pending requests live on the relay).
+- Fixed in this phase (D-1209): the `recovery_kit_write` arbitrary-path write
+  (THREAT_MODEL Phase 12b item 5, closed) — the command no longer takes a
+  frontend path; the Rust side opens the OS save dialog
+  (`tauri-plugin-dialog` 2.9.0) and writes to the user-picked location.
+- Fixed in this phase (D-1209): copied codes lingering on the OS clipboard —
+  `CopyButton`'s new `clearOnExpire` clears it when the 30 s countdown ends,
+  enabled for the recovery confirmation code and the invite/safety codes.
+  Residual: the request seed, ciphertext blobs, links and the password flow
+  still wipe only JS state — open question in THREAT_MODEL Phase 12b item 10.
+- The cloud-folder warning does not block kit confirmation (D-1207 says
+  “warning”).
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

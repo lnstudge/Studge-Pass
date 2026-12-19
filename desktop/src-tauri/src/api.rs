@@ -58,6 +58,12 @@ impl From<studge_core::CoreError> for ApiError {
     }
 }
 
+impl From<studge_core::crypto::CryptoError> for ApiError {
+    fn from(_: studge_core::crypto::CryptoError) -> Self {
+        ApiError::Internal
+    }
+}
+
 /// Where the app keeps its data. `STUDGE_HOME` overrides for tests.
 pub fn home_dir() -> PathBuf {
     if let Ok(v) = std::env::var("STUDGE_HOME") {
@@ -1147,6 +1153,9 @@ struct ShareCtx {
     identity: SigningKeyPair,
     kem_seed: Zeroizing<[u8; 64]>,
     enc_secret: Zeroizing<[u8; 32]>,
+    /// Account key bytes (Copy); needed by the Phase 12 recovery setup,
+    /// which seals the AK into the k_rec envelope.
+    account_key_bytes: [u8; 32],
 }
 
 impl ShareCtx {
@@ -1188,6 +1197,7 @@ fn with_share<R>(
         identity,
         kem_seed,
         enc_secret,
+        account_key_bytes: *ak.as_bytes(),
     };
     f(session, &mut store, &ctx)
 }
@@ -1544,4 +1554,581 @@ fn dag_heads_and_lamport(
         let _ = dag.add(op, &devices);
     }
     Ok((dag.heads(), dag.lamport_max()))
+}
+
+// ── Phase 12: recovery + emergency access (SPEC §10, D-1201..D-1208) ──
+// Client-side flows; relay submission is follow-up issue #80 (same as the
+// Phase 11 share commands). The confirmation code is derived locally and
+// never sent anywhere by these functions (R-1201). The new Secret Key
+// produced by `recovery_finish` is stored straight into the OS keyring and
+// never crosses IPC (unlike the one-time onboarding Secret Key).
+
+use studge_core::crypto::hpke::HybridSealedKey;
+use studge_core::emergency::EmergencyGrant;
+use studge_core::recovery::approval::{
+    finish_recovery, Approval, Cancellation, RecoveryCompletion,
+};
+use studge_core::recovery::flow::{lockout_guard, open_own_share, setup_guardians, LockoutState};
+use studge_core::recovery::policy::GuardianRef;
+use studge_core::recovery::request::{confirmation_code, RecoveryRequest, RequestKeyPair};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryStatusView {
+    pub guardian_set_armed: bool,
+    pub recovery_epoch: u64,
+    pub window_seconds: u64,
+    pub emergency_grants: usize,
+    pub kit_confirmed: bool,
+    pub lockout_ways: usize,
+    pub lockout_warn: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverySetupView {
+    pub policy: String,
+    pub policy_sig: String,
+    pub envelope: String,
+    pub shares: Vec<String>,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryRequestView {
+    pub request: String,
+    pub request_id: String,
+    pub request_seed: String,
+    pub confirmation_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryFinishView {
+    pub recovery_proof: String,
+    /// True when the new Secret Key was stored in the OS keyring here.
+    pub new_key_stored: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KitDataView {
+    pub account_id: String,
+    pub secret_key: String,
+    pub relay_url: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KitWriteView {
+    pub cloud_warning: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyGrantView {
+    pub grant: String,
+    pub grant_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyGrantRowView {
+    pub grant_id: String,
+    pub contact_id: String,
+    pub vault_id: String,
+    pub key_epoch: u64,
+    pub wait_seconds: u64,
+    pub revoked: bool,
+}
+
+fn cfg_account_id_hex(cfg: &serde_json::Value) -> Result<String, ApiError> {
+    cfg.get("account_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or(ApiError::NoAccount)
+}
+
+fn id16(bytes: Vec<u8>) -> Result<[u8; 16], ApiError> {
+    bytes.try_into().map_err(|_| ApiError::Internal)
+}
+
+fn cfg_u64(cfg: &serde_json::Value, key: &str, default: u64) -> u64 {
+    cfg.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+fn cfg_grants(cfg: &serde_json::Value) -> Vec<serde_json::Value> {
+    cfg.get("emergency_grants")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// `recovery_kit_data`: password-gated kit contents (SPEC §4.2/§10.1). The
+/// Secret Key crosses IPC once, in the same residual-copy class as the
+/// one-time onboarding key (R-0702); the frontend must build the kit
+/// immediately and clear its copy.
+pub fn recovery_kit_data(state: &AppState, password: &str) -> Result<KitDataView, ApiError> {
+    if password.is_empty() {
+        return Err(ApiError::WrongCredentials);
+    }
+    let cfg = read_config(&state.home)?;
+    let account_id_hex = cfg_account_id_hex(&cfg)?;
+    let sk_hex = keystore::load_secret_key(&account_id_hex)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let secret_key = SecretKey::decode(&sk_hex).map_err(|_| ApiError::WrongCredentials)?;
+    let aid = id16(hex_decode(&account_id_hex)?)?;
+    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let bundle = store
+        .get_bundle(&aid)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    // Verify the password before revealing anything (hard error on failure).
+    let _ =
+        unlock_account(password, &secret_key, &bundle).map_err(|_| ApiError::WrongCredentials)?;
+    let relay_url = cfg
+        .get("relay_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let created_at = Timestamp::now()
+        .map_err(|_| ApiError::Internal)?
+        .as_str()
+        .to_string();
+    Ok(KitDataView {
+        account_id: account_id_hex,
+        secret_key: secret_key.encode(),
+        relay_url,
+        created_at,
+    })
+}
+
+/// True when the path looks like a cloud-synced folder (OneDrive/Dropbox/
+/// Google Drive/iCloud/Box/MEGAsync) — the kit holds the Secret Key and must
+/// not land in a synced folder (R-1208).
+fn looks_cloud_synced(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [
+        "onedrive",
+        "dropbox",
+        "google drive",
+        "googledrive",
+        "icloud",
+        "box sync",
+        "megasync",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+/// `recovery_kit_write`'s testable core: write the self-contained HTML kit to
+/// `path`. The path is chosen by the user in the OS save dialog on the Rust
+/// side (see `commands::recovery_kit_write`) — the frontend never supplies
+/// it, which closes the arbitrary-path write found in the Phase 12b
+/// self-attack review (THREAT_MODEL item 5). Keeps the 256 KiB cap and the
+/// DOCTYPE check; returns `cloud_warning` for cloud-synced folders, which the
+/// UI surfaces as a critical warning banner (R-1208, D-1207).
+pub fn write_kit_file(path: &Path, html: &str) -> Result<KitWriteView, ApiError> {
+    if html.len() > 256 * 1024 || !html.contains("<!DOCTYPE html>") {
+        return Err(ApiError::Internal);
+    }
+    if !path.is_absolute() {
+        return Err(ApiError::Internal);
+    }
+    let cloud = looks_cloud_synced(&path.to_string_lossy());
+    std::fs::write(path, html).map_err(|_| ApiError::Internal)?;
+    Ok(KitWriteView {
+        cloud_warning: cloud,
+        path: path.to_string_lossy().into_owned(),
+    })
+}
+
+/// `recovery_kit_confirm`: record that the user confirmed saving the kit
+/// (feeds the lockout guard, SPEC §10.10).
+pub fn recovery_kit_confirm(state: &AppState) -> Result<(), ApiError> {
+    let mut cfg = read_config(&state.home)?;
+    cfg["recovery_kit_confirmed"] = serde_json::json!(true);
+    write_config(&state.home, &cfg)
+}
+
+/// `recovery_guardians_setup`: arm/re-arm the 2-of-3 guardian set
+/// (SPEC §10.6). `entries_json` is a JSON array of exactly three guardian KT
+/// entries (hex CBOR). Returns the blobs to submit to the relay.
+pub fn recovery_guardians_setup(
+    state: &AppState,
+    entries_json: &str,
+    window_hours: u64,
+) -> Result<RecoverySetupView, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let entries: Vec<String> =
+            serde_json::from_str(entries_json).map_err(|_| ApiError::Internal)?;
+        if entries.len() != 3 {
+            return Err(ApiError::Internal);
+        }
+        let mut parsed = Vec::with_capacity(3);
+        for e in &entries {
+            parsed.push(KtEntry::from_cbor(&hex_decode(e)?)?);
+        }
+        let kt_entries: [KtEntry; 3] = [parsed[0].clone(), parsed[1].clone(), parsed[2].clone()];
+        let cfg = read_config(&state.home)?;
+        let current_epoch = cfg_u64(&cfg, "recovery_epoch", 0);
+        let window_seconds = window_hours.checked_mul(3600).ok_or(ApiError::Internal)?;
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let setup = setup_guardians(
+            &ctx.identity,
+            ctx.account_id,
+            &ctx.account_key_bytes,
+            &kt_entries,
+            current_epoch,
+            window_seconds,
+            &now,
+        )?;
+        let mut cfg = read_config(&state.home)?;
+        cfg["recovery_epoch"] = serde_json::json!(setup.policy.recovery_epoch);
+        cfg["recovery_window_seconds"] = serde_json::json!(setup.policy.window_seconds);
+        write_config(&state.home, &cfg)?;
+        let mut shares = Vec::with_capacity(3);
+        for s in &setup.sealed_shares {
+            shares.push(hex(&s.to_cbor()?));
+        }
+        Ok(RecoverySetupView {
+            policy: hex(&setup.policy.to_cbor()?),
+            policy_sig: hex(&setup.policy_sig),
+            envelope: hex(&setup.k_rec_envelope.to_cbor()?),
+            shares,
+            epoch: setup.policy.recovery_epoch,
+        })
+    })
+}
+
+/// `recovery_status`: armed state + lockout guard (SPEC §10.10, D-1208).
+pub fn recovery_status(state: &AppState) -> Result<RecoveryStatusView, ApiError> {
+    let cfg = read_config(&state.home)?;
+    let epoch = cfg_u64(&cfg, "recovery_epoch", 0);
+    let armed = epoch > 0;
+    let window_seconds = cfg_u64(&cfg, "recovery_window_seconds", 72 * 3600);
+    let kit_confirmed = cfg
+        .get("recovery_kit_confirmed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let active_grants = cfg_grants(&cfg)
+        .iter()
+        .filter(|g| !g.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    // A keystore device counts only when the Secret Key is actually there.
+    let has_keystore_device = cfg_account_id_hex(&cfg)
+        .ok()
+        .and_then(|id| keystore::load_secret_key(&id).ok().flatten())
+        .is_some();
+    let guard = lockout_guard(&LockoutState {
+        has_keystore_device,
+        has_confirmed_kit: kit_confirmed,
+        guardian_set_armed: armed,
+        emergency_grants: active_grants,
+    });
+    Ok(RecoveryStatusView {
+        guardian_set_armed: armed,
+        recovery_epoch: epoch,
+        window_seconds,
+        emergency_grants: active_grants,
+        kit_confirmed,
+        lockout_ways: guard.ways,
+        lockout_warn: guard.warn,
+    })
+}
+
+/// `recovery_request_create`: new-device side (SPEC §10.7). No session
+/// needed. The confirmation code is returned for the user to read to the
+/// guardians out of band; it is never sent to the relay (R-1201).
+pub fn recovery_request_create(
+    account_hex: &str,
+    device_name: &str,
+    epoch: u64,
+) -> Result<RecoveryRequestView, ApiError> {
+    let account_id = id16(hex_decode(account_hex)?)?;
+    let key = RequestKeyPair::generate()?;
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let req = RecoveryRequest::create(account_id, &key, device_name, epoch, &now)?;
+    let code = confirmation_code(&req)?;
+    Ok(RecoveryRequestView {
+        request: hex(&req.to_cbor()?),
+        request_id: hex(&req.request_id),
+        request_seed: hex(&key.recipient().to_seed()),
+        confirmation_code: code,
+    })
+}
+
+/// `recovery_approve`: guardian side. The code gate runs first inside
+/// `Approval::build` (R-1201); a wrong code returns an error and no approval
+/// exists. Never auto-approves: the code must be typed.
+pub fn recovery_approve(
+    state: &AppState,
+    request_hex: &str,
+    code: &str,
+    share_hex: &str,
+    share_index: u8,
+) -> Result<String, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let request = RecoveryRequest::from_cbor(&hex_decode(request_hex)?)?;
+        let sealed = HybridSealedKey::from_cbor(&hex_decode(share_hex)?)?;
+        let gref = GuardianRef {
+            account_id: ctx.account_id,
+            key_fingerprint: KtEntry::key_fingerprint(&ctx.identity.public_bytes()),
+        };
+        let xwing_seed =
+            derive_xwing_seed(&ctx.kem_seed, &ctx.account_id).map_err(|_| ApiError::Internal)?;
+        let share = open_own_share(
+            &XwingRecipient::from_seed(*xwing_seed),
+            &request.account_id,
+            &gref,
+            share_index,
+            request.recovery_epoch,
+            &sealed,
+        )?;
+        let approval = Approval::build(
+            &ctx.identity,
+            ctx.account_id,
+            gref.key_fingerprint,
+            &share,
+            share_index,
+            &request,
+            code,
+        )?;
+        Ok(hex(&approval.to_cbor()?))
+    })
+}
+
+/// `recovery_cancel`: owner side; signed cancellation the relay must honour.
+pub fn recovery_cancel(state: &AppState, request_hex: &str) -> Result<String, ApiError> {
+    with_share(state, |_session, _store, ctx| {
+        let request_id = id16(hex_decode(request_hex)?)?;
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let c = Cancellation::create(&ctx.identity, ctx.account_id, request_id, &now)?;
+        Ok(hex(&c.to_cbor()?))
+    })
+}
+
+/// `recovery_finish`: finishing device (no session needed). Combines two
+/// approvals, unwraps the AK, and produces the signed recovery proof for
+/// OPAQUE re-registration (R-1210). The new Secret Key (D-1204) is generated
+/// here and stored straight into the OS keyring when this app holds the
+/// account — it never crosses IPC.
+#[allow(clippy::too_many_arguments)]
+pub fn recovery_finish(
+    state: &AppState,
+    request_hex: &str,
+    envelope_hex: &str,
+    bundle_hex: &str,
+    approvals_json: &str,
+    request_seed_hex: &str,
+    policy_hex: &str,
+    kt_entries_json: &str,
+) -> Result<RecoveryFinishView, ApiError> {
+    let request = RecoveryRequest::from_cbor(&hex_decode(request_hex)?)?;
+    let seed: [u8; 32] = hex_decode(request_seed_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let request_key = RequestKeyPair::from_seed(seed)?;
+    let envelope = Envelope::from_cbor(&hex_decode(envelope_hex)?)?;
+    let bundle = studge_core::account::AccountBundle::from_cbor(&hex_decode(bundle_hex)?)?;
+    let policy =
+        studge_core::recovery::policy::RecoveryPolicy::from_cbor(&hex_decode(policy_hex)?)?;
+    let entries: Vec<String> =
+        serde_json::from_str(kt_entries_json).map_err(|_| ApiError::Internal)?;
+    let mut guardians = Vec::with_capacity(entries.len());
+    for e in &entries {
+        guardians.push(KtEntry::from_cbor(&hex_decode(e)?)?);
+    }
+    let approval_hexes: Vec<String> =
+        serde_json::from_str(approvals_json).map_err(|_| ApiError::Internal)?;
+    let mut approvals = Vec::with_capacity(approval_hexes.len());
+    for a in &approval_hexes {
+        let (approval, _sig) = Approval::from_cbor(&hex_decode(a)?)?;
+        approvals.push(approval);
+    }
+    let ak = finish_recovery(
+        &request,
+        &request_key,
+        &policy,
+        &envelope,
+        &approvals,
+        &guardians,
+    )?;
+    let account_key = AccountKey::from_bytes(*ak);
+    let identity = identity_signing_from_bundle(&account_key, &bundle)?;
+    let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+    let completion =
+        RecoveryCompletion::create(&identity, request.account_id, request.request_id, &now)?;
+    // New Secret Key (D-1204): store locally when this app holds the account.
+    let new_sk = SecretKey::generate()?;
+    let cfg = read_config(&state.home)?;
+    let local_account = cfg_account_id_hex(&cfg).unwrap_or_default();
+    let new_key_stored = if local_account == hex(&request.account_id) {
+        keystore::store_secret_key(&local_account, &new_sk.encode())
+            .map_err(|_| ApiError::Internal)?;
+        true
+    } else {
+        false
+    };
+    Ok(RecoveryFinishView {
+        recovery_proof: hex(&completion.to_cbor()?),
+        new_key_stored,
+    })
+}
+
+/// `emergency_grant`: pre-wrap the current vault key for a contact
+/// (SPEC §10.4, D-1205). The desktop tracks one vault, so the grant must
+/// name the session vault.
+pub fn emergency_grant(
+    state: &AppState,
+    contact_entry_hex: &str,
+    vault_id_hex: &str,
+    wait_days: u64,
+) -> Result<EmergencyGrantView, ApiError> {
+    with_share(state, |session, _store, ctx| {
+        let contact = KtEntry::from_cbor(&hex_decode(contact_entry_hex)?)?;
+        let vault_id = id16(hex_decode(vault_id_hex)?)?;
+        if vault_id != session.vault_id {
+            return Err(ApiError::Internal);
+        }
+        let wait_seconds = wait_days.checked_mul(24 * 3600).ok_or(ApiError::Internal)?;
+        let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+        let grant = EmergencyGrant::create(
+            &ctx.identity,
+            ctx.account_id,
+            &contact,
+            vault_id,
+            1,
+            session.vk.as_bytes(),
+            wait_seconds,
+            &now,
+        )?;
+        let mut cfg = read_config(&state.home)?;
+        let mut rows = cfg_grants(&cfg);
+        rows.push(serde_json::json!({
+            "grant_id": hex(&grant.grant_id),
+            "contact_id": hex(&grant.contact_id),
+            "vault_id": hex(&grant.vault_id),
+            "key_epoch": grant.key_epoch,
+            "wait_seconds": grant.wait_seconds,
+            "revoked": false,
+        }));
+        cfg["emergency_grants"] = serde_json::Value::Array(rows);
+        write_config(&state.home, &cfg)?;
+        Ok(EmergencyGrantView {
+            grant: hex(&grant.to_cbor()?),
+            grant_id: hex(&grant.grant_id),
+        })
+    })
+}
+
+/// `emergency_list`: local grant markers (relay list is follow-up #80).
+pub fn emergency_list(state: &AppState) -> Result<Vec<EmergencyGrantRowView>, ApiError> {
+    let cfg = read_config(&state.home)?;
+    let mut out = Vec::new();
+    for r in cfg_grants(&cfg) {
+        out.push(EmergencyGrantRowView {
+            grant_id: r
+                .get("grant_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            contact_id: r
+                .get("contact_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            vault_id: r
+                .get("vault_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            key_epoch: r.get("key_epoch").and_then(|v| v.as_u64()).unwrap_or(0),
+            wait_seconds: r.get("wait_seconds").and_then(|v| v.as_u64()).unwrap_or(0),
+            revoked: r.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+/// `emergency_revoke`: mark a grant revoked locally (relay DELETE is
+/// follow-up #80).
+pub fn emergency_revoke(state: &AppState, grant_hex: &str) -> Result<(), ApiError> {
+    let mut cfg = read_config(&state.home)?;
+    let mut rows = cfg_grants(&cfg);
+    let mut found = false;
+    for r in rows.iter_mut() {
+        if r.get("grant_id").and_then(|v| v.as_str()) == Some(grant_hex) {
+            r["revoked"] = serde_json::json!(true);
+            found = true;
+        }
+    }
+    if !found {
+        return Err(ApiError::Internal);
+    }
+    cfg["emergency_grants"] = serde_json::Value::Array(rows);
+    write_config(&state.home, &cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIT_HTML: &str = "<!DOCTYPE html><html><body>kit</body></html>";
+
+    #[test]
+    fn kit_write_rejects_oversized_html() {
+        let big = format!("<!DOCTYPE html>{}", "x".repeat(256 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        assert_eq!(write_kit_file(&path, &big).unwrap_err(), ApiError::Internal);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn kit_write_rejects_non_doctype_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        assert_eq!(
+            write_kit_file(&path, "<html>no doctype</html>").unwrap_err(),
+            ApiError::Internal
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn kit_write_rejects_relative_paths() {
+        assert_eq!(
+            write_kit_file(Path::new("kit.html"), KIT_HTML).unwrap_err(),
+            ApiError::Internal
+        );
+    }
+
+    #[test]
+    fn cloud_detection_flags_synced_folders_only() {
+        assert!(looks_cloud_synced("C:/Users/you/OneDrive/kit.html"));
+        assert!(looks_cloud_synced("/home/you/Dropbox/kit.html"));
+        assert!(looks_cloud_synced("/home/you/Google Drive/kit.html"));
+        assert!(looks_cloud_synced("/home/you/iCloud/kit.html"));
+        assert!(!looks_cloud_synced("C:/Users/you/Desktop/kit.html"));
+        assert!(!looks_cloud_synced("/home/you/Documents/kit.html"));
+    }
+
+    #[test]
+    fn kit_write_writes_and_reports_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kit.html");
+        let view = write_kit_file(&path, KIT_HTML).unwrap();
+        assert!(!view.cloud_warning);
+        assert!(view.path.ends_with("kit.html"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), KIT_HTML);
+    }
+
+    #[test]
+    fn kit_write_flags_cloud_warning_for_synced_paths() {
+        // A synced folder that actually exists: tempdir inside a folder whose
+        // name contains a cloud marker.
+        let base = tempfile::tempdir().unwrap();
+        let synced = base.path().join("OneDrive");
+        std::fs::create_dir_all(&synced).unwrap();
+        let path = synced.join("kit.html");
+        let view = write_kit_file(&path, KIT_HTML).unwrap();
+        assert!(view.cloud_warning);
+    }
 }
