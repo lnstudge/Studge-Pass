@@ -76,7 +76,7 @@ describe("preview dev server", () => {
 });
 
 describe("Rust sources", () => {
-  const crates = ["core", "core-wasm", "relay", "cli", "test-harness"];
+  const crates = ["core", "core-wasm", "core-ffi", "relay", "cli", "test-harness"];
 
   it("never unwrap, expect or panic outside tests", () => {
     const violations: string[] = [];
@@ -101,7 +101,7 @@ describe("Rust sources", () => {
   });
 
   it("forbid unsafe code in core, relay, cli and the wrappers", () => {
-    for (const entry of ["core/src/lib.rs", "relay/src/main.rs", "cli/src/main.rs", "core-wasm/src/lib.rs", "test-harness/src/lib.rs"]) {
+    for (const entry of ["core/src/lib.rs", "relay/src/main.rs", "cli/src/main.rs", "core-wasm/src/lib.rs", "core-ffi/src/lib.rs", "test-harness/src/lib.rs"]) {
       const text = readFileSync(path.join(repoRoot, entry), "utf8");
       expect(text, `${entry} must start with #![forbid(unsafe_code)]`).toMatch(
         /^#!\[forbid\(unsafe_code\)\]/

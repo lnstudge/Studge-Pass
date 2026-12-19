@@ -1179,3 +1179,64 @@ with the approved SPEC; the founder approves them by merging PR #47.
   `desktop/src/{lib/api.ts,screens/Recovery.tsx}`, `design/src/components/
   {CopyButton,Sharing}.tsx`, i18n, tests. **Status:** Approved by founder
   (Phase 12b fix instruction).
+
+## D-1301 — Android binds core through a UniFFI `core-ffi` crate (Phase 13, draft)
+
+- **Decision:** the Android app calls `studge-core` through a new `core-ffi`
+  crate using UniFFI (proc-macro scaffolding, generated foreign-language
+  bindings). Options considered: hand-written JNI (rejected: unsafe,
+  error-prone, large surface), Flutter (rejected: second UI stack against the
+  design system), UniFFI (chosen: maintained by Mozilla, safe generated
+  bindings, small surface). `core-ffi` keeps `#![forbid(unsafe_code)]` —
+  verified in 13a: UniFFI proc-macro scaffolding
+  (`uniffi::setup_scaffolding!`) compiles under it with no unsafe blocks
+  (re-verified on 0.29.5 after the 0.28.3 line was abandoned: its
+  sub-crates depend on the unmaintained bincode 1.x and paste crates,
+  which CI's cargo-deny treats as hard errors; uniffi_macros dropped
+  bincode in 0.29.0, uniffi_core dropped paste in 0.29.1 and
+  uniffi_bindgen in 0.29.2, so 0.29.5 is the first aligned line with
+  neither). A panic across the boundary aborts the call.
+- **Affects:** new `/core-ffi` crate, `/android`. **Status:** Approved by
+  founder (Phase 13 planning).
+
+## D-1302 — Phase 13 splits into 13a/13b/13c (Phase 13, draft)
+
+- **Decision:** 13a = `core-ffi` + app shell (onboarding/unlock, vault list,
+  search, detail, editor, generator, TOTP, health, sync); 13b = autofill
+  service; 13c = passkey credential provider. Each sub-phase gets its own
+  branch and PR.
+- **Why:** the full prompt is several weeks of work; smaller reviewable
+  increments match how Phases 11/12 were split (11a/11b, 12a/12b).
+- **Status:** Approved by founder (Phase 13 planning).
+
+## D-1303 — Credential provider: system API 34+, compat provider on API 28–33 (Phase 13, draft)
+
+- **Decision:** minSdk stays 28. The system `CredentialProviderService` exists
+  on Android 14+ (API 34); API 28–33 devices use the androidx.credentials
+  compat provider through Google Play services. Passkey features degrade
+  gracefully where no provider exists.
+- **Status:** Approved by founder (Phase 13 planning).
+
+## D-1304 — Privileged-browser allowlist is bundled and signed, never fetched (Phase 13, draft)
+
+- **Decision:** the Google privileged-browser allowlist used to verify
+  `callingAppInfo` origins is bundled in the repo and signed like the sites
+  dataset (D-1002); refreshes are reviewed repo changes. No runtime fetch —
+  core makes no network calls and the UI fetches nothing from third parties
+  by default.
+- **Status:** Approved by founder (Phase 13 planning).
+
+## D-1305 — Build split: cargo-ndk on native Windows first, WSL deferred (Phase 13)
+
+- **Decision:** the Android native libraries are built with cargo-ndk and
+  copied into `jniLibs` by a script; Android Studio/Gradle/emulator run on
+  Windows. This machine has no WSL and no Android SDK, so the original
+  WSL-based split is deferred: 13a started with the Rust-only parts
+  (core-ffi crate, UniFFI scaffolding, native unit tests, specs) on native
+  Windows, and the Android toolchain is installed natively on Windows per
+  `docs/android-setup.md` (host Rust builds keep the MinGW gnu toolchain;
+  Smart App Control may block the self-built `cargo-ndk.exe` — approve it in
+  Windows Security if prompted). If native cargo-ndk proves blocked by Smart
+  App Control, fall back to the WSL split (NDK under the user home, no sudo).
+- **Status:** Approved by founder (Phase 13 planning); native-Windows steps
+  requested by founder.

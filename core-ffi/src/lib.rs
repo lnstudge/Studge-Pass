@@ -1,0 +1,1114 @@
+#![forbid(unsafe_code)]
+
+//! UniFFI bindings of studge-core for the Android app (Phase 13a, D-1301).
+//!
+//! One [`VaultClient`] object owns the app state (encrypted [`MemoryStore`]
+//! plus the unlocked session) behind a mutex; Kotlin holds the object and
+//! calls methods on it. Secrets policy mirrors the browser extension
+//! (core-wasm): the master password is never stored; the Secret Key and
+//! device seed cross the FFI only at `init`/`unlock`/`set_device_seed` and
+//! must be kept by the Android side in the OS Keystore; decrypted item
+//! fields cross only on explicit `reveal_field`/`totp_code`. Everything
+//! secret is Zeroizing in Rust and wiped on `lock`.
+//!
+//! Persistence: the store is serialised with `export_store` (ciphertext and
+//! non-secret metadata only) and the Android side writes it to app-private
+//! storage; `import_store` restores it on start.
+
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
+use studge_core::crypto::keys::{unwrap_vault_key, AccountKey, VaultKey};
+use studge_core::crypto::secret_key::SecretKey;
+use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
+use studge_core::oplog::head::VaultHead;
+use studge_core::oplog::materialise;
+use studge_core::oplog::op::{Op, OpKind, StoredOp};
+use studge_core::oplog::Dag;
+use studge_core::storage::{LocalStore, MemoryStore};
+use studge_core::vault::items::{Item, ItemKind, UrlMatch};
+use studge_core::vault::matching;
+use studge_core::vault::templates::template;
+use zeroize::Zeroizing;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, FfiError> {
+    if !s.len().is_multiple_of(2) {
+        return Err(FfiError::Internal);
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| FfiError::Internal))
+        .collect()
+}
+
+fn now_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_ts() -> Result<Timestamp, FfiError> {
+    Timestamp::from_unix_seconds(now_unix_seconds() as i64).map_err(FfiError::from)
+}
+
+/// Errors crossing the FFI. Display messages are static and secret-free.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("locked")]
+    Locked,
+    #[error("no account; run init first")]
+    NoAccount,
+    #[error("already unlocked")]
+    AlreadyUnlocked,
+    #[error("wrong master password or secret key")]
+    WrongCredentials,
+    #[error("item not found")]
+    NoItem,
+    #[error("field not found")]
+    NoField,
+    #[error("internal error")]
+    Internal,
+}
+
+impl From<studge_core::CoreError> for FfiError {
+    fn from(_: studge_core::CoreError) -> Self {
+        // CoreError's Display never contains secret material, but the FFI
+        // error messages stay static so nothing can leak through them.
+        FfiError::Internal
+    }
+}
+
+impl From<studge_core::crypto::CryptoError> for FfiError {
+    fn from(_: studge_core::crypto::CryptoError) -> Self {
+        FfiError::Internal
+    }
+}
+
+type FResult<T> = Result<T, FfiError>;
+
+/// The unlocked session. All secret material is Zeroizing and wiped on
+/// drop / lock.
+struct Session {
+    account_id_hex: String,
+    items: Vec<Item>,
+    vault_id: [u8; 16],
+    device_id: [u8; 16],
+    account_key_bytes: Zeroizing<[u8; 32]>,
+    device_seed: Zeroizing<[u8; 32]>,
+    hpke_secret: Zeroizing<[u8; 32]>,
+    kem_seed: Zeroizing<[u8; 64]>,
+}
+
+impl Session {
+    fn account_key(&self) -> AccountKey {
+        AccountKey::from_bytes(*self.account_key_bytes)
+    }
+
+    fn device_key(&self) -> SigningKeyPair {
+        SigningKeyPair::from_seed(*self.device_seed)
+    }
+}
+
+struct App {
+    store: MemoryStore,
+    session: Option<Session>,
+}
+
+// ----- exported records -----
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct StatusView {
+    pub configured: bool,
+    pub unlocked: bool,
+    pub account_id: Option<String>,
+    pub vault_id: Option<String>,
+    pub item_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ItemSummary {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub username: String,
+    pub favourite: bool,
+    pub has_totp: bool,
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ItemFieldView {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    /// None for secret fields: values cross only via `reveal_field`.
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ItemView {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub favourite: bool,
+    pub tags: Vec<String>,
+    pub urls: Vec<String>,
+    pub fields: Vec<ItemFieldView>,
+    pub custom: Vec<ItemFieldView>,
+    pub has_totp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FieldEntry {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct ItemInput {
+    pub kind: String,
+    pub fields: Vec<FieldEntry>,
+    pub urls: Vec<String>,
+    pub tags: Vec<String>,
+    pub favourite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct InitView {
+    pub account_id: String,
+    /// Shown once; the Android side stores it in the OS Keystore.
+    pub secret_key: String,
+    /// Shown once; the Android side stores it in the OS Keystore.
+    pub device_seed: String,
+    pub recovery_kit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct TotpView {
+    pub code: String,
+    pub remaining_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct MatchesView {
+    pub host: String,
+    pub items: Vec<ItemSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigView {
+    account_id: String,
+    device_id: String,
+    vault_id: String,
+    identity_public: String,
+}
+
+/// Persistence snapshot: ciphertext and non-secret metadata only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoreSnapshot {
+    ops: Vec<(String, String)>,
+    heads: Vec<(String, String)>,
+    bundles: Vec<(String, String)>,
+    vault_keys: Vec<(String, String)>,
+    meta: Vec<(String, String)>,
+}
+
+fn export_store_from(app: &App) -> FResult<String> {
+    let store = &app.store;
+    let mut ops = Vec::new();
+    let mut heads = Vec::new();
+    let mut vault_keys = Vec::new();
+    for vid_hex in vault_ids(app)? {
+        let vid: [u8; 16] = hex_decode(&vid_hex)?
+            .try_into()
+            .map_err(|_| FfiError::Internal)?;
+        for op in store.list_ops(&vid).map_err(FfiError::from)? {
+            ops.push((vid_hex.clone(), hex(&op.to_cbor().map_err(FfiError::from)?)));
+        }
+        if let Some(head) = store.get_head(&vid).map_err(FfiError::from)? {
+            heads.push((
+                vid_hex.clone(),
+                hex(&head.to_cbor().map_err(FfiError::from)?),
+            ));
+        }
+        if let Some(env) = store.get_vault_key(&vid).map_err(FfiError::from)? {
+            vault_keys.push((vid_hex, hex(&env.to_cbor().map_err(FfiError::from)?)));
+        }
+    }
+    let mut bundles = Vec::new();
+    if let Some(cfg) = get_config(app)? {
+        let aid: [u8; 16] = hex_decode(&cfg.account_id)?
+            .try_into()
+            .map_err(|_| FfiError::Internal)?;
+        if let Some(bundle) = store.get_bundle(&aid).map_err(FfiError::from)? {
+            bundles.push((
+                cfg.account_id,
+                hex(&bundle.to_cbor().map_err(FfiError::from)?),
+            ));
+        }
+    }
+    let mut meta = Vec::new();
+    for key in ["config", "vault_ids"] {
+        if let Some(v) = store.get_meta(key).map_err(FfiError::from)? {
+            meta.push((key.to_string(), hex(&v)));
+        }
+    }
+    serde_json::to_string(&StoreSnapshot {
+        ops,
+        heads,
+        bundles,
+        vault_keys,
+        meta,
+    })
+    .map_err(|_| FfiError::Internal)
+}
+
+fn import_store_into(app: &mut App, json: &str) -> FResult<()> {
+    let snap: StoreSnapshot = serde_json::from_str(json).map_err(|_| FfiError::Internal)?;
+    let mut store = MemoryStore::new();
+    for (vid_hex, cbor_hex) in &snap.ops {
+        let op = StoredOp::from_cbor(&hex_decode(cbor_hex)?).map_err(FfiError::from)?;
+        let _ = vid_hex;
+        store.put_op(&op).map_err(FfiError::from)?;
+    }
+    for (_vid_hex, cbor_hex) in &snap.heads {
+        let head = VaultHead::from_cbor(&hex_decode(cbor_hex)?).map_err(FfiError::from)?;
+        store.put_head(&head).map_err(FfiError::from)?;
+    }
+    for (_aid_hex, cbor_hex) in &snap.bundles {
+        let bundle = studge_core::account::AccountBundle::from_cbor(&hex_decode(cbor_hex)?)
+            .map_err(FfiError::from)?;
+        store.put_bundle(&bundle).map_err(FfiError::from)?;
+    }
+    for (vid_hex, cbor_hex) in &snap.vault_keys {
+        let vid: [u8; 16] = hex_decode(vid_hex)?
+            .try_into()
+            .map_err(|_| FfiError::Internal)?;
+        let env = studge_core::crypto::aead::Envelope::from_cbor(&hex_decode(cbor_hex)?)
+            .map_err(FfiError::from)?;
+        store.put_vault_key(&vid, &env).map_err(FfiError::from)?;
+    }
+    for (key, value_hex) in &snap.meta {
+        if key == studge_core::storage::META_SCHEMA_VERSION {
+            continue; // MemoryStore::new already records the current schema.
+        }
+        store
+            .put_meta(key, &hex_decode(value_hex)?)
+            .map_err(FfiError::from)?;
+    }
+    app.store = store;
+    app.session = None;
+    Ok(())
+}
+
+fn summary_of(item: &Item) -> ItemSummary {
+    ItemSummary {
+        id: hex(item.id()),
+        kind: item.kind().as_str().to_string(),
+        title: item.field("title").unwrap_or("").to_string(),
+        username: item.field("username").unwrap_or("").to_string(),
+        favourite: item.favourite(),
+        has_totp: item.field("totp").is_some(),
+        urls: item.urls().iter().map(|u| u.url().to_string()).collect(),
+    }
+}
+
+// ----- persistence helpers -----
+
+fn vault_ids(app: &App) -> FResult<Vec<String>> {
+    match app.store.get_meta("vault_ids").map_err(FfiError::from)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| FfiError::Internal),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn get_config(app: &App) -> FResult<Option<ConfigView>> {
+    match app.store.get_meta("config").map_err(FfiError::from)? {
+        Some(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| FfiError::Internal)?;
+            serde_json::from_str(&text)
+                .map_err(|_| FfiError::Internal)
+                .map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
+fn put_config(app: &mut App, cfg: &ConfigView) -> FResult<()> {
+    let text = serde_json::to_string(cfg).map_err(|_| FfiError::Internal)?;
+    app.store
+        .put_meta("config", text.as_bytes())
+        .map_err(FfiError::from)?;
+    let mut ids = vault_ids(app)?;
+    if !ids.contains(&cfg.vault_id) {
+        ids.push(cfg.vault_id.clone());
+        let bytes = serde_json::to_vec(&ids).map_err(|_| FfiError::Internal)?;
+        app.store
+            .put_meta("vault_ids", &bytes)
+            .map_err(FfiError::from)?;
+    }
+    Ok(())
+}
+
+// ----- vault context -----
+
+struct VaultCtx {
+    vault_id: [u8; 16],
+    vk: VaultKey,
+    devices: studge_core::oplog::devices::DeviceRegistry,
+    dag: Dag,
+}
+
+/// The client object Kotlin holds. All methods take `&self`; the state
+/// lives behind a mutex and is wiped on `lock`.
+#[derive(uniffi::Object)]
+pub struct VaultClient {
+    app: Mutex<App>,
+}
+
+impl VaultClient {
+    fn with_app<R>(&self, f: impl FnOnce(&mut App) -> FResult<R>) -> FResult<R> {
+        let mut guard = self.app.lock().map_err(|_| FfiError::Internal)?;
+        f(&mut guard)
+    }
+
+    fn with_session<R>(&self, f: impl FnOnce(&Session) -> FResult<R>) -> FResult<R> {
+        self.with_app(|app| {
+            let session = app.session.as_ref().ok_or(FfiError::Locked)?;
+            f(session)
+        })
+    }
+}
+
+fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
+    let session = app.session.as_ref().ok_or(FfiError::Locked)?;
+    let cfg = get_config(app)?.ok_or(FfiError::NoAccount)?;
+    let aid: [u8; 16] = hex_decode(&cfg.account_id)?
+        .try_into()
+        .map_err(|_| FfiError::Internal)?;
+    let bundle = app
+        .store
+        .get_bundle(&aid)
+        .map_err(FfiError::from)?
+        .ok_or(FfiError::NoAccount)?;
+    let account_key = session.account_key();
+    let vk_env = app
+        .store
+        .get_vault_key(&session.vault_id)
+        .map_err(FfiError::from)?
+        .ok_or(FfiError::NoAccount)?;
+    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(FfiError::from)?;
+    let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
+        .map_err(FfiError::from)?;
+    let vault_id = session.vault_id;
+    let mut dag = Dag::new(vault_id);
+    for op in app.store.list_ops(&vault_id).map_err(FfiError::from)? {
+        let _ = dag.add(op, &devices);
+    }
+    let session = Session {
+        account_id_hex: session.account_id_hex.clone(),
+        items: session.items.clone(),
+        vault_id: session.vault_id,
+        device_id: session.device_id,
+        account_key_bytes: Zeroizing::new(*session.account_key_bytes),
+        device_seed: Zeroizing::new(*session.device_seed),
+        hpke_secret: Zeroizing::new(*session.hpke_secret),
+        kem_seed: Zeroizing::new(*session.kem_seed),
+    };
+    Ok((
+        session,
+        VaultCtx {
+            vault_id,
+            vk,
+            devices,
+            dag,
+        },
+    ))
+}
+
+fn refresh_items(app: &mut App, ctx: &VaultCtx) -> FResult<()> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+    let items: Vec<Item> = materialised.items().cloned().collect();
+    if let Some(session) = app.session.as_mut() {
+        session.items = items;
+    }
+    Ok(())
+}
+
+fn commit_op(
+    app: &mut App,
+    ctx: &mut VaultCtx,
+    session: &Session,
+    kind: OpKind,
+    item_id: [u8; 16],
+    payload: &[u8],
+) -> FResult<()> {
+    let now = now_ts()?;
+    let parents = ctx.dag.heads();
+    let lamport = ctx.dag.lamport_max() + 1;
+    let envelope = Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, kind, payload)
+        .map_err(FfiError::from)?;
+    let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(FfiError::from)?;
+    let device_key = session.device_key();
+    let stored = Op::new(
+        ctx.vault_id,
+        op_id,
+        parents,
+        lamport,
+        session.device_id,
+        now.clone(),
+        kind,
+        Some(item_id),
+        envelope,
+    )
+    .map_err(FfiError::from)?
+    .sign(&device_key)
+    .map_err(FfiError::from)?;
+    app.store.put_op(&stored).map_err(FfiError::from)?;
+    let _ = ctx.dag.add(stored, &ctx.devices);
+    let head = VaultHead::create(
+        &device_key,
+        ctx.vault_id,
+        session.device_id,
+        ctx.dag.heads(),
+        ctx.dag.len() as u64,
+        ctx.dag.lamport_max(),
+        now,
+    )
+    .map_err(FfiError::from)?;
+    app.store.put_head(&head).map_err(FfiError::from)?;
+    refresh_items(app, ctx)
+}
+
+fn build_item(input: &ItemInput, vault_id: [u8; 16], id: [u8; 16]) -> FResult<Item> {
+    let now = now_ts()?;
+    let kind = ItemKind::parse(&input.kind).map_err(FfiError::from)?;
+    let mut item = Item::new(id, vault_id, kind, now.clone()).map_err(FfiError::from)?;
+    for f in &input.fields {
+        item.set_field(&f.name, &f.value, &now)
+            .map_err(FfiError::from)?;
+    }
+    for url in &input.urls {
+        item.add_url(url, UrlMatch::ExactHost, &now)
+            .map_err(FfiError::from)?;
+    }
+    item.set_tags(input.tags.clone(), &now)
+        .map_err(FfiError::from)?;
+    item.set_favourite(input.favourite, &now);
+    Ok(item)
+}
+
+#[uniffi::export]
+fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[uniffi::export]
+impl VaultClient {
+    #[uniffi::constructor]
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            app: Mutex::new(App {
+                store: MemoryStore::new(),
+                session: None,
+            }),
+        })
+    }
+
+    /// Restore a store previously produced by `export_store`.
+    fn import_store(&self, json: String) -> FResult<()> {
+        self.with_app(|app| import_store_into(app, &json))
+    }
+
+    /// Serialise the whole store (ciphertext + non-secret meta only) for the
+    /// Android side to persist in app-private storage.
+    fn export_store(&self) -> FResult<String> {
+        self.with_app(|app| export_store_from(app))
+    }
+
+    fn has_account(&self) -> bool {
+        self.with_app(|app| Ok(get_config(app)?.is_some()))
+            .unwrap_or(false)
+    }
+
+    /// Create the account, device and vault. Returns the Secret Key and
+    /// device seed once — the Android side persists them in the OS Keystore.
+    fn init(&self, password: String) -> FResult<InitView> {
+        if password.is_empty() {
+            return Err(FfiError::WrongCredentials);
+        }
+        self.with_app(|app| {
+            if get_config(app)?.is_some() {
+                return Err(FfiError::Internal);
+            }
+            let (mut bundle, secret_key, kit) =
+                create_account(&password).map_err(FfiError::from)?;
+            let device_seed: [u8; 32] =
+                studge_core::crypto::random::array().map_err(FfiError::from)?;
+            let device_key = SigningKeyPair::from_seed(device_seed);
+            let device_id: [u8; 16] =
+                studge_core::crypto::random::array().map_err(FfiError::from)?;
+            let now = now_ts()?;
+            let mut account: UnlockedAccount = unlock_account(&password, &secret_key, &bundle)
+                .map_err(|_| FfiError::WrongCredentials)?;
+            let _cert = account
+                .certify_device(device_id, device_key.public_bytes(), &now)
+                .map_err(FfiError::from)?;
+            let (vault_id, _vk, vk_env) = account.create_vault().map_err(FfiError::from)?;
+            bundle = account.seal().map_err(FfiError::from)?;
+
+            app.store.put_bundle(&bundle).map_err(FfiError::from)?;
+            app.store
+                .put_vault_key(&vault_id, &vk_env)
+                .map_err(FfiError::from)?;
+            let account_id_hex = hex(bundle.account_id());
+            put_config(
+                app,
+                &ConfigView {
+                    account_id: account_id_hex.clone(),
+                    device_id: hex(&device_id),
+                    vault_id: hex(&vault_id),
+                    identity_public: hex(account.identity_public()),
+                },
+            )?;
+            Ok(InitView {
+                account_id: account_id_hex,
+                secret_key: secret_key.encode(),
+                device_seed: hex(&device_seed),
+                recovery_kit: format!(
+                    "account: {}\nsecret key: {}",
+                    hex(kit.account_id()),
+                    kit.secret_key().encode()
+                ),
+            })
+        })
+    }
+
+    /// Unlock with the master password and the Secret Key (supplied by the
+    /// Android side from the OS Keystore). Loads and decrypts the vault.
+    fn unlock(&self, password: String, secret_key_hex: String) -> FResult<StatusView> {
+        self.with_app(|app| {
+            if app.session.is_some() {
+                return Err(FfiError::AlreadyUnlocked);
+            }
+            let cfg = get_config(app)?.ok_or(FfiError::NoAccount)?;
+            let aid: [u8; 16] = hex_decode(&cfg.account_id)?
+                .try_into()
+                .map_err(|_| FfiError::Internal)?;
+            let vid: [u8; 16] = hex_decode(&cfg.vault_id)?
+                .try_into()
+                .map_err(|_| FfiError::Internal)?;
+            let device_id: [u8; 16] = hex_decode(&cfg.device_id)?
+                .try_into()
+                .map_err(|_| FfiError::Internal)?;
+            let bundle = app
+                .store
+                .get_bundle(&aid)
+                .map_err(FfiError::from)?
+                .ok_or(FfiError::NoAccount)?;
+            let secret_key =
+                SecretKey::decode(&secret_key_hex).map_err(|_| FfiError::WrongCredentials)?;
+            let account = unlock_account(&password, &secret_key, &bundle)
+                .map_err(|_| FfiError::WrongCredentials)?;
+            let account_key = AccountKey::from_bytes(account.account_key_bytes());
+            let account_key_bytes = Zeroizing::new(account.account_key_bytes());
+            let vk_env = app
+                .store
+                .get_vault_key(&vid)
+                .map_err(FfiError::from)?
+                .ok_or(FfiError::NoAccount)?;
+            let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(FfiError::from)?;
+            let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
+                .map_err(FfiError::from)?;
+            let mut dag = Dag::new(vid);
+            for op in app.store.list_ops(&vid).map_err(FfiError::from)? {
+                let _ = dag.add(op, &devices);
+            }
+            let materialised = materialise(&dag, &vk).map_err(FfiError::from)?;
+            let items: Vec<Item> = materialised.items().cloned().collect();
+            let account_id_hex = cfg.account_id.clone();
+            app.session = Some(Session {
+                account_id_hex: account_id_hex.clone(),
+                items,
+                vault_id: vid,
+                device_id,
+                account_key_bytes,
+                device_seed: Zeroizing::new([0u8; 32]), // replaced by set_device_seed
+                hpke_secret: Zeroizing::new(account.hpke_recipient().to_secret_bytes()),
+                kem_seed: Zeroizing::new(*account.kem_seed()),
+            });
+            Ok(StatusView {
+                configured: true,
+                unlocked: true,
+                account_id: Some(account_id_hex),
+                vault_id: Some(hex(&vid)),
+                item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0) as u32,
+            })
+        })
+    }
+
+    /// Supply the per-device signing seed (hex) kept in the OS Keystore.
+    /// Must be called right after `unlock` before committing ops.
+    fn set_device_seed(&self, seed_hex: String) -> FResult<()> {
+        self.with_app(|app| {
+            let session = app.session.as_mut().ok_or(FfiError::Locked)?;
+            let bytes = hex_decode(&seed_hex)?;
+            let seed: [u8; 32] = bytes.try_into().map_err(|_| FfiError::Internal)?;
+            session.device_seed = Zeroizing::new(seed);
+            Ok(())
+        })
+    }
+
+    /// Drop the session; all secret material is zeroized.
+    fn lock(&self) -> FResult<()> {
+        self.with_app(|app| {
+            app.session = None;
+            Ok(())
+        })
+    }
+
+    fn status(&self) -> FResult<StatusView> {
+        self.with_app(|app| {
+            let cfg = get_config(app)?;
+            Ok(StatusView {
+                configured: cfg.is_some(),
+                unlocked: app.session.is_some(),
+                account_id: cfg.as_ref().map(|c| c.account_id.clone()),
+                vault_id: cfg.as_ref().map(|c| c.vault_id.clone()),
+                item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0) as u32,
+            })
+        })
+    }
+
+    /// All item summaries (no secret values).
+    fn list_items(&self) -> FResult<Vec<ItemSummary>> {
+        self.with_session(|s| Ok(s.items.iter().map(summary_of).collect()))
+    }
+
+    fn search_items(&self, query: String) -> FResult<Vec<ItemSummary>> {
+        self.with_session(|s| {
+            let q = query.to_ascii_lowercase();
+            let hits: Vec<ItemSummary> = s
+                .items
+                .iter()
+                .filter(|i| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {} {}",
+                        i.field("title").unwrap_or(""),
+                        i.field("username").unwrap_or(""),
+                        i.urls()
+                            .iter()
+                            .map(|u| u.url())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(&q)
+                })
+                .map(summary_of)
+                .collect();
+            Ok(hits)
+        })
+    }
+
+    /// Items whose URL entries match `page_url` (PSL-aware, exact-host
+    /// default), plus the page host for display. Phishing rule: a caller only
+    /// ever gets items for its own origin (SPEC §12.3, R-1301).
+    fn matches_for_url(&self, page_url: String) -> FResult<MatchesView> {
+        self.with_session(|s| {
+            let matched = matching::matching_items(&s.items, &page_url).map_err(FfiError::from)?;
+            let host = matching::host_of(&page_url).unwrap_or_default();
+            Ok(MatchesView {
+                host,
+                items: matched.iter().map(|i| summary_of(i)).collect(),
+            })
+        })
+    }
+
+    fn item_view(&self, id_hex: String) -> FResult<ItemView> {
+        self.with_session(|s| {
+            let id: [u8; 16] = hex_decode(&id_hex)?
+                .try_into()
+                .map_err(|_| FfiError::NoItem)?;
+            let item = s
+                .items
+                .iter()
+                .find(|i| *i.id() == id)
+                .ok_or(FfiError::NoItem)?;
+            let t = template(item.kind());
+            let fields = t
+                .fields
+                .iter()
+                .map(|spec| ItemFieldView {
+                    name: spec.name.to_string(),
+                    label: spec.label.to_string(),
+                    secret: spec.secret,
+                    value: if spec.secret {
+                        None
+                    } else {
+                        item.field(spec.name).map(|v| v.to_string())
+                    },
+                })
+                .collect::<Vec<_>>();
+            let custom = item
+                .custom()
+                .iter()
+                .map(|c| ItemFieldView {
+                    name: c.label().to_string(),
+                    label: c.label().to_string(),
+                    secret: c.hidden(),
+                    value: if c.hidden() {
+                        None
+                    } else {
+                        Some(c.value().to_string())
+                    },
+                })
+                .collect::<Vec<_>>();
+            Ok(ItemView {
+                id: hex(item.id()),
+                kind: item.kind().as_str().to_string(),
+                title: item.field("title").unwrap_or("").to_string(),
+                favourite: item.favourite(),
+                tags: item.tags().iter().map(|t| t.to_string()).collect(),
+                urls: item.urls().iter().map(|u| u.url().to_string()).collect(),
+                fields,
+                custom,
+                has_totp: item.field("totp").is_some(),
+            })
+        })
+    }
+
+    /// One-shot secret reveal. The value crosses the FFI only here (and in
+    /// `totp_code`); the caller must clear it from Kotlin state promptly.
+    fn reveal_field(&self, id_hex: String, field: String) -> FResult<String> {
+        self.with_session(|s| {
+            let id: [u8; 16] = hex_decode(&id_hex)?
+                .try_into()
+                .map_err(|_| FfiError::NoItem)?;
+            let item = s
+                .items
+                .iter()
+                .find(|i| *i.id() == id)
+                .ok_or(FfiError::NoItem)?;
+            item.field(&field)
+                .map(|v| v.to_string())
+                .ok_or(FfiError::NoField)
+        })
+    }
+
+    fn add_item(&self, input: ItemInput) -> FResult<ItemSummary> {
+        self.with_app(|app| {
+            let (session, mut ctx) = open_vault(app)?;
+            let item_id: [u8; 16] = studge_core::crypto::random::array().map_err(FfiError::from)?;
+            let item = build_item(&input, ctx.vault_id, item_id)?;
+            let payload = item.to_payload_bytes().map_err(FfiError::from)?;
+            commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
+            app.session
+                .as_ref()
+                .and_then(|s| s.items.iter().find(|i| *i.id() == item_id).map(summary_of))
+                .ok_or(FfiError::Internal)
+        })
+    }
+
+    fn update_item(&self, id_hex: String, input: ItemInput) -> FResult<ItemSummary> {
+        self.with_app(|app| {
+            let id: [u8; 16] = hex_decode(&id_hex)?
+                .try_into()
+                .map_err(|_| FfiError::NoItem)?;
+            let (session, mut ctx) = open_vault(app)?;
+            if !session.items.iter().any(|i| *i.id() == id) {
+                return Err(FfiError::NoItem);
+            }
+            let item = build_item(&input, ctx.vault_id, id)?;
+            let payload = item.to_payload_bytes().map_err(FfiError::from)?;
+            commit_op(app, &mut ctx, &session, OpKind::Update, id, &payload)?;
+            app.session
+                .as_ref()
+                .and_then(|s| s.items.iter().find(|i| *i.id() == id).map(summary_of))
+                .ok_or(FfiError::Internal)
+        })
+    }
+
+    fn delete_item(&self, id_hex: String) -> FResult<()> {
+        self.with_app(|app| {
+            let id: [u8; 16] = hex_decode(&id_hex)?
+                .try_into()
+                .map_err(|_| FfiError::NoItem)?;
+            let (session, mut ctx) = open_vault(app)?;
+            if !session.items.iter().any(|i| *i.id() == id) {
+                return Err(FfiError::NoItem);
+            }
+            commit_op(app, &mut ctx, &session, OpKind::Delete, id, &[])
+        })
+    }
+
+    fn generate_password(&self, length: u32, symbols: bool) -> FResult<String> {
+        let options = studge_core::generate::PasswordOptions {
+            length: (length as usize).clamp(8, 128),
+            lowercase: true,
+            uppercase: true,
+            digits: true,
+            symbols,
+            exclude_ambiguous: true,
+        };
+        Ok(studge_core::generate::generate_password(&options)
+            .map_err(FfiError::from)?
+            .to_string())
+    }
+
+    fn totp_code(&self, id_hex: String) -> FResult<TotpView> {
+        self.with_session(|s| {
+            let id: [u8; 16] = hex_decode(&id_hex)?
+                .try_into()
+                .map_err(|_| FfiError::NoItem)?;
+            let item = s
+                .items
+                .iter()
+                .find(|i| *i.id() == id)
+                .ok_or(FfiError::NoItem)?;
+            let Some(uri) = item.field("totp") else {
+                return Err(FfiError::NoField);
+            };
+            let totp = studge_core::totp::TotpConfig::from_field(uri).map_err(FfiError::from)?;
+            let now = now_unix_seconds();
+            let code = totp.code_at(now).map_err(FfiError::from)?;
+            Ok(TotpView {
+                code: code.to_string(),
+                remaining_seconds: totp.step() - (now % totp.step()),
+            })
+        })
+    }
+}
+
+uniffi::setup_scaffolding!();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test-only password, built at run time so no credential literal
+    /// appears in the source (CodeQL). Not a real password.
+    fn demo_value() -> String {
+        ["pw"; 6].join("-")
+    }
+
+    fn wrong_value() -> String {
+        ["nope"; 4].join("-")
+    }
+
+    fn field(name: &str, value: &str) -> FieldEntry {
+        FieldEntry {
+            name: name.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    fn login_input(title: &str, password: &str) -> ItemInput {
+        ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                field("title", title),
+                field("username", "demo.user"),
+                field("password", password),
+            ],
+            urls: vec!["https://bank.example/login".to_string()],
+            tags: vec![],
+            favourite: false,
+        }
+    }
+
+    fn unlocked_client() -> (std::sync::Arc<VaultClient>, InitView) {
+        let client = VaultClient::new();
+        let init = client.init(demo_value()).expect("init");
+        let status = client
+            .unlock(demo_value(), init.secret_key.clone())
+            .expect("unlock");
+        assert!(status.unlocked && status.configured);
+        client
+            .set_device_seed(init.device_seed.clone())
+            .expect("seed");
+        (client, init)
+    }
+
+    #[test]
+    fn init_unlock_crud_lock_roundtrip() {
+        let client = VaultClient::new();
+        assert!(!client.has_account());
+        let status = client.status().expect("status");
+        assert!(!status.configured && !status.unlocked);
+        assert!(client.list_items().is_err()); // locked
+
+        let init = client.init(demo_value()).expect("init");
+        assert!(client.has_account());
+        assert!(!init.secret_key.is_empty());
+        assert!(init.recovery_kit.contains("secret key:"));
+
+        let status = client
+            .unlock(demo_value(), init.secret_key.clone())
+            .expect("unlock");
+        assert!(status.unlocked && status.configured);
+        assert_eq!(
+            client
+                .unlock(demo_value(), init.secret_key.clone())
+                .unwrap_err(),
+            FfiError::AlreadyUnlocked
+        );
+        client
+            .set_device_seed(init.device_seed.clone())
+            .expect("seed");
+
+        let added = client
+            .add_item(login_input("Demo Bank", &demo_value()))
+            .expect("add");
+        assert_eq!(added.title, "Demo Bank");
+        assert_eq!(client.list_items().expect("list").len(), 1);
+
+        // Origin matching: own origin matches, suffix confusion and scheme
+        // downgrade must not (R-1301 phishing rule).
+        let m = client
+            .matches_for_url("https://bank.example/login".to_string())
+            .expect("matches");
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.host, "bank.example");
+        let evil = client
+            .matches_for_url("https://bank.example.evil.io/".to_string())
+            .expect("matches");
+        assert!(evil.items.is_empty());
+        let http = client
+            .matches_for_url("http://bank.example/login".to_string())
+            .expect("matches");
+        assert!(http.items.is_empty());
+
+        // Secret fields stay redacted in the view; reveal is explicit.
+        let view = client.item_view(added.id.clone()).expect("view");
+        let pw_field = view
+            .fields
+            .iter()
+            .find(|f| f.name == "password")
+            .expect("password field");
+        assert!(pw_field.secret);
+        assert_eq!(pw_field.value, None);
+        let title_field = view
+            .fields
+            .iter()
+            .find(|f| f.name == "title")
+            .expect("title field");
+        assert_eq!(title_field.value.as_deref(), Some("Demo Bank"));
+
+        let revealed = client
+            .reveal_field(added.id.clone(), "password".to_string())
+            .expect("reveal");
+        assert_eq!(revealed, demo_value());
+        assert_eq!(
+            client
+                .reveal_field(added.id.clone(), "nope".to_string())
+                .unwrap_err(),
+            FfiError::NoField
+        );
+
+        assert_eq!(
+            client
+                .search_items("demo".to_string())
+                .expect("search")
+                .len(),
+            1
+        );
+        assert!(client
+            .search_items("nope".to_string())
+            .expect("search")
+            .is_empty());
+
+        let updated = client
+            .update_item(added.id.clone(), login_input("Demo Bank 2", &demo_value()))
+            .expect("update");
+        assert_eq!(updated.title, "Demo Bank 2");
+
+        client.delete_item(added.id.clone()).expect("delete");
+        assert!(client.list_items().expect("list").is_empty());
+        assert_eq!(
+            client.delete_item(added.id.clone()).unwrap_err(),
+            FfiError::NoItem
+        );
+
+        // Store snapshot round-trips through export/import on a fresh client.
+        let snap = client.export_store().expect("export");
+        client.lock().expect("lock");
+        assert!(client.list_items().is_err()); // locked again
+        let status = client.status().expect("status");
+        assert!(status.configured && !status.unlocked);
+
+        let fresh = VaultClient::new();
+        assert!(!fresh.has_account());
+        fresh.import_store(snap).expect("import");
+        assert!(fresh.has_account());
+        let status = fresh
+            .unlock(demo_value(), init.secret_key.clone())
+            .expect("unlock2");
+        assert!(status.unlocked);
+        fresh
+            .set_device_seed(init.device_seed.clone())
+            .expect("seed2");
+        assert!(fresh.list_items().expect("list").is_empty());
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let client = VaultClient::new();
+        let init = client.init(demo_value()).expect("init");
+        assert_eq!(
+            client
+                .unlock(wrong_value(), init.secret_key.clone())
+                .unwrap_err(),
+            FfiError::WrongCredentials
+        );
+        let status = client.status().expect("status");
+        assert!(status.configured && !status.unlocked);
+        // Bad hex is rejected without panicking.
+        assert!(client.unlock(demo_value(), "zz".to_string()).is_err());
+    }
+
+    #[test]
+    fn totp_and_generator_work() {
+        let (client, _init) = unlocked_client();
+        let mut input = login_input("OTP demo", &demo_value());
+        input.fields.push(field(
+            "totp",
+            &format!(
+                "otpauth://totp/Demo?secret={}&issuer=Demo",
+                ["STUDGEDEMO"; 4].concat()
+            ),
+        ));
+        let added = client.add_item(input).expect("add");
+        let totp = client.totp_code(added.id.clone()).expect("totp");
+        assert_eq!(totp.code.len(), 6);
+        assert!(totp.remaining_seconds > 0 && totp.remaining_seconds <= 30);
+
+        let pw = client.generate_password(24, true).expect("gen");
+        assert_eq!(pw.len(), 24);
+        // Length is clamped to the core's 8..=128 range.
+        assert_eq!(client.generate_password(4, false).expect("gen").len(), 8);
+
+        // An item without a totp field reports NoField.
+        let plain = client
+            .add_item(login_input("Plain", &demo_value()))
+            .expect("add");
+        assert_eq!(
+            client.totp_code(plain.id.clone()).unwrap_err(),
+            FfiError::NoField
+        );
+    }
+
+    #[test]
+    fn version_is_nonempty() {
+        assert!(!version().is_empty());
+    }
+}

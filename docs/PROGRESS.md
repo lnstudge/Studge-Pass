@@ -1276,6 +1276,60 @@ Closes the 5 open CodeQL alerts on main in code (no dismissals):
   workspace suite, fmt, clippy -D warnings, deny, pnpm lint/test/audit all
   green; gitleaks clean on the branch range.
 
+## Phase 13a planning — Android specs drafted (branch phase-13a-core-ffi)
+
+Founder-approved plan (planning chat): split Phase 13 into 13a (core-ffi +
+app shell), 13b (autofill), 13c (passkeys); draft specs before code; start
+with the Rust-only parts because this machine has no WSL and no Android
+SDK/Studio/emulator; skip Notion; stop before pushing.
+
+- **SPEC.md §12 (draft)**: Android client — unlock/keystore, storage/backup/
+  sync, autofill (13b), passkeys (13c), clipboard, build/targets.
+- **THREAT_MODEL.md (draft)**: new attacker class A9 (malicious app on the
+  device) + rows R-1301..R-1310; R-1309 records the accepted residual
+  (Play Integrity out of scope for v1).
+- **DECISIONS.md (draft)**: D-1301 UniFFI core-ffi, D-1302 phase split,
+  D-1303 credential-provider compat (API 34+ system / 28–33 compat),
+  D-1304 bundled+signed browser allowlist, D-1305 build split with
+  Rust-only parts first.
+- **Next (after founder reviews this diff):** core-ffi crate scaffolding +
+  native unit tests on Windows; app/emulator work blocked until WSL +
+  Android Studio + SDK/NDK are installed (exact commands to be provided).
+
+## Phase 13a — core-ffi UniFFI crate scaffolding (branch phase-13a-core-ffi)
+
+First code increment of Phase 13a (D-1301/D-1305, Rust-only parts while this
+machine lacks WSL/Android tooling):
+
+- **New crate `core-ffi` (`studge-core-ffi`, cdylib + rlib)**: UniFFI 0.29.5
+  proc-macro bindings over `studge-core`, `#![forbid(unsafe_code)]` verified
+  (D-1301 amended: `uniffi::setup_scaffolding!` compiles under it). One
+  `VaultClient` object (mutex-guarded `MemoryStore` + session) exposes the
+  13a surface: `init`/`unlock`/`set_device_seed`/`lock`/`status`,
+  `list_items`/`search_items`/`matches_for_url`/`item_view`/`reveal_field`,
+  `add_item`/`update_item`/`delete_item`, `generate_password`, `totp_code`,
+  `export_store`/`import_store`, plus `version()`. Records mirror core-wasm's
+  views; secret fields stay redacted in `item_view` and cross only via
+  `reveal_field`/`totp_code`; errors are a static-message `FfiError` enum.
+- **Tests**: 4 native unit tests (full init→unlock→CRUD→origin-match→
+  reveal→export/import roundtrip incl. phishing-origin refusals, wrong
+  password, TOTP + generator, version). Test passwords are runtime-built
+  helpers (CodeQL).
+- **Checks**: fmt, clippy -D warnings, `cargo test -p studge-core-ffi`
+  4 passed, cargo deny ok (UniFFI is MPL-2.0, already on the allow list),
+  full workspace suite green, gitleaks clean.
+- **CI fix (deny)**: the first push failed CI's cargo-deny on two
+  `unmaintained` advisories — bincode 1.3.3 (via uniffi_macros 0.28.3) and
+  paste 1.0.15 (via uniffi_core/uniffi_bindgen 0.28.3); CI's older
+  cargo-deny denies `unmaintained` while local 0.22.3 only warns. Fixed in
+  code, not by ignore: bumped UniFFI to 0.29.5, the first aligned line
+  whose sub-crates dropped both crates (macros 0.29.0, core 0.29.1,
+  bindgen 0.29.2). Zero source changes were needed; the lockfile lost
+  bincode, paste and five other crates; D-1301's verification note updated.
+- **Blocked (founder to install)**: WSL + Android Studio + SDK/NDK/emulator
+  for the app shell, cargo-ndk .so builds and instrumentation tests — exact
+  native Windows install steps provided in chat.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
