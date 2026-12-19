@@ -642,3 +642,32 @@ an unlocked desktop — is out of scope once it runs as the user with full
 device access. Rows R-1301..R-1310 (table above) cover the in-scope paths;
 R-1309 records the accepted residual (store/Play Integrity verification is
 out of scope for v1).
+
+## Strict-parser hardening note (fix/aad-deserialization, D-1306)
+
+CodeQL `rust/unsafe-deserialization` flagged `parse_strict`'s
+`ciborium::de::from_reader` on user-provided bytes (core/src/crypto/aad.rs) —
+the one alert #92 did not close, because a length check is not a recognized
+barrier for that query. Investigation of the query source and its model data
+found no recognized guard/sanitizer shape at all (zero barrier models exist),
+so the fix is validate-then-materialize: a hand-rolled structural validator
+runs before any deserialize call (definite-length top-level map or array —
+the SPEC §7 ops push is a bare array, founder-approved after the relay
+integration tests caught the map-only oversight — text keys in every map, no
+duplicate keys, no indefinite lengths, no tags, depth cap 32,
+no trailing bytes, truncation/reserved-encoding rejection), the decode reads
+the validated slice with an explicit recursion limit (128, half the library
+default of 256; ciborium has no `from_slice`), and the canonical re-encode
+equality check is unchanged. Negative tests cover oversize input,
+indefinite-length items, duplicate and non-text keys, excess depth, tags,
+trailing bytes, truncation, reserved encodings and non-canonical forms;
+`core/tests/strict_parser.rs` proves every payload type (AAD, envelopes,
+op-log, CXF, backups, recovery/sharing/KT/emergency blobs) still round-trips,
+and that typed decoders still reject unknown keys above the generic
+validator. Residual, accepted and documented in D-1306: the query cannot
+recognize the validator, so the alert clears because the exact modeled free
+function is no longer invoked — recorded here rather than suppressed.
+Related: `account.rs`'s private `ciborium_value` helper still calls
+`from_reader`, but only on AEAD-decrypted bundle entries (authenticated
+plaintext), so no untrusted source reaches it; out of scope, agreed with the
+founder.

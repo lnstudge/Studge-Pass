@@ -1240,3 +1240,40 @@ with the approved SPEC; the founder approves them by merging PR #47.
   App Control, fall back to the WSL split (NDK under the user home, no sudo).
 - **Status:** Approved by founder (Phase 13 planning); native-Windows steps
   requested by founder.
+
+## D-1306 — Strict CBOR front door: validate-then-materialize (fix branch)
+
+- **Decision:** `crypto::aad::parse_strict` — the single parse path every
+  payload type shares (AAD values, envelopes, op-log records, CXF, backups,
+  recovery/sharing/KT/emergency blobs) — now validates the raw bytes
+  structurally before any deserialize call, then decodes the validated slice
+  through the library with an explicit recursion limit, then keeps the
+  canonical re-encode equality check. The structural validator
+  (`validate_cbor_structure`, a hand-rolled byte walk that builds no values)
+  enforces the generic invariants every payload satisfies: definite-length
+  top-level map or array (the SPEC §7 ops push is a bare array of stored ops
+  — the founder approved widening the top-level rule from map-only to map or
+  array after the relay integration tests caught the oversight), text-string
+  keys in every map, no duplicate keys
+  (content-compared, so the same key written with a different length encoding
+  is caught too), no indefinite-length items, no tags, no trailing bytes,
+  nesting capped at 32 containers, and no truncated or reserved encodings.
+  Per-payload key sets and value types stay in each caller's typed decoder
+  (defense in depth). The 512 MiB input cap is unchanged (no SPEC limit
+  exists; it aligns with `export::backup::MAX_BACKUP_BYTES`). The decode uses
+  `ciborium::de::from_reader_with_recursion_limit` over the validated `&[u8]`
+  (the library's slice-backed reader) with a recursion limit of 128 — half
+  the library default of 256 — because ciborium 0.2.2 (latest) has no
+  `from_slice`: its only public decode entry points are `from_reader`
+  wrappers around one private `Read`-generic deserializer.
+- **Why:** CodeQL `rust/unsafe-deserialization` flagged the
+  `ciborium::de::from_reader` call on user-provided bytes. Research against
+  the query source and its model data showed the query recognizes no
+  guard/sanitizer shape at all (zero barrier models exist; the query's own
+  test marks a length check SPURIOUS) — the only modeled ciborium sink is the
+  exact free function `ciborium::de::from_reader`. The fix therefore pairs
+  real structural validation (which the query cannot see) with no longer
+  invoking that modeled free function; the founder approved this shape with
+  the mechanism documented here rather than hidden. The depth cap and
+  recursion limit also close the stack-exhaustion DoS the query warns about.
+- **Status:** Approved by founder (fix/aad-deserialization).

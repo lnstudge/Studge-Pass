@@ -1330,6 +1330,33 @@ machine lacks WSL/Android tooling):
   for the app shell, cargo-ndk .so builds and instrumentation tests — exact
   native Windows install steps provided in chat.
 
+## Strict CBOR front door (branch fix/aad-deserialization, D-1306)
+
+Fix for the open CodeQL `rust/unsafe-deserialization` alert at
+`core/src/crypto/aad.rs` — the one alert #92 did not close, because a length
+check is not a recognized barrier for that query (verified against the query
+source and its model data: zero barrier models exist). `parse_strict` is now
+validate-then-materialize: structural validation of the raw bytes before any
+deserialize call (definite-length top-level map or array — the SPEC §7 ops
+push is a bare array, founder-approved after the relay integration tests
+caught the map-only oversight — text keys in every map, no duplicate keys, no
+indefinite lengths, no tags, depth cap 32, no trailing bytes,
+truncation/reserved-encoding rejection), then decode of the validated
+slice via `ciborium::de::from_reader_with_recursion_limit` (ciborium 0.2.2
+has no `from_slice`; limit 128 vs the library default 256), then the
+unchanged canonical re-encode check. The 512 MiB cap is unchanged. One
+existing test updated (`cbor::tests::rejects_duplicate_and_non_text_keys`:
+the front door now rejects duplicate/non-text keys first, so the error
+surfaces as Crypto(MalformedCbor)); 10 new negative/boundary tests in
+`aad.rs`; new `core/tests/strict_parser.rs` (15 tests) proves every payload
+type — AAD, AEAD/HPKE envelopes, signing certificates, op-log stored ops, the
+relay's SPEC §7 ops-push array, CXF, backups, recovery requests/approvals,
+share invites/acceptances/capabilities, KT entries, emergency grants — still
+round-trips, plus a layering test showing typed decoders still reject unknown
+keys above the generic validator. The
+decode-shape decision (option A) and its honest caveat are recorded in
+D-1306 and the THREAT_MODEL note.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

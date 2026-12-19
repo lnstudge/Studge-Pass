@@ -13,6 +13,7 @@
 use crate::crypto::error::{CryptoError, CryptoResult};
 use crate::crypto::labels::SUITE_V1;
 use ciborium::value::Value;
+use std::collections::HashSet;
 
 /// The entry name inside an account key bundle (SPEC §4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,33 +370,240 @@ pub fn canonical_bytes(value: &Value) -> CryptoResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Upper bound for one CBOR payload handed to the deserializer. Aligns with
-/// the largest legitimate single-payload parse (a full backup file,
+/// Upper bound for one CBOR payload handed to the parser. Aligns with the
+/// largest legitimate single-payload parse (a full backup file,
 /// `export::backup::MAX_BACKUP_BYTES`); every other caller (AAD values, op
 /// log records, sharing/recovery blobs) is orders of magnitude smaller and
-/// the relay caps its blobs far lower. The length check is the validation
-/// barrier before deserializing user-provided bytes (CodeQL
-/// rust/unsafe-deserialization) and bounds the work an attacker can make the
-/// deserializer do.
+/// the relay caps its blobs far lower. `parse_strict` takes a slice, so the
+/// bound is enforced on the slice length before any parsing runs; callers
+/// that read from I/O apply their own caps first.
 const MAX_CBOR_INPUT_BYTES: usize = 512 * 1024 * 1024;
 
+/// Deepest container nesting the strict parser accepts. Every payload this
+/// crate produces nests only a handful of levels (envelope maps holding
+/// arrays of maps); 32 leaves generous headroom while bounding the recursion
+/// of the validator and the canonical re-encoder, so a hostile payload cannot
+/// exhaust the call stack (D-1306).
+const MAX_CBOR_NESTING_DEPTH: usize = 32;
+
+/// Recursion limit passed to the decoder as a second layer under the
+/// validator's container cap. The library's counter decrements per element
+/// access, which can exceed the container count, so this sits above
+/// [`MAX_CBOR_NESTING_DEPTH`] while staying at half the library default of
+/// 256. The validator remains the binding depth constraint: nothing deeper
+/// than 32 containers ever reaches the decoder.
+const DECODER_RECURSION_LIMIT: usize = 128;
+
 /// Parses CBOR and rejects anything not already in canonical form.
+///
+/// Validate-then-materialize (D-1306): the raw bytes are checked structurally
+/// by [`validate_cbor_structure`] before any deserialize call runs, and the
+/// decode then reads the validated slice through the library with an explicit
+/// recursion limit — never an unvalidated streaming read. The canonical
+/// re-encode equality check finally rejects anything not in canonical form.
 pub fn parse_strict(bytes: &[u8]) -> CryptoResult<Value> {
     parse_strict_bounded(bytes, MAX_CBOR_INPUT_BYTES)
 }
 
-/// [`parse_strict`] with an explicit input bound, so the barrier is testable
+/// [`parse_strict`] with an explicit input bound, so the bound is testable
 /// without allocating hundreds of megabytes.
 fn parse_strict_bounded(bytes: &[u8], max_bytes: usize) -> CryptoResult<Value> {
     if bytes.len() > max_bytes {
         return Err(CryptoError::MalformedCbor);
     }
-    let value: Value = ciborium::de::from_reader(bytes).map_err(|_| CryptoError::MalformedCbor)?;
+    validate_cbor_structure(bytes)?;
+    // A `&[u8]` is the library's slice-backed reader: the decode reads the
+    // validated in-memory slice only, with an explicit recursion limit
+    // instead of the library default.
+    let value: Value =
+        ciborium::de::from_reader_with_recursion_limit(bytes, DECODER_RECURSION_LIMIT)
+            .map_err(|_| CryptoError::MalformedCbor)?;
     let reencoded = canonical_bytes(&value)?;
     if reencoded != bytes {
         return Err(CryptoError::NonCanonicalCbor);
     }
     Ok(value)
+}
+
+/// Structural validation of raw CBOR bytes (RFC 8949), run before any
+/// deserialize call. Enforces the generic invariants every payload in this
+/// crate satisfies: a definite-length top-level map or array (the SPEC §7 ops
+/// push is a bare array of stored ops), text-string keys in every map, no
+/// duplicate keys, no indefinite-length items, no tags, no trailing bytes,
+/// nesting at most [`MAX_CBOR_NESTING_DEPTH`] deep, and no truncated or
+/// reserved encodings. Per-payload key sets and value types are enforced by
+/// each caller's typed decoder after materialization, so this layer stays
+/// generic and every payload type shares one strict front door.
+fn validate_cbor_structure(bytes: &[u8]) -> CryptoResult<()> {
+    // The top level must be a map or an array (major types 5 or 4);
+    // definiteness is enforced by the item parser, which rejects the
+    // indefinite-length form.
+    match bytes.first().map(|b| b >> 5) {
+        Some(4) | Some(5) => {}
+        _ => return Err(CryptoError::MalformedCbor),
+    }
+    let mut cursor = Validator { bytes, pos: 0 };
+    cursor.item(0)?;
+    if cursor.pos != bytes.len() {
+        // Trailing bytes after the top-level item.
+        return Err(CryptoError::MalformedCbor);
+    }
+    Ok(())
+}
+
+/// Byte-level CBOR cursor used only by [`validate_cbor_structure`]. It builds
+/// no values; it walks the wire format and rejects anything outside the
+/// strict subset above.
+struct Validator<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Validator<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn read_u8(&mut self) -> CryptoResult<u8> {
+        let byte = *self.bytes.get(self.pos).ok_or(CryptoError::MalformedCbor)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    /// Reads `n` big-endian bytes as an unsigned integer.
+    fn read_be(&mut self, n: usize) -> CryptoResult<u64> {
+        if n > self.remaining() {
+            return Err(CryptoError::MalformedCbor);
+        }
+        let mut value = 0u64;
+        for &byte in &self.bytes[self.pos..self.pos + n] {
+            value = (value << 8) | u64::from(byte);
+        }
+        self.pos += n;
+        Ok(value)
+    }
+
+    /// Reads the additional-information argument. Reserved (28–30) and
+    /// indefinite-length (31) encodings are rejected outright.
+    fn argument(&mut self, additional: u8) -> CryptoResult<u64> {
+        match additional {
+            0..=23 => Ok(u64::from(additional)),
+            24 => self.read_be(1),
+            25 => self.read_be(2),
+            26 => self.read_be(4),
+            27 => self.read_be(8),
+            _ => Err(CryptoError::MalformedCbor),
+        }
+    }
+
+    /// Reads a definite-length string payload and returns its length.
+    fn length(&mut self, additional: u8) -> CryptoResult<usize> {
+        let len = self.argument(additional)?;
+        let len = usize::try_from(len).map_err(|_| CryptoError::MalformedCbor)?;
+        if len > self.remaining() {
+            return Err(CryptoError::MalformedCbor);
+        }
+        Ok(len)
+    }
+
+    /// Rejects container nesting deeper than [`MAX_CBOR_NESTING_DEPTH`].
+    fn container(&self, depth: usize) -> CryptoResult<()> {
+        if depth + 1 > MAX_CBOR_NESTING_DEPTH {
+            return Err(CryptoError::MalformedCbor);
+        }
+        Ok(())
+    }
+
+    /// Validates one item at `depth` enclosing containers.
+    fn item(&mut self, depth: usize) -> CryptoResult<()> {
+        let initial = self.read_u8()?;
+        let major = initial >> 5;
+        let additional = initial & 0x1f;
+        match major {
+            // Unsigned / negative integers: argument only, no payload.
+            0 | 1 => {
+                self.argument(additional)?;
+            }
+            // Byte strings and text strings: definite length plus payload.
+            2 | 3 => {
+                let len = self.length(additional)?;
+                if major == 3 {
+                    // Text strings must be valid UTF-8 (RFC 8949 §3.1).
+                    std::str::from_utf8(&self.bytes[self.pos..self.pos + len])
+                        .map_err(|_| CryptoError::MalformedCbor)?;
+                }
+                self.pos += len;
+            }
+            // Arrays: definite length, then that many items.
+            4 => {
+                self.container(depth)?;
+                let count = self.argument(additional)?;
+                // Every item needs at least one byte, so an impossible count
+                // is rejected before the loop rather than spinning on it.
+                if count > self.remaining() as u64 {
+                    return Err(CryptoError::MalformedCbor);
+                }
+                for _ in 0..count {
+                    self.item(depth + 1)?;
+                }
+            }
+            // Maps: definite length, then that many key/value pairs. Keys
+            // must be text strings and must not repeat.
+            5 => {
+                self.container(depth)?;
+                let count = self.argument(additional)?;
+                // A pair needs at least two bytes (smallest key plus value).
+                if count > (self.remaining() / 2) as u64 {
+                    return Err(CryptoError::MalformedCbor);
+                }
+                let mut keys: HashSet<Vec<u8>> = HashSet::new();
+                for _ in 0..count {
+                    if !keys.insert(self.text_key()?) {
+                        return Err(CryptoError::MalformedCbor);
+                    }
+                    self.item(depth + 1)?;
+                }
+            }
+            // Tags are outside the strict subset.
+            6 => return Err(CryptoError::MalformedCbor),
+            // Simple values and floats: argument-sized payload only. The
+            // break stop code (31) and reserved values are rejected.
+            7 => match additional {
+                0..=23 => {}
+                24 => {
+                    self.read_be(1)?;
+                }
+                25 => {
+                    self.read_be(2)?;
+                }
+                26 => {
+                    self.read_be(4)?;
+                }
+                27 => {
+                    self.read_be(8)?;
+                }
+                _ => return Err(CryptoError::MalformedCbor),
+            },
+            _ => return Err(CryptoError::MalformedCbor),
+        }
+        Ok(())
+    }
+
+    /// Parses one map key, which must be a definite-length text string, and
+    /// returns its content bytes for duplicate detection. Comparing content
+    /// rather than wire bytes also catches the same key written with a
+    /// different length encoding.
+    fn text_key(&mut self) -> CryptoResult<Vec<u8>> {
+        let initial = self.read_u8()?;
+        if initial >> 5 != 3 {
+            return Err(CryptoError::MalformedCbor);
+        }
+        let len = self.length(initial & 0x1f)?;
+        let key = self.bytes[self.pos..self.pos + len].to_vec();
+        std::str::from_utf8(&key).map_err(|_| CryptoError::MalformedCbor)?;
+        self.pos += len;
+        Ok(key)
+    }
 }
 
 #[cfg(test)]
@@ -578,13 +786,172 @@ mod tests {
 
     #[test]
     fn parse_strict_enforces_the_input_bound() {
-        let encoded = canonical_bytes(&Value::Integer(1.into())).expect("encode");
+        let encoded = canonical_bytes(&canonical_map(vec![("k", Value::Null)])).expect("encode");
         // Within the bound: parses fine.
         assert!(parse_strict_bounded(&encoded, encoded.len()).is_ok());
-        // Over the bound: refused before the deserializer runs.
+        // Over the bound: refused before any parsing runs.
         assert_eq!(
             parse_strict_bounded(&encoded, encoded.len() - 1).expect_err("over bound"),
             CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_scalar_top_level() {
+        // A top-level integer is outside the strict subset even when canonical.
+        let encoded = canonical_bytes(&Value::Integer(1.into())).expect("encode");
+        assert_eq!(
+            parse_strict(&encoded).expect_err("integer top level"),
+            CryptoError::MalformedCbor
+        );
+        assert_eq!(
+            parse_strict(&[]).expect_err("empty input"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_accepts_top_level_array() {
+        // The SPEC §7 ops push is a bare array; scalar top levels stay refused.
+        let encoded = canonical_bytes(&Value::Array(vec![Value::Null, Value::Integer(1.into())]))
+            .expect("encode");
+        let value = parse_strict(&encoded).expect("array top level");
+        assert!(matches!(value, Value::Array(_)));
+    }
+
+    #[test]
+    fn strict_parser_rejects_indefinite_lengths() {
+        // Indefinite-length top-level map (0xBF ... break 0xFF).
+        assert_eq!(
+            parse_strict(&[0xBF, 0xFF]).expect_err("indefinite map"),
+            CryptoError::MalformedCbor
+        );
+        // Indefinite-length text key inside a definite map.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x7F, 0x61, 0x61, 0xFF, 0xF6]).expect_err("indefinite key"),
+            CryptoError::MalformedCbor
+        );
+        // Indefinite-length array value: {"a": [_ null]}.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0x9F, 0xF6, 0xFF]).expect_err("indefinite array"),
+            CryptoError::MalformedCbor
+        );
+        // A bare break stop code as a value.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0xFF]).expect_err("break"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_duplicate_keys() {
+        // {"a": null, "a": null}.
+        assert_eq!(
+            parse_strict(&[0xA2, 0x61, 0x61, 0xF6, 0x61, 0x61, 0xF6]).expect_err("duplicate"),
+            CryptoError::MalformedCbor
+        );
+        // The same key written with a different length encoding (0x78 0x01).
+        assert_eq!(
+            parse_strict(&[0xA2, 0x61, 0x61, 0xF6, 0x78, 0x01, 0x61, 0xF6])
+                .expect_err("re-encoded duplicate"),
+            CryptoError::MalformedCbor
+        );
+        // Duplicates in a nested map: {"a": {"b": null, "b": null}}.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0xA2, 0x61, 0x62, 0xF6, 0x61, 0x62, 0xF6])
+                .expect_err("nested duplicate"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_non_text_keys() {
+        // {1: null} — integer key.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x01, 0xF6]).expect_err("integer key"),
+            CryptoError::MalformedCbor
+        );
+        // {h'00': null} — byte-string key.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x41, 0x00, 0xF6]).expect_err("bytes key"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_tags() {
+        // {"a": tag(0) null} — 0xC0 0xF6 as the value.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0xC0, 0xF6]).expect_err("tagged value"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_bounds_nesting_depth() {
+        // A top-level map whose value nests arrays. 31 arrays (32 containers
+        // with the map) is the deepest accepted shape...
+        let mut accepted = vec![0xA1, 0x61, 0x61];
+        accepted.extend([0x81; 31]);
+        accepted.push(0xF6);
+        assert!(parse_strict(&accepted).is_ok(), "depth 32 must parse");
+        // ...and one more level is refused before the decoder runs.
+        let mut rejected = vec![0xA1, 0x61, 0x61];
+        rejected.extend([0x81; 32]);
+        rejected.push(0xF6);
+        assert_eq!(
+            parse_strict(&rejected).expect_err("depth 33"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_trailing_bytes() {
+        let mut encoded =
+            canonical_bytes(&canonical_map(vec![("k", Value::Null)])).expect("encode");
+        encoded.push(0x00);
+        assert_eq!(
+            parse_strict(&encoded).expect_err("trailing byte"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_truncated_and_reserved() {
+        // Map header promises two pairs, only one is present.
+        assert_eq!(
+            parse_strict(&[0xA2, 0x61, 0x61, 0xF6]).expect_err("truncated map"),
+            CryptoError::MalformedCbor
+        );
+        // Byte string of length 5 with only two payload bytes.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0x45, 0x41, 0x42]).expect_err("truncated string"),
+            CryptoError::MalformedCbor
+        );
+        // Reserved additional information (28) on an integer value.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0x1C]).expect_err("reserved ai"),
+            CryptoError::MalformedCbor
+        );
+        // Invalid UTF-8 inside a text string value.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0x61, 0xFF]).expect_err("invalid utf-8"),
+            CryptoError::MalformedCbor
+        );
+    }
+
+    #[test]
+    fn strict_parser_rejects_non_canonical_encodings() {
+        // Key "a" written with a non-shortest length frame (0x78 0x01): the
+        // structure is valid, so the canonical re-encode check rejects it.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x78, 0x01, 0x61, 0xF6]).expect_err("non-shortest key"),
+            CryptoError::NonCanonicalCbor
+        );
+        // Integer 1 written as 0x18 0x01 instead of 0x01.
+        assert_eq!(
+            parse_strict(&[0xA1, 0x61, 0x61, 0x18, 0x01]).expect_err("non-shortest int"),
+            CryptoError::NonCanonicalCbor
         );
     }
 }
