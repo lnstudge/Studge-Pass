@@ -1179,6 +1179,31 @@ implements the protocol end to end. The relay stores only ciphertext blobs.
 - drand-style external beacons for the emergency time lock are out of scope
   for v1 (R-1206 accepted residual).
 
+## CodeQL pre-existing alerts fix (branch fix/codeql-preexisting)
+
+Closes the 5 open CodeQL alerts on main in code (no dismissals):
+
+- `desktop/src-tauri/tests/shell.rs`: the three hard-coded test-password
+  literals in `init_unlock_list_lock_flow` now use the existing
+  `test_password()` helper plus a new runtime-built `wrong_password()`
+  (rust/hard-coded-cryptographic-value ×3).
+- `core/src/crypto/aad.rs`: `parse_strict` now enforces an input bound
+  (`MAX_CBOR_INPUT_BYTES`, aligned with the largest legitimate payload — a
+  full backup file) before `ciborium::de::from_reader`, via a testable
+  `parse_strict_bounded` helper + unit test (rust/unsafe-deserialization).
+- `cli/src/commands/status.rs`: `studge status` no longer prints the raw
+  account id; it prints an 8-char BLAKE3 fingerprint prefix instead, so the
+  identifier itself never reaches the log (rust/cleartext-logging). Note:
+  `vault_id`, `relay_url` and `folder_path` prints were not flagged and are
+  unchanged.
+
+### Tests
+
+- `cargo test -p studge-core` (new bound test), `-p studge-desktop
+  --features test-keystore` (shell flow), `cargo build -p studge`; full
+  workspace suite, fmt, clippy -D warnings, deny, pnpm lint/test/audit all
+  green; gitleaks clean on the branch range.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
