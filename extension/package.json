@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@studge/design": "workspace:*",
-    "lucide-react": "1.89.0",
+    "lucide-react": "1.93.0",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "webextension-polyfill": "0.12.0"
