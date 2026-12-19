@@ -1276,6 +1276,26 @@ Closes the 5 open CodeQL alerts on main in code (no dismissals):
   workspace suite, fmt, clippy -D warnings, deny, pnpm lint/test/audit all
   green; gitleaks clean on the branch range.
 
+## Phase 13a planning — Android specs drafted (branch phase-13a-core-ffi)
+
+Founder-approved plan (planning chat): split Phase 13 into 13a (core-ffi +
+app shell), 13b (autofill), 13c (passkeys); draft specs before code; start
+with the Rust-only parts because this machine has no WSL and no Android
+SDK/Studio/emulator; skip Notion; stop before pushing.
+
+- **SPEC.md §12 (draft)**: Android client — unlock/keystore, storage/backup/
+  sync, autofill (13b), passkeys (13c), clipboard, build/targets.
+- **THREAT_MODEL.md (draft)**: new attacker class A9 (malicious app on the
+  device) + rows R-1301..R-1310; R-1309 records the accepted residual
+  (Play Integrity out of scope for v1).
+- **DECISIONS.md (draft)**: D-1301 UniFFI core-ffi, D-1302 phase split,
+  D-1303 credential-provider compat (API 34+ system / 28–33 compat),
+  D-1304 bundled+signed browser allowlist, D-1305 build split with
+  Rust-only parts first.
+- **Next (after founder reviews this diff):** core-ffi crate scaffolding +
+  native unit tests on Windows; app/emulator work blocked until WSL +
+  Android Studio + SDK/NDK are installed (exact commands to be provided).
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

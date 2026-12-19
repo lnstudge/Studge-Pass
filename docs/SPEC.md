@@ -1548,4 +1548,62 @@ re-wraps the AK; there is no downgrade path and no “try both” behaviour.
 - Comparisons of tags, tokens and hashes use `subtle::ConstantTimeEq`.
 - Buffers are zeroized on lock, on error and on drop.
 
+## 12. Android client (Phase 13, draft)
+
+The Android app (`/android`, Kotlin + Jetpack Compose, minSdk 28) is a client
+like any other: it uses `studge-core` through a UniFFI `core-ffi` crate and
+obeys every rule in §3–§11. This section adds only what the mobile platform
+changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
+(D-1302).
+
+### 12.1 Unlock and key storage
+
+- Onboarding and unlock use the same Argon2id + Secret Key derivation as every
+  client (§4); the master password never leaves the device.
+- BiometricPrompt guards unlock; the unlock key is wrapped by the Android
+  Keystore (StrongBox when available) and invalidated when the biometric
+  enrollment changes.
+- Every screen that shows secrets sets `FLAG_SECURE`.
+
+### 12.2 Storage, backup and sync
+
+- The vault lives in app-private storage with `allowBackup=false` and
+  `dataExtractionRules` excluding it from cloud backup and device transfer.
+- Sync uses the relay transport (§7) or a folder chosen through the Storage
+  Access Framework; the sync engine and op log are shared with all clients.
+
+### 12.3 Autofill (sub-phase 13b)
+
+- An `AutofillService` provides fill and save; inline suggestions on
+  Android 11+ (API 30), the classic dataset UI on API 28–29.
+- The origin always comes from the framework's `FillRequest` structure, never
+  from app-provided data; matching uses the same public-suffix matcher and
+  bundled sites dataset as the browser extension (D-1002).
+- No exported components except the autofill and credential provider
+  services, each guarded by its system signature permission.
+
+### 12.4 Passkeys (sub-phase 13c)
+
+- A `CredentialProviderService` (androidx.credentials) handles create and get
+  through the core authenticator; the system API is Android 14+ (API 34), and
+  API 28–33 devices use the androidx compat provider via Google Play services
+  (D-1303).
+- `callingAppInfo` origins are verified against a bundled, signed copy of
+  Google's privileged-browser allowlist — bundled like the sites dataset,
+  never fetched at runtime; core makes no network calls (D-1304).
+- Passkey import/export goes through Credential Manager where the APIs exist.
+
+### 12.5 Clipboard
+
+- Clipboard copies are marked sensitive (`ClipDescription.EXTRA_IS_SENSITIVE`)
+  and cleared after 30 s.
+
+### 12.6 Build and targets
+
+- `core-ffi` is a UniFFI crate over `studge-core` (D-1301); the native
+  libraries are built with cargo-ndk for arm64-v8a, armeabi-v7a and x86_64 and
+  copied into `jniLibs` by a script (D-1305).
+- Targets: APK ≤ 20 MB, cold start < 1.5 s on a 3 GB RAM phone, Hindi strings
+  included.
+
 <!-- SPEC-END -->

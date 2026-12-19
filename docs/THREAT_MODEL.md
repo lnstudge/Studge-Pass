@@ -478,6 +478,16 @@ The following bugs were found in the PR review and fixed before merge:
 | R-1208 | The recovery kit file is left on disk or in a cloud-synced folder and leaks the Secret Key | medium | Accepted | Kit is written only to a user-picked path with a cloud-folder warning (SPEC §10.1, D-1207); kit holds the Secret Key but not the password (R-0109); `studge init` no longer writes `recovery-kit.txt` implicitly |
 | R-1209 | Unauthenticated recovery-request endpoint abused for storage exhaustion or account enumeration | medium | Mitigated (Phase 12 design) | Per-IP + per-account rate limits, one active request per account, request expiry, body size caps, uniform response shape/timing for unknown accounts (SPEC §10.11); tests `recovery_request_unknown_account_looks_the_same`, rate-limit test |
 | R-1210 | OPAQUE re-registration for an existing account without a completed recovery (account takeover via the register path) | critical | Mitigated (Phase 12 design) | Relay accepts `register/finish` for an existing account only with a completed, uncancelled recovery and an identity-key-signed record; old sessions revoked (SPEC §7.4/§10.9); test `re_registration_without_recovery_is_refused` |
+| R-1301 | A malicious app requests autofill for a phishing origin and harvests credentials | critical | Draft (Phase 13) | Origin comes only from the framework `FillRequest`, matched with the shared public-suffix matcher + bundled sites dataset; never from app-provided strings (SPEC §12.3) |
+| R-1302 | A malicious app calls the credential provider with a spoofed `callingAppInfo` to create/get passkeys for a rival origin | critical | Draft (Phase 13) | `callingAppInfo` origin + package signature verified against the bundled privileged-browser allowlist (SPEC §12.4, D-1304); the system mediates all provider calls |
+| R-1303 | Secrets leak via screenshots, recents or screen sharing | high | Draft (Phase 13) | `FLAG_SECURE` on every screen that shows secrets (SPEC §12.1) |
+| R-1304 | The vault is exfiltrated through cloud backup or device transfer | high | Draft (Phase 13) | `allowBackup=false` + `dataExtractionRules` exclude the vault (SPEC §12.2) |
+| R-1305 | Another app reads copied passwords from the clipboard | medium | Draft (Phase 13) | `ClipDescription.EXTRA_IS_SENSITIVE` + clipboard cleared after 30 s (SPEC §12.5) |
+| R-1306 | A malicious app invokes exported components directly | high | Draft (Phase 13) | Only the autofill and credential provider services are exported, each guarded by its system signature permission (SPEC §12.3) |
+| R-1307 | Biometric unlock is bypassed or survives biometric enrollment changes | high | Draft (Phase 13) | Keystore-wrapped unlock key (StrongBox when available), invalidated on biometric enrollment change (SPEC §12.1) |
+| R-1308 | The UniFFI boundary panics or corrupts memory across the FFI | medium | Draft (Phase 13) | `core-ffi` keeps `#![forbid(unsafe_code)]` where the UniFFI macros allow; a panic aborts the call, never silently continues (D-1301) |
+| R-1309 | A tampered or sideloaded app build reads the vault | medium | Accepted (Phase 13 draft) | Play Integrity / app-signing verification out of scope for v1; recorded as residual |
+| R-1310 | The bundled browser allowlist drifts from Google's published list | low | Draft (Phase 13) | Bundled + signed like the sites dataset (D-1304); refresh is a reviewed repo change, never a runtime fetch |
 <!-- THREAT-END -->
 
 ## Phase 6 self-attack review
@@ -619,3 +629,16 @@ R-0606: CodeQL alert in status.rs: account_id is not secret (SPEC section 3).
 10. Confirmation code retained on screen/clipboard: **partially CLOSED (founder fix, same phase).** `CopyButton` gained `clearOnExpire`: when set, the OS clipboard is cleared (`writeText("")`) when the 30 s countdown ends, in addition to the caller's DOM wipe. It is enabled for the recovery confirmation code and for the invite/safety codes (which previously wiped only the DOM — the OS clipboard was never cleared anywhere in the app, passwords included). The code itself stays readable on screen across the 72 h out-of-band window (no DOM wipe — that would break the flow). Tests: `design/tests/copybutton.test.tsx` (clear fires, no clear without the prop, refused writes handled) and `desktop/tests/recovery-xss.test.tsx` (the confirmation-code copy clears the OS clipboard after the countdown). Residual, accepted: other copyable values (request seed, ciphertext blobs, links) do not clear the OS clipboard; the password flow's countdown still wipes only JS state. Open question for the founder: extend `clearOnExpire` to the request seed and the password copy flow.
 11. Preview demo XSS or secret leakage: `tools/preview/src/recovery-demo.ts` builds DOM with `textContent` only (the repo-policy vitest forbids `innerHTML`), renders only the DEMO ONLY patterned JSON from `recovery_tour --json`, and the preview server binds 127.0.0.1 with `fs.allow` limited to the repo.
 12. Pending-recovery banner on the home screen (plan item): **not implemented — blocked by follow-up #80.** Pending requests live on the relay and the desktop cannot see them until relay submission exists; recorded in PROGRESS known gaps rather than faked locally.
+
+## Phase 13 preview — A9: malicious app on the device (draft)
+
+Android adds a caller class the browser threat model only partially covers:
+other apps on the same device. A9 can invoke the exported autofill and
+credential provider services (the system mediates and permission-gates every
+call), read the clipboard, take screenshots, and attempt backup/transfer
+exfiltration. A9 cannot read app-private storage, cannot bypass the system
+signature permissions on the two exported services, and — like A6 malware on
+an unlocked desktop — is out of scope once it runs as the user with full
+device access. Rows R-1301..R-1310 (table above) cover the in-scope paths;
+R-1309 records the accepted residual (store/Play Integrity verification is
+out of scope for v1).
