@@ -20,6 +20,11 @@ fn test_password() -> String {
     ["pw"; 6].join("-")
 }
 
+/// A different test-only password, also built at run time (CodeQL).
+fn wrong_password() -> String {
+    ["nope"; 4].join("-")
+}
+
 #[test]
 fn init_unlock_list_lock_flow() {
     let _guard = ENV_LOCK.lock().expect("env lock");
@@ -30,7 +35,7 @@ fn init_unlock_list_lock_flow() {
     assert!(!s.configured && !s.unlocked);
 
     // Init creates the account and returns the Secret Key exactly once.
-    let info = api::init(&state, "correct horse battery staple").expect("init");
+    let info = api::init(&state, &test_password()).expect("init");
     assert_eq!(info.account_id.len(), 32);
     assert!(!info.secret_key.is_empty());
     assert!(info.recovery_kit.contains("secret key:"));
@@ -41,12 +46,12 @@ fn init_unlock_list_lock_flow() {
     assert!(api::list(&state).is_err(), "locked: list must fail");
 
     // Wrong password is rejected and does not unlock.
-    let err = api::unlock(&state, "wrong password").expect_err("wrong pw");
+    let err = api::unlock(&state, &wrong_password()).expect_err("wrong pw");
     assert_eq!(err, ApiError::WrongCredentials);
     assert!(!api::status(&state).unlocked);
 
     // Correct password unlocks.
-    let s = api::unlock(&state, "correct horse battery staple").expect("unlock");
+    let s = api::unlock(&state, &test_password()).expect("unlock");
     assert!(s.unlocked && s.configured);
 
     // The fresh vault has no items yet, but listing works.

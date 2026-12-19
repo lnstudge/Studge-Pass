@@ -18,11 +18,16 @@ pub fn run() -> Result<()> {
     let app = App::new()?;
     let cfg = Config::load(&app.config_path)?;
     println!("home: {}", app.home.display());
+    // The raw account id is never printed (CodeQL rust/cleartext-logging);
+    // a BLAKE3 prefix still lets the user recognise the account across
+    // devices without disclosing the identifier itself.
+    let account_display = cfg.account_id.clone().map(|id| {
+        let bytes = hex_decode(&id).unwrap_or_default();
+        blake3::hash(&bytes).to_hex()[..8].to_string()
+    });
     println!(
         "account_id: {}",
-        cfg.account_id
-            .clone()
-            .unwrap_or_else(|| "(none)".to_string())
+        account_display.as_deref().unwrap_or("(none)")
     );
     println!(
         "vault_id: {}",

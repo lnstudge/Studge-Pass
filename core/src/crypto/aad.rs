@@ -369,8 +369,27 @@ pub fn canonical_bytes(value: &Value) -> CryptoResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Upper bound for one CBOR payload handed to the deserializer. Aligns with
+/// the largest legitimate single-payload parse (a full backup file,
+/// `export::backup::MAX_BACKUP_BYTES`); every other caller (AAD values, op
+/// log records, sharing/recovery blobs) is orders of magnitude smaller and
+/// the relay caps its blobs far lower. The length check is the validation
+/// barrier before deserializing user-provided bytes (CodeQL
+/// rust/unsafe-deserialization) and bounds the work an attacker can make the
+/// deserializer do.
+const MAX_CBOR_INPUT_BYTES: usize = 512 * 1024 * 1024;
+
 /// Parses CBOR and rejects anything not already in canonical form.
 pub fn parse_strict(bytes: &[u8]) -> CryptoResult<Value> {
+    parse_strict_bounded(bytes, MAX_CBOR_INPUT_BYTES)
+}
+
+/// [`parse_strict`] with an explicit input bound, so the barrier is testable
+/// without allocating hundreds of megabytes.
+fn parse_strict_bounded(bytes: &[u8], max_bytes: usize) -> CryptoResult<Value> {
+    if bytes.len() > max_bytes {
+        return Err(CryptoError::MalformedCbor);
+    }
     let value: Value = ciborium::de::from_reader(bytes).map_err(|_| CryptoError::MalformedCbor)?;
     let reencoded = canonical_bytes(&value)?;
     if reencoded != bytes {
@@ -554,6 +573,18 @@ mod tests {
         assert_eq!(
             parse_strict(&bytes).expect_err("must reject"),
             CryptoError::NonCanonicalCbor
+        );
+    }
+
+    #[test]
+    fn parse_strict_enforces_the_input_bound() {
+        let encoded = canonical_bytes(&Value::Integer(1.into())).expect("encode");
+        // Within the bound: parses fine.
+        assert!(parse_strict_bounded(&encoded, encoded.len()).is_ok());
+        // Over the bound: refused before the deserializer runs.
+        assert_eq!(
+            parse_strict_bounded(&encoded, encoded.len() - 1).expect_err("over bound"),
+            CryptoError::MalformedCbor
         );
     }
 }
