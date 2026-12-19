@@ -1188,9 +1188,14 @@ with the approved SPEC; the founder approves them by merging PR #47.
   error-prone, large surface), Flutter (rejected: second UI stack against the
   design system), UniFFI (chosen: maintained by Mozilla, safe generated
   bindings, small surface). `core-ffi` keeps `#![forbid(unsafe_code)]` —
-  verified in 13a: UniFFI 0.28.3 proc-macro scaffolding
-  (`uniffi::setup_scaffolding!`) compiles under it with no unsafe blocks.
-  A panic across the boundary aborts the call.
+  verified in 13a: UniFFI proc-macro scaffolding
+  (`uniffi::setup_scaffolding!`) compiles under it with no unsafe blocks
+  (re-verified on 0.29.5 after the 0.28.3 line was abandoned: its
+  sub-crates depend on the unmaintained bincode 1.x and paste crates,
+  which CI's cargo-deny treats as hard errors; uniffi_macros dropped
+  bincode in 0.29.0, uniffi_core dropped paste in 0.29.1 and
+  uniffi_bindgen in 0.29.2, so 0.29.5 is the first aligned line with
+  neither). A panic across the boundary aborts the call.
 - **Affects:** new `/core-ffi` crate, `/android`. **Status:** Approved by
   founder (Phase 13 planning).
 

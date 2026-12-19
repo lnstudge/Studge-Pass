@@ -1301,7 +1301,7 @@ SDK/Studio/emulator; skip Notion; stop before pushing.
 First code increment of Phase 13a (D-1301/D-1305, Rust-only parts while this
 machine lacks WSL/Android tooling):
 
-- **New crate `core-ffi` (`studge-core-ffi`, cdylib + rlib)**: UniFFI 0.28.3
+- **New crate `core-ffi` (`studge-core-ffi`, cdylib + rlib)**: UniFFI 0.29.5
   proc-macro bindings over `studge-core`, `#![forbid(unsafe_code)]` verified
   (D-1301 amended: `uniffi::setup_scaffolding!` compiles under it). One
   `VaultClient` object (mutex-guarded `MemoryStore` + session) exposes the
@@ -1318,6 +1318,14 @@ machine lacks WSL/Android tooling):
 - **Checks**: fmt, clippy -D warnings, `cargo test -p studge-core-ffi`
   4 passed, cargo deny ok (UniFFI is MPL-2.0, already on the allow list),
   full workspace suite green, gitleaks clean.
+- **CI fix (deny)**: the first push failed CI's cargo-deny on two
+  `unmaintained` advisories — bincode 1.3.3 (via uniffi_macros 0.28.3) and
+  paste 1.0.15 (via uniffi_core/uniffi_bindgen 0.28.3); CI's older
+  cargo-deny denies `unmaintained` while local 0.22.3 only warns. Fixed in
+  code, not by ignore: bumped UniFFI to 0.29.5, the first aligned line
+  whose sub-crates dropped both crates (macros 0.29.0, core 0.29.1,
+  bindgen 0.29.2). Zero source changes were needed; the lockfile lost
+  bincode, paste and five other crates; D-1301's verification note updated.
 - **Blocked (founder to install)**: WSL + Android Studio + SDK/NDK/emulator
   for the app shell, cargo-ndk .so builds and instrumentation tests — exact
   native Windows install steps provided in chat.
