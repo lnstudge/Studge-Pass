@@ -15,13 +15,17 @@ winget install --id Google.AndroidStudio -e
 
 First launch → **SDK Manager** → install:
 
-- Android SDK Platform (latest stable, e.g. API 35) and `platforms;android-34`
-  (the credential-provider system API level)
-- Android SDK Build-Tools (latest)
+- Android SDK Platform **latest stable — API 36 (Android 16) as of Dec 2026**;
+  the SPEC sets `targetSdk` to "latest stable" and Google Play requires
+  targetSdk 36+ for new apps — plus `platforms;android-34` (the
+  credential-provider system API level) and `platforms;android-28` if you want
+  to test the minSdk 28 floor
+- Android SDK Build-Tools (latest, e.g. `36.0.0`)
 - Android SDK Platform-Tools (`adb`)
 - Android Emulator
 - A system image for the emulator, e.g. `system-images;android-34;google_apis;x86_64`
-- **NDK (Side by side)** — latest LTS, e.g. `ndk;27.1.12297006`
+- **NDK (Side by side)** — the pinned LTS: `ndk;27.1.12297006`
+- CMake is **not** needed (the native code is Rust/cargo-ndk, not CMake)
 
 Command-line alternative (no Studio UI):
 
@@ -31,7 +35,7 @@ Command-line alternative (no Studio UI):
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
 y | & $sdkmanager --sdk_root=$env:ANDROID_HOME --licenses
-& $sdkmanager --sdk_root=$env:ANDROID_HOME "platform-tools" "platforms;android-35" "platforms;android-34" "build-tools;35.0.0" "emulator" "system-images;android-34;google_apis;x86_64" "ndk;27.1.12297006"
+& $sdkmanager --sdk_root=$env:ANDROID_HOME "platform-tools" "platforms;android-36" "platforms;android-34" "build-tools;36.0.0" "emulator" "system-images;android-34;google_apis;x86_64" "ndk;27.1.12297006"
 ```
 
 Add to PATH: `%ANDROID_HOME%\platform-tools`, `%ANDROID_HOME%\emulator`,
@@ -49,19 +53,31 @@ in Optional Features (or run `emulator -accel off`, slow).
 
 ## 2. Rust Android targets (host toolchain unchanged)
 
+All four ABIs, on the toolchain the project builds with:
+
 ```powershell
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+rustup target add --toolchain stable-x86_64-pc-windows-gnu `
+  aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
 ```
 
 ABI mapping: arm64-v8a → `aarch64-linux-android`, armeabi-v7a →
-`armv7-linux-androideabi`, x86_64 → `x86_64-linux-android`.
+`armv7-linux-androideabi`, x86_64 → `x86_64-linux-android`, x86 →
+`i686-linux-android`. Verify with
+`rustup target list --installed --toolchain stable-x86_64-pc-windows-gnu`.
 
 ## 3. cargo-ndk
 
 ```powershell
-cargo install cargo-ndk --locked
-$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\27.1.12297006"
+# Use the gnu toolchain explicitly so no MSVC linker is needed:
+cargo +stable-x86_64-pc-windows-gnu install cargo-ndk --locked
+# Persistent user env (new terminals only — restart them after setting):
+[Environment]::SetEnvironmentVariable('ANDROID_NDK_HOME', "$env:ANDROID_HOME\ndk\27.1.12297006", 'User')
 ```
+
+`cargo ndk --version` verifies the install. Smart App Control may block the
+self-built `cargo-ndk.exe` on first run — approve it in **Windows Security →
+App & browser control → Smart App Control → History** if a "An application
+control policy has blocked this file" dialog appears.
 
 Build the core-ffi native libraries into the app's jniLibs (run from the
 repo root, once `android/` exists):
@@ -76,8 +92,26 @@ cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 `
 
 ## 4. Java / Gradle
 
-Android Studio bundles a JDK; for command-line Gradle set
-`JAVA_HOME` to Studio's JBR (`%LOCALAPPDATA%\Programs\Android Studio\jbr`)
-or install a JDK 17+ (`winget install --id Microsoft.OpenJDK.17 -e`).
+Android Studio bundles a JDK; for command-line Gradle set `JAVA_HOME` to
+Studio's JBR (`%LOCALAPPDATA%\Programs\Android Studio\jbr`) or install a
+JDK 17+ (`winget install --id Microsoft.OpenJDK.17 -e`, which installs
+machine-wide to `C:\Program Files\Microsoft\jdk-17.0.21.103-hotspot`).
 The project uses the Gradle wrapper (`android/gradlew.bat`), so no separate
 Gradle install is needed.
+
+Set `JAVA_HOME` and prepend its `bin` to PATH as **persistent user env**
+(avoid `setx PATH`, which truncates at 1024 chars):
+
+```powershell
+$jdk = 'C:\Program Files\Microsoft\jdk-17.0.21.103-hotspot'
+[Environment]::SetEnvironmentVariable('JAVA_HOME', $jdk, 'User')
+$p = [Environment]::GetEnvironmentVariable('Path', 'User')
+[Environment]::SetEnvironmentVariable('Path', "$jdk\bin;$p", 'User')
+```
+
+The same `[Environment]::SetEnvironmentVariable(..., 'User')` pattern sets
+`ANDROID_HOME` persistently; add `%ANDROID_HOME%\platform-tools`,
+`%ANDROID_HOME%\emulator` and `%ANDROID_HOME%\cmdline-tools\latest\bin` to
+the user PATH the same way. **Already-open terminals keep the old
+environment — open a new terminal after setting these, then verify with
+`java -version` (expect 17+) and `adb version`.**
