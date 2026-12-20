@@ -205,9 +205,14 @@ pub fn bytes(value: &[u8]) -> Value {
 mod tests {
     use super::*;
     use crate::crypto::aad::{canonical_bytes, canonical_map};
+    use crate::crypto::error::CryptoError;
 
     #[test]
     fn rejects_duplicate_and_non_text_keys() {
+        // The strict front door (parse_strict's structural validator, D-1306)
+        // now rejects both cases before this module's own checks run, so the
+        // error surfaces as Crypto(MalformedCbor). The checks below remain as
+        // defense in depth for values parsed elsewhere.
         let duplicate = Value::Map(vec![
             (text("a"), Value::Integer(1i64.into())),
             (text("a"), Value::Integer(2i64.into())),
@@ -215,7 +220,7 @@ mod tests {
         let bytes = canonical_bytes(&duplicate).expect("encode");
         assert_eq!(
             parse_map(&bytes).expect_err("duplicate"),
-            CoreError::MalformedPayload
+            CoreError::Crypto(CryptoError::MalformedCbor)
         );
 
         let non_text = Value::Map(vec![(
@@ -225,7 +230,7 @@ mod tests {
         let bytes = canonical_bytes(&non_text).expect("encode");
         assert_eq!(
             parse_map(&bytes).expect_err("key type"),
-            CoreError::MalformedPayload
+            CoreError::Crypto(CryptoError::MalformedCbor)
         );
     }
 
