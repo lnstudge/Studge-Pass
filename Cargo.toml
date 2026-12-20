@@ -14,3 +14,14 @@ clap = { version = "4.6.7", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 wasm-bindgen = "0.2.130"
+
+# Dev-profile debug-info diet. A full-workspace debug build previously
+# produced an ~84 GB target\debug (debug info dominated), which filled the
+# founder's C: system drive. Workspace crates keep line-table debug info so
+# panic backtraces still point at source lines; dependencies get none.
+# Incremental compilation stays ON (the default) — only debug info shrinks.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
