@@ -1,0 +1,19 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Native libraries are produced by scripts/android-build.ps1 (cargo-ndk,
+# 3 ABIs per SPEC 12.6 / D-1305) and by CI; binaries are never committed.
+/app/src/main/jniLibs/

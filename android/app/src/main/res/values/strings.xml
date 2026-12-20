@@ -1,0 +1,56 @@
+<resources>
+    <string name="app_name">Studge Pass</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">Create your vault</string>
+    <string name="onboarding_subtitle">One master password protects everything. Studge Pass cannot reset it — not even us.</string>
+    <string name="master_password">Master password</string>
+    <string name="confirm_password">Confirm master password</string>
+    <string name="password_mismatch">The passwords do not match.</string>
+    <string name="password_too_short">Use at least 10 characters.</string>
+    <string name="create_vault">Create vault</string>
+    <string name="creating_vault">Creating your vault…</string>
+
+    <!-- Secret Key reveal (shown once) -->
+    <string name="secret_key_title">Save your Secret Key</string>
+    <string name="secret_key_body">This key is shown once. Together with your master password it unlocks your vault on any device. Write it down or store it in another password manager — if you lose both, your vault is unrecoverable.</string>
+    <string name="secret_key_label">Secret Key</string>
+    <string name="copy_secret_key">Copy</string>
+    <string name="copied">Copied — the clipboard clears itself in 30 seconds.</string>
+    <string name="secret_key_confirmed">I have saved my Secret Key somewhere safe</string>
+    <string name="finish_onboarding">Finish</string>
+
+    <!-- Unlock -->
+    <string name="unlock_title">Welcome back</string>
+    <string name="unlock_subtitle">Enter your master password to unlock your vault.</string>
+    <string name="unlock">Unlock</string>
+    <string name="unlocking">Unlocking…</string>
+    <string name="unlock_failed">Wrong master password. Try again.</string>
+    <string name="biometric_prompt_title">Unlock Studge Pass</string>
+    <string name="biometric_prompt_subtitle">Confirm it is you to release your Secret Key</string>
+    <string name="biometric_cancel">Cancel</string>
+
+    <!-- Vault (empty / locked states, M1) -->
+    <string name="vault_empty_title">Your vault is empty</string>
+    <string name="vault_empty_body">Items you add will appear here. Vault editing arrives in the next milestone.</string>
+    <string name="vault_locked_title">Vault locked</string>
+    <string name="vault_locked_body">Your vault is locked. Unlock it to see your items.</string>
+    <string name="item_count">%1$d items</string>
+
+    <!-- Settings stub -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_lock">Lock vault</string>
+    <string name="settings_version">Version</string>
+    <string name="settings_storage">Vault storage</string>
+    <string name="settings_storage_value">App-private, excluded from backup and device transfer</string>
+    <string name="settings_unlock_guard">Unlock guard</string>
+    <string name="settings_guard_biometric">Biometric (Android Keystore)</string>
+    <string name="settings_guard_credential">Device credential (Android Keystore)</string>
+    <string name="settings_guard_none">None — no biometric or device credential enrolled. Enroll one in system settings to protect your Secret Key.</string>
+    <string name="settings_back">Back</string>
+
+    <!-- Common -->
+    <string name="error_generic">Something went wrong. Your data is safe; please try again.</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_vault">Vault</string>
+</resources>

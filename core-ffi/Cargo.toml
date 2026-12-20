@@ -23,3 +23,8 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+# Only for examples/generate_bindings.rs (Kotlin binding generation, D-1305);
+# dev-dependencies never reach the shipped cdylib. Version must stay identical
+# to the `uniffi` runtime dependency above.
+uniffi_bindgen = "=0.29.5"
+camino = "1.2.6"
