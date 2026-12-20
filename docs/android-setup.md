@@ -53,16 +53,20 @@ in Optional Features (or run `emulator -accel off`, slow).
 
 ## 2. Rust Android targets (host toolchain unchanged)
 
-All four ABIs, on the toolchain the project builds with:
+The three required ABIs (SPEC §12.6 / D-1305), on the toolchain the project
+builds with:
 
 ```powershell
 rustup target add --toolchain stable-x86_64-pc-windows-gnu `
-  aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+  aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ```
 
+`i686-linux-android` (x86) is optional — only needed for 32-bit x86 emulator
+images; the pinned emulator image is x86_64, so it is not required.
+
 ABI mapping: arm64-v8a → `aarch64-linux-android`, armeabi-v7a →
-`armv7-linux-androideabi`, x86_64 → `x86_64-linux-android`, x86 →
-`i686-linux-android`. Verify with
+`armv7-linux-androideabi`, x86_64 → `x86_64-linux-android` (optional x86 →
+`i686-linux-android`). Verify with
 `rustup target list --installed --toolchain stable-x86_64-pc-windows-gnu`.
 
 ## 3. cargo-ndk
