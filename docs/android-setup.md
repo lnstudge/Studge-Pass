@@ -7,6 +7,41 @@ signed tools (Studio, SDK, emulator, adb) are fine, but self-built tools such
 as `cargo-ndk.exe` may be blocked — approve them in Windows Security if a
 "An application control policy has blocked this file" dialog appears.
 
+## Keep C: small (this machine)
+
+The C: system drive filled during Phase 13 setup (cargo `target\` alone
+reached 87 GB). Everything bulky now lives on **D:** and must stay there:
+
+- **Working copy:** `D:\dev\Studge-Pass` (never under `C:\Users\...`).
+- **Persistent user env vars** — set these *before* installing anything:
+  - `CARGO_TARGET_DIR=D:\DevCache\cargo-target` — all Rust build output.
+  - `CARGO_HOME=D:\DevCache\cargo`, `RUSTUP_HOME=D:\DevCache\rustup` —
+    toolchains, registry, cargo-ndk; user PATH points at
+    `D:\DevCache\cargo\bin`.
+  - `ANDROID_HOME` / `ANDROID_SDK_ROOT` = `D:\DevCache\Android\Sdk`,
+    `ANDROID_NDK_HOME=D:\DevCache\Android\Sdk\ndk\27.1.12297006`,
+    `ANDROID_AVD_HOME=D:\DevCache\android-avd` — SDK, NDK and emulator
+    AVDs (AVD userdata grows over time; keep it off C:). New AVDs and SDK
+    packages land on D: automatically with these set.
+  - `GRADLE_USER_HOME=D:\DevCache\gradle`.
+  - `PLAYWRIGHT_BROWSERS_PATH=D:\DevCache\ms-playwright`.
+- **pnpm store:** `pnpm config set -g store-dir D:\DevCache\pnpm-store`
+  (pnpm 12 keeps this in `%LOCALAPPDATA%\pnpm\config\config.yaml`; without
+  it pnpm auto-places the store at the project drive's root, e.g.
+  `D:\.pnpm-store`, because hardlinks cannot cross drives). npm cache:
+  `npm config set cache D:\DevCache\npm-cache` (user `.npmrc`).
+- **Stays on C: by choice:** the MinGW gnu host toolchain
+  (`C:\Users\<user>\mingw64`, ~1 GB) — required for
+  `stable-x86_64-pc-windows-gnu` host builds.
+- **Known small remainders on C::** `%USERPROFILE%\.android` emulator
+  config (~300 MB; only `avd\` moved, via `ANDROID_AVD_HOME`), pnpm's
+  `config\config.yaml`, and app caches unrelated to this project.
+
+Verify after any change: `sdkmanager --list_installed`,
+`emulator -list-avds`, `cargo ndk --version`, `rustup show`, and a
+`cargo build` — build output must appear under `D:\DevCache\cargo-target`
+and C: free space must not move.
+
 ## 1. Android Studio + SDK + NDK + emulator
 
 ```powershell
@@ -31,7 +66,7 @@ Command-line alternative (no Studio UI):
 
 ```powershell
 # Download "Command line tools only" from developer.android.com/studio,
-# unzip to %LOCALAPPDATA%\Android\Sdk\cmdline-tools\latest, then:
+# unzip to %ANDROID_HOME%\cmdline-tools\latest (D:\DevCache\Android\Sdk on this machine), then:
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 $sdkmanager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
 y | & $sdkmanager --sdk_root=$env:ANDROID_HOME --licenses
@@ -41,7 +76,7 @@ y | & $sdkmanager --sdk_root=$env:ANDROID_HOME --licenses
 Add to PATH: `%ANDROID_HOME%\platform-tools`, `%ANDROID_HOME%\emulator`,
 `%ANDROID_HOME%\cmdline-tools\latest\bin`.
 
-Emulator AVD (Studio AVD Manager, or):
+Emulator AVD (Studio AVD Manager, or; `ANDROID_AVD_HOME` puts it on D:):
 
 ```powershell
 & "$env:ANDROID_HOME\cmdline-tools\latest\bin\avdmanager.bat" create avd -n pixel_api34 -k "system-images;android-34;google_apis;x86_64" --device "pixel_6"
