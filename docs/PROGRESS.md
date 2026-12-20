@@ -1357,6 +1357,17 @@ keys above the generic validator. The
 decode-shape decision (option A) and its honest caveat are recorded in
 D-1306 and the THREAT_MODEL note.
 
+## Monochrome brand assets
+
+- Added the Studge-inspired primary logo and app icon for light and dark
+  themes under `design/brand/monochrome/`. Each variant has an editable SVG and
+  a transparent PNG export. The Illustrator source has four named artboards.
+- To preview or reuse the artwork, open the SVGs or `Studge-Pass-brand.ai`
+  in Illustrator. App icons are 1024×1024 px and primary logos are 1600×380 px.
+- Checked the four SVGs for self-contained vector paths and monochrome fills,
+  verified the PNG dimensions and alpha channels, and inspected all four
+  Illustrator artboards. The existing application brand assets are unaffected.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
