@@ -2,7 +2,7 @@ package com.studge.pass
 
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,7 +35,7 @@ import com.studge.pass.ui.theme.StudgeTheme
 import com.studge.pass.vault.AndroidVaultRepository
 import com.studge.pass.vault.VaultRepository
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

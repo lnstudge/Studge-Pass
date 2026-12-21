@@ -50,7 +50,10 @@ try {
         -What 'host cdylib build'
 
     Write-Host "== 2/4 Kotlin UniFFI bindings ==" -ForegroundColor Cyan
-    $dll = Join-Path $repo "target/release/$libName"
+    # Honor CARGO_TARGET_DIR (this machine points it at D:\DevCache so the
+    # repo stays small); fall back to the repo-local target\ on CI.
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+    $dll = Join-Path $targetDir "release/$libName"
     if (-not (Test-Path $dll)) { throw "host cdylib not found at $dll" }
     # The generator appends the package path (com/studge/pass/core) itself,
     # so the out dir is the kotlin source root, not the package directory.

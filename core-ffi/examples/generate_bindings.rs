@@ -23,8 +23,12 @@ use uniffi_bindgen::EmptyCrateConfigSupplier;
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let library = args.next().ok_or("usage: generate_bindings <cdylib> <out-dir>")?;
-    let out_dir = args.next().ok_or("usage: generate_bindings <cdylib> <out-dir>")?;
+    let library = args
+        .next()
+        .ok_or("usage: generate_bindings <cdylib> <out-dir>")?;
+    let out_dir = args
+        .next()
+        .ok_or("usage: generate_bindings <cdylib> <out-dir>")?;
     if args.next().is_some() {
         return Err("usage: generate_bindings <cdylib> <out-dir>".to_string());
     }

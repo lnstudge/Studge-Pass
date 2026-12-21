@@ -48,26 +48,35 @@ class AppViewModel(private val repository: VaultRepository) : ViewModel() {
             _state.value = AppState.Onboarding(passwordProblem = problem)
             return
         }
-        runSuspend {
-            val secrets = repository.createAccount(password)
-            AppState.SecretReveal(secrets)
-        } { error -> AppState.Onboarding(error = error) }
+        runSuspend(
+            {
+                val secrets = repository.createAccount(password)
+                AppState.SecretReveal(secrets)
+            },
+            { error -> AppState.Onboarding(error = error) },
+        )
     }
 
     fun confirmSecretSaved() {
         val secrets = (_state.value as? AppState.SecretReveal)?.secrets ?: return
-        runSuspend {
-            val status = repository.persistAccount(secrets)
-            AppState.Unlocked(status)
-        } { error -> AppState.Locked(error = error) }
+        runSuspend(
+            {
+                val status = repository.persistAccount(secrets)
+                AppState.Unlocked(status)
+            },
+            { error -> AppState.Locked(error = error) },
+        )
     }
 
     fun unlock(password: String) {
         if (password.isEmpty()) return
-        runSuspend {
-            val status = repository.unlock(password)
-            AppState.Unlocked(status)
-        } { error -> AppState.Locked(error = error) }
+        runSuspend(
+            {
+                val status = repository.unlock(password)
+                AppState.Unlocked(status)
+            },
+            { error -> AppState.Locked(error = error) },
+        )
     }
 
     fun lock() {

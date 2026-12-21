@@ -52,7 +52,7 @@ private fun textStyle(size: androidx.compose.ui.unit.TextUnit, weight: Int, line
     TextStyle(
         fontSize = size,
         fontWeight = FontWeight(weight),
-        lineHeight = androidx.compose.ui.unit.TextUnit(size.value * lineHeight, size.type),
+        lineHeight = androidx.compose.ui.unit.TextUnit(size.value * lineHeight.toFloat(), size.type),
     )
 
 private val StudgeTypography = Typography(

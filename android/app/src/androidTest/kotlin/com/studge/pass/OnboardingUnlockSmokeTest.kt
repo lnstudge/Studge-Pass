@@ -3,8 +3,10 @@ package com.studge.pass
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToString
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Rule
@@ -37,6 +39,25 @@ class OnboardingUnlockSmokeTest {
 
     private fun text(id: Int): String = context.getString(id)
 
+    /**
+     * Wait until the node carrying string [id] exists. Uses only stable APIs
+     * (positional waitUntil timeout + onNodeWithText/assertExists) so the test
+     * compiles across Compose BOM versions.
+     */
+    private fun waitForText(id: Int, timeoutMillis: Long) {
+        try {
+            composeRule.waitUntil(timeoutMillis) {
+                runCatching { composeRule.onNodeWithText(text(id)).assertExists() }.isSuccess
+            }
+        } catch (e: Throwable) {
+            // Diagnostics for emulator runs: the semantics tree lands in the
+            // JUnit XML system-out, which survives the post-run app uninstall.
+            println("UI dump while waiting for '${text(id)}':")
+            println(composeRule.onRoot().printToString(maxDepth = 40))
+            throw e
+        }
+    }
+
     @Test
     fun onboardingLockUnlockRoundTrip() {
         // 1. Fresh state shows the onboarding form.
@@ -47,20 +68,14 @@ class OnboardingUnlockSmokeTest {
         composeRule.onNodeWithText(text(R.string.confirm_password)).performTextInput(testPassword())
         composeRule.onNodeWithText(text(R.string.create_vault)).performClick()
 
-        composeRule.waitUntil(timeoutMs = 120_000) {
-            composeRule.onAllNodesWithText(text(R.string.secret_key_title))
-                .fetchSemanticsNodes().isNotEmpty()
-        }
+        waitForText(R.string.secret_key_title, 120_000)
         composeRule.onNodeWithText(text(R.string.secret_key_title)).assertIsDisplayed()
 
         // 3. Confirm the Secret Key was saved and finish onboarding.
         composeRule.onNodeWithText(text(R.string.secret_key_confirmed)).performClick()
         composeRule.onNodeWithText(text(R.string.finish_onboarding)).performClick()
 
-        composeRule.waitUntil(timeoutMs = 60_000) {
-            composeRule.onAllNodesWithText(text(R.string.vault_empty_title))
-                .fetchSemanticsNodes().isNotEmpty()
-        }
+        waitForText(R.string.vault_empty_title, 60_000)
         composeRule.onNodeWithText(text(R.string.vault_empty_title)).assertIsDisplayed()
 
         // 4. Lock from settings.
@@ -69,17 +84,11 @@ class OnboardingUnlockSmokeTest {
         composeRule.onNodeWithText(text(R.string.settings_lock)).performClick()
 
         // 5. The unlock screen appears; unlock with the same password.
-        composeRule.waitUntil(timeoutMs = 30_000) {
-            composeRule.onAllNodesWithText(text(R.string.unlock_title))
-                .fetchSemanticsNodes().isNotEmpty()
-        }
+        waitForText(R.string.unlock_title, 30_000)
         composeRule.onNodeWithText(text(R.string.master_password)).performTextInput(testPassword())
         composeRule.onNodeWithText(text(R.string.unlock)).performClick()
 
-        composeRule.waitUntil(timeoutMs = 120_000) {
-            composeRule.onAllNodesWithText(text(R.string.vault_empty_title))
-                .fetchSemanticsNodes().isNotEmpty()
-        }
+        waitForText(R.string.vault_empty_title, 120_000)
         composeRule.onNodeWithText(text(R.string.vault_empty_title)).assertIsDisplayed()
     }
 }

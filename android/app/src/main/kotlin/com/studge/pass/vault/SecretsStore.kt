@@ -3,14 +3,11 @@ package com.studge.pass.vault
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.biometric.BiometricManager
 import org.json.JSONObject
-import java.security.KeyFactory
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -39,6 +36,7 @@ class SecretsStore(context: Context) {
         private const val KEY_ALIAS = "studge_unlock_key"
         private const val PREFS_NAME = "studge_secrets"
         private const val PREF_BLOB = "blob"
+        private const val PREF_AUTH_KIND = "auth_kind"
         private const val BLOB_VERSION: Byte = 1
         private const val IV_SIZE_BYTES = 12
         private const val TAG_SIZE_BITS = 128
@@ -49,29 +47,25 @@ class SecretsStore(context: Context) {
 
         /** AAD binding this blob to its purpose (repo security rule 2). */
         private val BLOB_AAD = "studge/v1/android-secret-store".toByteArray(Charsets.UTF_8)
-
-        const val MIN_PASSWORD_LENGTH = 10
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val random = SecureRandom()
 
     /** What guards the Secret Key on this device right now. */
     fun authKind(): AuthKind {
-        val existing = existingKey()
-        if (existing != null) {
-            val info = keyFactory().getKeyInfo(existing, KeyInfo::class.java)
-            if (!info.isUserAuthenticationRequired) return AuthKind.NONE
-            if (Build.VERSION.SDK_INT >= 30) {
-                val type = info.userAuthenticationType
-                return if (type and KeyProperties.AUTH_BIOMETRIC_STRONG != 0) {
-                    AuthKind.BIOMETRIC
-                } else {
-                    AuthKind.DEVICE_CREDENTIAL
+        // The guard kind is recorded when the Keystore key is created
+        // (getOrCreateKey). Reading it back from KeyInfo is not available on
+        // every compile SDK, so the recorded value is the source of truth;
+        // fall back to device detection if it is missing or corrupt.
+        if (existingKey() != null) {
+            val recorded = prefs.getString(PREF_AUTH_KIND, null)
+            if (recorded != null) {
+                return try {
+                    AuthKind.valueOf(recorded)
+                } catch (_: IllegalArgumentException) {
+                    detectDeviceAuthKind()
                 }
             }
-            // API 28-29 cannot report the auth type; approximate from the device.
-            return detectDeviceAuthKind()
         }
         return detectDeviceAuthKind()
     }
@@ -171,9 +165,6 @@ class SecretsStore(context: Context) {
         return entry.secretKey
     }
 
-    private fun keyFactory(): KeyFactory =
-        KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-
     private fun getOrCreateKey(): SecretKey {
         existingKey()?.let { return it }
         val authKind = detectDeviceAuthKind()
@@ -188,7 +179,11 @@ class SecretsStore(context: Context) {
             generator.init(buildSpec(authKind, strongBox = false))
             generator.generateKey()
         }
-        return existingKey() ?: throw VaultError.Storage("keystore key creation failed")
+        val created = existingKey()
+            ?: throw VaultError.Storage("keystore key creation failed")
+        // Record the guard kind so authKind() can report it without KeyInfo.
+        prefs.edit().putString(PREF_AUTH_KIND, authKind.name).commit()
+        return created
     }
 
     private fun buildSpec(authKind: AuthKind, strongBox: Boolean): KeyGenParameterSpec {
