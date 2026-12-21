@@ -5,6 +5,20 @@ plugins {
 
 val screenshotMode = providers.gradleProperty("screenshotMode").orNull == "true"
 
+// R-1303 hard guard: screenshot mode is debug-only. The release build type
+// below hard-codes ALLOW_SCREENSHOTS=false, and this configuration-time
+// check makes pairing -PscreenshotMode=true with any task that can build a
+// release variant a loud failure instead of a silently capture-able release
+// artifact. Uses startParameter (configuration-cache safe), not whenReady.
+val requestedTasks = gradle.startParameter.taskNames.map { it.lowercase() }
+val mayBuildRelease = requestedTasks.isEmpty() ||
+    requestedTasks.any { it.contains("release") || it == "build" || it == "assemble" || it == "check" }
+if (screenshotMode && mayBuildRelease) {
+  throw GradleException(
+    "screenshotMode=true is debug-only (R-1303): release builds hard-code ALLOW_SCREENSHOTS=false"
+  )
+}
+
 android {
   namespace = "com.studge.pass"
   // 36 = latest stable platform in the SDK repository (SPEC §12.6 "latest

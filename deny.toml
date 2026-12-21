@@ -36,6 +36,22 @@ ignore = [
     # version exists). Transitive via keyring-core 1.x, used only by the CLI's OS
     # credential-store backends. Exit condition: keyring-core drops chrono.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (no vulnerability); transitive via keyring-core for the CLI OS keyring only; exit when keyring-core drops chrono" },
+    # RUSTSEC-2026-0374: basic-toml 0.1.10 — unmaintained, not a vulnerability
+    # (repository archived March 2025; no patched version exists). Reached only
+    # via uniffi -> uniffi_bindgen -> askama -> askama_derive -> basic-toml;
+    # host-side bindings generator at dev time; never compiled into shipped
+    # artifacts (proven with `cargo tree -i basic-toml -e normal`: "nothing to
+    # print" for aarch64-linux-android, x86_64-pc-windows-gnu and
+    # wasm32-unknown-unknown; the only all-edges path ends at a
+    # [dev-dependencies] edge and askama_derive is a proc-macro). Packages
+    # pre-date this branch (in Cargo.lock on main since PR #93); the advisory
+    # is new, so main goes red on its next fresh deny run too. Checked on a
+    # scratch branch: uniffi 0.33.0 still carries basic-toml (askama 0.16.1 ->
+    # askama_derive 0.16.1), so a version bump alone does not clear this.
+    # Exit condition: remove when uniffi is upgraded past the askama/basic-toml
+    # chain, or by Phase 15 release hardening, whichever is first. Tracked in
+    # issue #98 (milestone: Phase 15: Hardening and release).
+    { id = "RUSTSEC-2026-0374", reason = "unmaintained, not a vulnerability; dev-time bindings generator only via uniffi->uniffi_bindgen->askama->askama_derive, never in shipped artifacts (cargo tree -e normal: nothing to print); exit when uniffi passes the askama/basic-toml chain or by Phase 15 hardening, whichever first; issue #98" },
 ]
 
 [licenses]

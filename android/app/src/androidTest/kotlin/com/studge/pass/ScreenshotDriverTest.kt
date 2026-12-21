@@ -89,7 +89,7 @@ class ScreenshotDriverTest {
         // reports the assumption as a skip carrying this message; the test
         // fully runs whenever the build allows capture.
         org.junit.Assume.assumeTrue(
-            "Screenshots require a debug build started with -PscreenshotMode=true",
+            "FLAG_SECURE blocks capture by design; runs in screenshot-mode builds (-PscreenshotMode=true, debug only)",
             com.studge.pass.BuildConfig.ALLOW_SCREENSHOTS,
         )
 
