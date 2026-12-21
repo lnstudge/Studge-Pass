@@ -33,6 +33,37 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          Phase 13b autofill service (SPEC §12.3, R-1301/R-1306, D-1314).
+          The only new exported component; guarded by the system signature
+          permission BIND_AUTOFILL_SERVICE so only the Android system can
+          bind to it. Browser/WebView web-origin filling only; native-app
+          package filling is deferred to issue #104.
+        -->
+        <service
+            android:name=".autofill.StudgeAutofillService"
+            android:exported="true"
+            android:label="@string/autofill_service_label"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.autofill.AutofillService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.autofill.service"
+                android:resource="@xml/autofill_service" />
+        </service>
+
+        <!--
+          Save-confirmation UI (13b). Not exported: only the system launches
+          it, via the PendingIntent the service hands to SaveCallback. The
+          window sets FLAG_SECURE in code like MainActivity (R-1303).
+        -->
+        <activity
+            android:name=".autofill.SaveConfirmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.StudgePass.SaveDialog" />
     </application>
 
 </manifest>

@@ -15,6 +15,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -48,8 +49,18 @@ import com.studge.pass.vault.VaultUiState
 
 class MainActivity : FragmentActivity() {
 
+    companion object {
+        /**
+         * Set by the autofill service's authentication intent (13b,
+         * SPEC §12.3): when the vault unlocks in this mode the activity
+         * returns RESULT_OK so the system re-issues the fill request.
+         */
+        const val EXTRA_AUTOFILL_AUTH = "com.studge.pass.extra.AUTOFILL_AUTH"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val autofillAuthMode = intent.getBooleanExtra(EXTRA_AUTOFILL_AUTH, false)
         // R-1303 (SPEC §12.1): every screen of this app can show secrets, so
         // the whole window is excluded from recents, screenshots and screen
         // shares — not only the screens that currently display a secret.
@@ -73,6 +84,27 @@ class MainActivity : FragmentActivity() {
                 val state by viewModel.state.collectAsState()
                 val busy by viewModel.busy.collectAsState()
                 val vaultUi by viewModel.vaultUi.collectAsState()
+
+                // Autofill auth mode (13b): once the vault is unlocked,
+                // report success and close so the system re-issues the
+                // fill request; with no account there is nothing to
+                // unlock into, so cancel. Normal launcher use is
+                // unaffected (autofillAuthMode is false).
+                LaunchedEffect(state, autofillAuthMode) {
+                    if (autofillAuthMode) {
+                        when (state) {
+                            is AppState.Unlocked -> {
+                                setResult(RESULT_OK)
+                                finish()
+                            }
+                            is AppState.Onboarding -> {
+                                setResult(RESULT_CANCELED)
+                                finish()
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
 
                 // Auto-lock (founder rules for 13a M2): app-level background
                 // grace via ProcessLifecycleOwner, idle timeout reset by any

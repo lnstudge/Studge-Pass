@@ -32,8 +32,9 @@ class AndroidVaultRepository(
     private val storeFile = StoreFile(context)
     private val secretStore = SecretsStore(context)
 
-    @Volatile
-    private var client: VaultClient? = null
+    // The unlocked session lives in [SharedVaultSession] (13b, D-1314): one
+    // decrypted session per process, shared with the autofill service, so
+    // lock state is consistent across every component.
 
     override fun hasAccount(): Boolean = storeFile.exists()
 
@@ -47,7 +48,7 @@ class AndroidVaultRepository(
             val init = try {
                 created.`init`(password)
             } catch (e: FfiException) {
-                throw mapError(e)
+                throw FfiErrors.map(e)
             }
             // core-ffi contract (init_unlock_crud_lock_roundtrip): init()
             // creates the account but does NOT establish the session —
@@ -58,9 +59,9 @@ class AndroidVaultRepository(
                 created.`unlock`(password, init.secretKey)
                 created.`setDeviceSeed`(init.deviceSeed)
             } catch (e: FfiException) {
-                throw mapError(e)
+                throw FfiErrors.map(e)
             }
-            client = created
+            SharedVaultSession.install(created)
             AccountSecrets(
                 accountId = init.accountId,
                 secretKey = init.secretKey,
@@ -69,7 +70,7 @@ class AndroidVaultRepository(
         }
 
     override suspend fun persistAccount(secrets: AccountSecrets): VaultStatus {
-        val created = client ?: throw VaultError.Internal()
+        val created = SharedVaultSession.current() ?: throw VaultError.Internal()
         // Writing the Secret Key into the Keystore blob is a key use: it goes
         // through the same user-auth gate as reading it back (R-1307).
         gate.authorize(secretStore.authKind()) {
@@ -90,22 +91,20 @@ class AndroidVaultRepository(
                 opened.`importStore`(json)
                 val status = opened.`unlock`(password, material.secretKey)
                 opened.`setDeviceSeed`(material.deviceSeed)
-                client = opened
+                SharedVaultSession.install(opened)
                 VaultStatus(status.itemCount.toInt(), status.accountId)
             } catch (e: FfiException) {
-                throw mapError(e)
+                throw FfiErrors.map(e)
             }
         }
     }
 
     override fun lock() {
-        val current = client
-        client = null
-        current?.`lock`()
+        SharedVaultSession.drop()
     }
 
     override fun currentStatus(): VaultStatus? {
-        val current = client ?: return null
+        val current = SharedVaultSession.current() ?: return null
         return try {
             statusOf(current)
         } catch (_: FfiException) {
@@ -119,12 +118,7 @@ class AndroidVaultRepository(
     }
 
     /** Generated errors carry static, secret-free messages; map by type. */
-    private fun mapError(e: FfiException): VaultError = when (e) {
-        is FfiException.WrongCredentials -> VaultError.WrongCredentials()
-        is FfiException.NoAccount -> VaultError.NoAccount()
-        is FfiException.Locked -> VaultError.Locked()
-        else -> VaultError.Internal()
-    }
+    private fun mapError(e: FfiException): VaultError = FfiErrors.map(e)
 
     // ── M2 vault features (all through core-ffi; no crypto in Kotlin) ──
 
@@ -225,7 +219,8 @@ class AndroidVaultRepository(
         custom = k.custom,
     )
 
-    private fun requireClient(): VaultClient = client ?: throw VaultError.Locked()
+    private fun requireClient(): VaultClient =
+        SharedVaultSession.current() ?: throw VaultError.Locked()
     /** Run one FFI call, mapping generated errors to secret-free VaultErrors. */
     private fun <T> ffi(block: () -> T): T = try {
         block()
