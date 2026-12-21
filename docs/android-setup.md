@@ -154,3 +154,59 @@ The same `[Environment]::SetEnvironmentVariable(..., 'User')` pattern sets
 the user PATH the same way. **Already-open terminals keep the old
 environment — open a new terminal after setting these, then verify with
 `java -version` (expect 17+) and `adb version`.**
+
+## 5. Build and run (app shell, 13a M1)
+
+From the repo root, with the env vars of "Keep C: small" set:
+
+```powershell
+# 1. Rust inputs: host cdylib, Kotlin UniFFI bindings, design tokens and the
+#    3 ABI .so files (the script honors CARGO_TARGET_DIR; -SkipNative gives
+#    Kotlin-only iteration)
+.\scripts\android-build.ps1
+
+# 2. Point Gradle at the SDK — android/local.properties (gitignored, one per
+#    machine) must use FORWARD slashes; Java properties strip backslashes:
+#      sdk.dir=D:/DevCache/Android/Sdk
+
+# 3. Gradle, from android/
+cd android
+.\gradlew.bat --no-daemon assembleDebug               # debug APK
+.\gradlew.bat --no-daemon testDebugUnitTest           # Kotlin unit tests
+.\gradlew.bat --no-daemon connectedDebugAndroidTest   # emulator smoke test
+```
+
+Verify the platform install before the first build: `platforms;android-36`
+must contain `android.jar` (~28 MB) and `source.properties`. An incomplete
+platform (interrupted download) makes AGP fail with "Cannot query the value
+of this provider" (empty boot classpath); reinstall it with
+`sdkmanager --uninstall "platforms;android-36"` followed by the install
+command from section 1.
+
+Emulator smoke test from a fresh state (AVD booted, `adb devices` shows it):
+
+```powershell
+adb shell pm clear com.studge.pass
+.\gradlew.bat --no-daemon connectedDebugAndroidTest
+```
+
+Docs screenshots (debug only, D-1309): build with `-PscreenshotMode=true`
+(`assembleDebug assembleDebugAndroidTest`), install both APKs, then run
+`ScreenshotDriverTest` in day and night mode and pull the PNGs:
+
+```powershell
+adb shell pm clear com.studge.pass
+adb shell cmd uimode night no    # or: night yes  (file suffix follows uiMode)
+adb shell am instrument -w -e class com.studge.pass.ScreenshotDriverTest `
+  com.studge.pass.test/androidx.test.runner.AndroidJUnitRunner
+adb pull /sdcard/Android/data/com.studge.pass/files/screenshots `
+  ../docs/screenshots/phase-13a
+```
+
+Release builds hard-code `ALLOW_SCREENSHOTS=false` and cannot opt in.
+
+CI runs the same steps on ubuntu-latest (`.github/workflows/ci.yml`, job
+`android`): cargo-ndk 4.1.2, cmdline-tools pinned by URL + SHA-1, platform 36
+/ build-tools 36.0.0 / NDK 27.1.12297006, then `android-build.ps1 -Toolchain
+stable`, a generated-Kotlin freshness check (`git diff --exit-code` on the
+committed bindings), and `assembleDebug` + `testDebugUnitTest`.

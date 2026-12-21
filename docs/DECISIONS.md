@@ -1277,3 +1277,86 @@ with the approved SPEC; the founder approves them by merging PR #47.
   the mechanism documented here rather than hidden. The depth cap and
   recursion limit also close the stack-exhaustion DoS the query warns about.
 - **Status:** Approved by founder (fix/aad-deserialization).
+
+## D-1307 — Android Keystore guard for the Secret Key blob: StrongBox-first, 30 s auth window, recorded guard kind (13a app shell M1)
+
+- **Decision:** `SecretsStore` (android) wraps the Secret Key and device seed
+  in an AES-256-GCM blob whose key lives in the Android Keystore
+  (`studge_unlock_key`, non-exportable). Key creation requests StrongBox
+  first and falls back to the TEE-backed Keystore when StrongBox is
+  unavailable or rejected. When a strong biometric or a device credential is
+  enrolled, the key is created with `setUserAuthenticationRequired(true)` and
+  `setUserAuthenticationParameters(30 s, AUTH_BIOMETRIC_STRONG)` (or
+  `AUTH_DEVICE_CREDENTIAL or AUTH_BIOMETRIC_STRONG`) on API 30+ /
+  `setUserAuthenticationValidityDurationSeconds(30)` on API 28–29, plus
+  `setInvalidatedByBiometricEnrollment(true)` for the biometric kind. Every
+  save/unlock in the app is preceded by a fresh `BiometricPrompt`
+  (`BiometricGate`), so each key use falls inside a fresh 30 s window;
+  per-use `CryptoObject` binding (timeout 0) is deferred because it needs
+  prompt orchestration across the suspend boundary. The guard kind is
+  recorded in app-private SharedPreferences (`auth_kind`) at key creation and
+  read back by `authKind()` — `KeyFactory.getKeyInfo` is not available on
+  every compile SDK — falling back to device detection when the record is
+  missing or corrupt. On a device with no biometric and no credential the
+  blob is still Keystore-wrapped but no prompt is possible (R-1311 degraded
+  path; settings shows a warning).
+- **Why:** SPEC §12.1 / R-1307 require user-auth-gated secret release and
+  invalidation on biometric enrollment change; the timed window is the
+  strongest binding the platform offers without CryptoObject orchestration,
+  and recording the kind avoids a hidden dependency on `KeyInfo` APIs that
+  vary by compile SDK.
+- **Status:** Implemented in 13a app shell M1; pending founder ratification.
+
+## D-1308 — UniFFI Kotlin bindings are generated, committed, and loaded through JNA (13a app shell M1)
+
+- **Decision:** the Kotlin bindings for `studge-core-ffi` are generated with
+  `uniffi_bindgen =0.29.5` (pinned to the `uniffi` runtime version) via the
+  `core-ffi/examples/generate_bindings.rs` example and committed at
+  `android/app/src/main/kotlin/com/studge/pass/core/studge_core_ffi.kt`; the
+  app loads the native library through JNA 5.19.1 using the `@aar` artifact
+  (Android cannot use the plain JAR). The `.so` files for the three required
+  ABIs (arm64-v8a, armeabi-v7a, x86_64) are built by
+  `scripts/android-build.ps1` (cargo-ndk, release profile) into
+  `android/app/src/main/jniLibs/`.
+- **Why:** committed bindings keep the app build reproducible without a
+  code-gen step in CI, and pinning the generator to the runtime version
+  avoids scaffold mismatches; JNA is the runtime the generated bindings
+  target.
+- **Status:** Implemented in 13a app shell M1; pending founder ratification.
+
+## D-1309 — Docs screenshots use a debug-only opt-in; release can never capture (13a app shell M1)
+
+- **Decision:** `FLAG_SECURE` is set on the whole activity window by default
+  (R-1303). A debug build started with `-PscreenshotMode=true` sets
+  `BuildConfig.ALLOW_SCREENSHOTS=true`, which skips the flag so
+  `docs/screenshots/phase-13a/` can be captured on the emulator
+  (`ScreenshotDriverTest`); the release build type hard-codes
+  `ALLOW_SCREENSHOTS=false` and cannot opt in.
+- **Why:** the repo requires UI-phase screenshots, but the security default
+  must stay capture-proof; gating the opt-in on the debug build type keeps
+  the release artifact safe by construction.
+- **Status:** Implemented in 13a app shell M1; pending founder ratification.
+
+## D-1310 — Android SDK levels: compileSdk/targetSdk 36, minSdk 28 (13a app shell M1)
+
+- **Decision:** `compileSdk = 36` (latest stable platform in the SDK
+  repository as of Dec 2026; the scaffold template's 37 is not published in
+  the stable repo), `targetSdk = 36` (SPEC §12.6 "latest stable"; Play
+  requires 36+ for new apps), `minSdk = 28` (SPEC §12.6 floor; also the level
+  the 13c compat credential provider supports per D-1303).
+- **Status:** Implemented in 13a app shell M1; pending founder ratification.
+
+## D-1311 — The D-1302 app-shell scope ships as two milestones (13a app shell M1)
+
+- **Decision:** the D-1302 shell list (onboarding/unlock, vault list, search,
+  detail, editor, generator, TOTP, health, sync) ships as two PRs: milestone 1
+  = launch, onboarding/unlock wired to core-ffi, empty/locked vault state,
+  settings stub, the security baseline (FLAG_SECURE, backup exclusion,
+  exported components minimal, Keystore guard, no secrets in logs),
+  @studge/design tokens, Kotlin unit tests, the emulator smoke test and the
+  Android CI job; milestone 2 = vault list, search, detail, editor,
+  generator, TOTP, health and sync. 13b (autofill) and 13c (passkeys) are
+  unchanged. The branch is `phase-13a-app-shell`; commits, PROGRESS.md and
+  the PR title say "13a app shell".
+- **Why:** founder-approved scope cut to keep each PR reviewable.
+- **Status:** Approved by founder (13a app shell planning).
