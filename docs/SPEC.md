@@ -1571,6 +1571,10 @@ changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
   `dataExtractionRules` excluding it from cloud backup and device transfer.
 - Sync uses the relay transport (§7) or a folder chosen through the Storage
   Access Framework; the sync engine and op log are shared with all clients.
+  Android 13a M2 ships **local-only** (no sync surface in `core-ffi` yet;
+  linking the HTTP transport costs a measured +4.0 MiB per ABI against the
+  §12.6 size budget) — tracked in issue #100; Settings shows a visible
+  "Sync coming later" note rather than a dead sync button.
 
 ### 12.3 Autofill (sub-phase 13b)
 
