@@ -127,6 +127,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      # ubuntu-latest pre-sets ANDROID_SDK_ROOT to the image's own SDK; AGP
+      # refuses to build when the two variables point at different SDKs, so
+      # align both on the workflow-installed SDK (pinned cmdline-tools/NDK).
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
