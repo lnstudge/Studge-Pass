@@ -31,8 +31,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$isWindows = ($env:OS -eq 'Windows_NT')
-$libName = if ($isWindows) { 'studge_core_ffi.dll' } else { 'libstudge_core_ffi.so' }
+$onWindows = ($env:OS -eq 'Windows_NT')
+$libName = if ($onWindows) { 'studge_core_ffi.dll' } else { 'libstudge_core_ffi.so' }
 $appSrc = Join-Path $repo 'android/app/src/main'
 $designDir = Join-Path $appSrc 'kotlin/com/studge/pass/design'
 $jniDir = Join-Path $appSrc 'jniLibs'
@@ -71,7 +71,7 @@ try {
         Write-Host "== 4/4 native libraries skipped (-SkipNative) ==" -ForegroundColor Yellow
     } else {
         Write-Host "== 4/4 native libraries (cargo-ndk, 3 ABIs) ==" -ForegroundColor Cyan
-        if (-not $env:ANDROID_NDK_HOME -and $isWindows) {
+        if (-not $env:ANDROID_NDK_HOME -and $onWindows) {
             $defaultNdk = "$env:LOCALAPPDATA/Android/Sdk/ndk/27.1.12297006"
             if (Test-Path $defaultNdk) { $env:ANDROID_NDK_HOME = $defaultNdk }
         }
@@ -87,7 +87,7 @@ try {
             '--target', 'armv7-linux-androideabi',
             '--target', 'x86_64-linux-android',
             '--platform', '28',
-            '--out-dir', $jniDir,
+            '--output-dir', $jniDir,
             '--', 'build', '-p', 'studge-core-ffi', '--release'
         ) -What 'cargo-ndk build'
     }
