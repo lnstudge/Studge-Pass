@@ -1,0 +1,56 @@
+<resources>
+    <string name="app_name">Studge Pass</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">अपना वॉल्ट बनाएं</string>
+    <string name="onboarding_subtitle">एक मास्टर पासवर्ड सब कुछ सुरक्षित रखता है। Studge Pass इसे रीसेट नहीं कर सकता — हम भी नहीं।</string>
+    <string name="master_password">मास्टर पासवर्ड</string>
+    <string name="confirm_password">मास्टर पासवर्ड की पुष्टि करें</string>
+    <string name="password_mismatch">दोनों पासवर्ड मेल नहीं खाते।</string>
+    <string name="password_too_short">कम से कम 10 अक्षर इस्तेमाल करें।</string>
+    <string name="create_vault">वॉल्ट बनाएं</string>
+    <string name="creating_vault">आपका वॉल्ट बन रहा है…</string>
+
+    <!-- Secret Key reveal (shown once) -->
+    <string name="secret_key_title">अपनी सीक्रेट की सहेजें</string>
+    <string name="secret_key_body">यह की केवल एक बार दिखाई जाती है। आपके मास्टर पासवर्ड के साथ मिलकर यह किसी भी डिवाइस पर आपका वॉल्ट खोलती है। इसे लिख लें या किसी दूसरे पासवर्ड मैनेजर में रखें — दोनों खो जाने पर वॉल्ट पुनःप्राप्त नहीं किया जा सकता।</string>
+    <string name="secret_key_label">सीक्रेट की</string>
+    <string name="copy_secret_key">कॉपी करें</string>
+    <string name="copied">कॉपी हो गया — क्लिपबोर्ड 30 सेकंड में अपने आप साफ़ हो जाएगा।</string>
+    <string name="secret_key_confirmed">मैंने अपनी सीक्रेट की सुरक्षित जगह सहेज ली है</string>
+    <string name="finish_onboarding">पूरा करें</string>
+
+    <!-- Unlock -->
+    <string name="unlock_title">फिर से स्वागत है</string>
+    <string name="unlock_subtitle">अपना वॉल्ट खोलने के लिए मास्टर पासवर्ड डालें।</string>
+    <string name="unlock">खोलें</string>
+    <string name="unlocking">खोला जा रहा है…</string>
+    <string name="unlock_failed">गलत मास्टर पासवर्ड। फिर कोशिश करें।</string>
+    <string name="biometric_prompt_title">Studge Pass खोलें</string>
+    <string name="biometric_prompt_subtitle">अपनी सीक्रेट की पाने के लिए अपनी पहचान पुष्टि करें</string>
+    <string name="biometric_cancel">रद्द करें</string>
+
+    <!-- Vault (empty / locked states, M1) -->
+    <string name="vault_empty_title">आपका वॉल्ट खाली है</string>
+    <string name="vault_empty_body">जो आइटम आप जोड़ेंगे वे यहां दिखेंगे। वॉल्ट संपादन अगले माइलस्टोन में आएगा।</string>
+    <string name="vault_locked_title">वॉल्ट लॉक है</string>
+    <string name="vault_locked_body">आपका वॉल्ट लॉक है। अपने आइटम देखने के लिए इसे खोलें।</string>
+    <string name="item_count">%1$d आइटम</string>
+
+    <!-- Settings stub -->
+    <string name="settings_title">सेटिंग्स</string>
+    <string name="settings_lock">वॉल्ट लॉक करें</string>
+    <string name="settings_version">संस्करण</string>
+    <string name="settings_storage">वॉल्ट स्टोरेज</string>
+    <string name="settings_storage_value">ऐप-निजी, बैकअप और डिवाइस ट्रांसफर से बाहर</string>
+    <string name="settings_unlock_guard">अनलॉक सुरक्षा</string>
+    <string name="settings_guard_biometric">बायोमेट्रिक (Android Keystore)</string>
+    <string name="settings_guard_credential">डिवाइस क्रेडेंशियल (Android Keystore)</string>
+    <string name="settings_guard_none">कोई नहीं — कोई बायोमेट्रिक या डिवाइस क्रेडेंशियल दर्ज नहीं है। अपनी सीक्रेट की की सुरक्षा के लिए सिस्टम सेटिंग्स में एक दर्ज करें।</string>
+    <string name="settings_back">वापस</string>
+
+    <!-- Common -->
+    <string name="error_generic">कुछ गड़बड़ हुई। आपका डेटा सुरक्षित है; कृपया फिर कोशिश करें।</string>
+    <string name="nav_settings">सेटिंग्स</string>
+    <string name="nav_vault">वॉल्ट</string>
+</resources>

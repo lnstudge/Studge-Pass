@@ -144,18 +144,43 @@ const camel = (path) =>
 
 function ktColors(tokens, objectName, header) {
   const lines = [];
+  let needsColor = false;
+  let needsDp = false;
+  let needsSp = false;
   const walk = (node, path) => {
     for (const [key, value] of Object.entries(node)) {
+      // Skip token metadata keys ($type, $value, $name) — they are not tokens.
+      if (key.startsWith("$")) continue;
       if (value && typeof value === "object") walk(value, [...path, key]);
       else if (typeof value === "string" && value.startsWith("#")) {
+        needsColor = true;
         lines.push(`    val ${camel([...path, key])} = Color(${argb(value)})`);
+      } else if (typeof value === "string" && /^\d+(?:\.\d+)?px$/.test(value)) {
+        // Dimensions: font sizes are sp (scaled for accessibility), everything
+        // else (space, radius, breakpoints) is dp.
+        const num = value.replace(/px$/, "");
+        if (path[0] === "font" && path[1] === "size") {
+          needsSp = true;
+          lines.push(`    val ${camel([...path, key])} = ${num}.sp`);
+        } else {
+          needsDp = true;
+          lines.push(`    val ${camel([...path, key])} = ${num}.dp`);
+        }
+      } else if (typeof value === "string" && /^\d+$/.test(value)) {
+        lines.push(`    val ${camel([...path, key])} = ${value}`);
+      } else if (typeof value === "string" && /^\d+\.\d+$/.test(value)) {
+        lines.push(`    val ${camel([...path, key])} = ${value}`);
       } else if (typeof value === "string") {
         lines.push(`    val ${camel([...path, key])} = ${JSON.stringify(value)}`);
       }
     }
   };
   walk(tokens, []);
-  return `${header}\npackage com.studge.pass.design\n\nimport androidx.compose.ui.graphics.Color\n\nobject ${objectName} {\n${lines.join("\n")}\n}\n`;
+  const imports = [];
+  if (needsColor) imports.push("import androidx.compose.ui.graphics.Color");
+  if (needsDp) imports.push("import androidx.compose.ui.unit.dp");
+  if (needsSp) imports.push("import androidx.compose.ui.unit.sp");
+  return `${header}\npackage com.studge.pass.design\n\n${imports.join("\n")}\n\nobject ${objectName} {\n${lines.join("\n")}\n}\n`;
 }
 
 writeFileSync(

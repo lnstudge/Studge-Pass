@@ -17,6 +17,14 @@ Security promise: the relay is treated as an attacker. It stores only ciphertext
 - /docs: SPEC.md, THREAT_MODEL.md, PROGRESS.md, DECISIONS.md.
 
 ## Development environment: Windows + WSL (read before running any command)
+> **This machine (Dec 2026) has no WSL.** Commands run natively on Windows;
+> the working copy is `D:\dev\Studge-Pass` and all build output, toolchains
+> and caches live on `D:\DevCache` via persistent user env vars — see
+> `docs/android-setup.md` → "Keep C: small". The WSL wrapper (`x.ps1`)
+> instructions below apply only to machines with WSL installed; here, run
+> `cargo`/`pnpm` directly with the `stable-x86_64-pc-windows-gnu` host
+> toolchain. The `/mnt/c/dev/Studge-Pass` path note below is stale on this
+> machine and kept only for WSL machines.
 The founder's PC runs Windows 11 with **Smart App Control on**. It blocks the unsigned helper programs that Rust compiles on Windows ("An Application Control policy has blocked this file", os error 4551). So:
 - **Never run cargo, rustc, rustup, pnpm, npm, npx, node or playwright directly in PowerShell.** Run them through the wrapper in the repo root:
   `.\x.ps1 cargo build --all`

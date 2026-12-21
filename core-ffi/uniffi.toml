@@ -1,0 +1,7 @@
+# UniFFI bindings configuration for the Android app (Phase 13a, D-1301/D-1305).
+# Read by core-ffi/examples/generate_bindings.rs via config_file_override.
+[bindings.kotlin]
+package_name = "com.studge.pass.core"
+# Must match the [lib] name in Cargo.toml (studge-core-ffi -> studge_core_ffi);
+# the generated Kotlin loads System.loadLibrary("studge_core_ffi").
+cdylib_name = "studge_core_ffi"

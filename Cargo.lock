@@ -4960,12 +4960,14 @@ dependencies = [
 name = "studge-core-ffi"
 version = "0.1.0"
 dependencies = [
+ "camino",
  "serde",
  "serde_json",
  "studge-core",
  "tempfile",
  "thiserror 2.0.21",
  "uniffi",
+ "uniffi_bindgen",
  "zeroize",
 ]
 

@@ -1357,6 +1357,68 @@ keys above the generic validator. The
 decode-shape decision (option A) and its honest caveat are recorded in
 D-1306 and the THREAT_MODEL note.
 
+## Phase 13a — Android app shell, milestone 1 (branch phase-13a-app-shell)
+
+The deferred app-shell half of 13a: the D-1302 shell scope split into two
+milestones (D-1311) — this is milestone 1. A Kotlin + Jetpack Compose app
+that talks to `studge-core` through the committed UniFFI bindings (D-1308)
+and the cargo-ndk `.so` files (3 ABIs, `scripts/android-build.ps1`).
+
+- **Shell (M1)**: launch, onboarding (master password + rules), one-time
+  Secret Key reveal with an explicit saved-confirmation (the whole confirm
+  row toggles the checkbox), empty/locked vault state, unlock, settings stub
+  (app version, core version, guard kind, lock). Vault list, search, detail,
+  editor, generator, TOTP, health and sync are milestone 2.
+- **Security baseline**: `FLAG_SECURE` on the whole window (R-1303; docs
+  screenshots use the debug-only `-PscreenshotMode=true` opt-in, D-1309,
+  release hard-coded off); `allowBackup=false` + `fullBackupContent` +
+  `dataExtractionRules` excluding every domain (R-1304); only `MainActivity`
+  exported (R-1306); Secret Key + device seed wrapped in a non-exportable
+  Keystore AES-GCM key, StrongBox-first, BiometricPrompt gate with a 30 s
+  auth window and biometric-enrollment invalidation (R-1307, D-1307);
+  clipboard copies marked sensitive and auto-cleared after 30 s (R-1305);
+  no secret logging anywhere in the app; all 42 UI strings in en + hi.
+- **Design**: Compose tokens copied from `@studge/design`
+  (`design/compose/*.kt` → `android/.../design/`), light and dark themes
+  designed separately.
+- **Tests**: Kotlin unit tests — `AppViewModelTest` (10, state machine incl.
+  error paths) + `PasswordRulesTest` (4); instrumented emulator smoke test
+  `OnboardingUnlockSmokeTest` (onboarding → reveal → finish → empty vault →
+  settings → lock → unlock round trip through the real `.so` on the x86_64
+  emulator, 1 test, ~14 s); docs screenshot driver `ScreenshotDriverTest`
+  (debug-only, D-1309). Test passwords are runtime-built helpers.
+- **CI**: new `android` job in `ci.yml` (ubuntu-latest): cargo-ndk 4.1.2,
+  cmdline-tools pinned by URL + SHA-1, platform 36 / build-tools 36.0.0 /
+  NDK 27.1.12297006, `scripts/android-build.ps1 -Toolchain stable`
+  (honors `CARGO_TARGET_DIR`), a generated-Kotlin freshness check
+  (`git diff --exit-code` on the committed bindings), then `assembleDebug` +
+  `testDebugUnitTest`.
+- **How to try**: `docs/android-setup.md` §5 — build script, Gradle
+  commands, emulator smoke test, screenshot mode. Screenshots of all five
+  screens (light + dark) in `docs/screenshots/phase-13a/`; the Secret Key
+  visible in `02-secret-reveal*.png` belongs to a throwaway emulator account
+  (test password, wiped by `pm clear`).
+- **Checks (all local, windows-gnu stable + x86_64 emulator)**: `cargo fmt
+  --all -- --check` pass; `cargo clippy --workspace --all-targets
+  --all-features -D warnings` pass; `cargo test --workspace` **517 passed,
+  0 failed, 2 ignored**; feature tests (`studge`/`studge-desktop`
+  test-keystore, `studge-core` test-vectors) pass; `cargo deny check` pass;
+  `pnpm install` / `-r lint` / `-r test` (180 vitest tests) / `audit
+  --audit-level high` pass with 0 vulnerabilities; Android `assembleDebug`
+  (default build, FLAG_SECURE on) + `testDebugUnitTest` pass;
+  `connectedDebugAndroidTest` pass — `OnboardingUnlockSmokeTest` green,
+  `ScreenshotDriverTest` reported **skipped=1** by a JUnit assumption on
+  secure builds (it runs fully in `-PscreenshotMode=true` builds; see D-1309
+  and the PR note); `gitleaks git --log-opts="origin/main..HEAD"` clean on
+  every commit plus the staged diff.
+- **Known gaps / follow-ups (M2+)**: vault list/search/detail/editor/
+  generator/TOTP/health/sync; release minification — the unminified debug
+  APK is ~43 MB against the SPEC §12.6 ≤ 20 MB target (R8 keep-rules for
+  JNA/UniFFI reflection and per-ABI splits/AAB are a follow-up decision for
+  the founder); per-use `CryptoObject` biometric binding (deferred in
+  D-1307); re-key prompt when a biometric is enrolled later (R-1311
+  degraded path); relay sync from the app.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
