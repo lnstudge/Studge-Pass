@@ -1,8 +1,14 @@
 package com.studge.pass.vault
 
 import android.content.Context
+import com.studge.pass.core.FieldEntry
 import com.studge.pass.core.FfiException
+import com.studge.pass.core.ItemFieldView
+import com.studge.pass.core.ItemInput
+import com.studge.pass.core.ItemSummary
+import com.studge.pass.core.KindTemplateView
 import com.studge.pass.core.VaultClient
+import com.studge.pass.core.`templates` as coreTemplatesFn
 import com.studge.pass.core.`version` as coreVersionFn
 import com.studge.pass.ui.BiometricGate
 import kotlinx.coroutines.Dispatchers
@@ -108,4 +114,110 @@ class AndroidVaultRepository(
         is FfiException.Locked -> VaultError.Locked()
         else -> VaultError.Internal()
     }
+
+    // ── M2 vault features (all through core-ffi; no crypto in Kotlin) ──
+
+    override suspend fun listItems(): List<ItemSummaryData> =
+        withContext(Dispatchers.IO) { ffi { requireClient().`listItems`() }.map(::summaryData) }
+
+    override suspend fun searchItems(query: String): List<ItemSummaryData> =
+        withContext(Dispatchers.IO) { ffi { requireClient().`searchItems`(query) }.map(::summaryData) }
+
+    override suspend fun itemView(id: String): ItemViewData =
+        withContext(Dispatchers.IO) {
+            val view = ffi { requireClient().`itemView`(id) }
+            ItemViewData(
+                id = view.id,
+                kind = view.kind,
+                title = view.title,
+                favourite = view.favourite,
+                tags = view.tags,
+                urls = view.urls,
+                fields = view.fields.map(::fieldData),
+                custom = view.custom.map(::fieldData),
+                hasTotp = view.hasTotp,
+            )
+        }
+
+    override suspend fun revealField(id: String, field: String): String =
+        withContext(Dispatchers.IO) { ffi { requireClient().`revealField`(id, field) } }
+
+    override suspend fun addItem(input: ItemInputData): ItemSummaryData =
+        withContext(Dispatchers.IO) { summaryData(ffi { requireClient().`addItem`(input.toFfi()) }) }
+
+    override suspend fun updateItem(id: String, input: ItemInputData): ItemSummaryData =
+        withContext(Dispatchers.IO) { summaryData(ffi { requireClient().`updateItem`(id, input.toFfi()) }) }
+
+    override suspend fun deleteItem(id: String) =
+        withContext(Dispatchers.IO) { ffi { requireClient().`deleteItem`(id) } }
+
+    override suspend fun generatePassword(length: Int, symbols: Boolean): String =
+        withContext(Dispatchers.IO) { ffi { requireClient().`generatePassword`(length.toUInt(), symbols) } }
+
+    override suspend fun totpCode(id: String): TotpData =
+        withContext(Dispatchers.IO) {
+            val totp = ffi { requireClient().`totpCode`(id) }
+            TotpData(totp.code, totp.remainingSeconds.toLong())
+        }
+
+    override suspend fun healthReport(): HealthData =
+        withContext(Dispatchers.IO) {
+            val report = ffi { requireClient().`healthReport`() }
+            HealthData(
+                score = report.score.toInt(),
+                empty = report.empty,
+                counts = report.counts.map { HealthCountData(it.finding, it.count.toInt()) },
+                items = report.items.map {
+                    HealthItemData(it.itemId, it.weight.toInt(), it.protection, it.findings)
+                },
+                actions = report.actions.map { HealthActionData(it.itemId, it.finding, it.action) },
+            )
+        }
+
+    override suspend fun templates(): List<KindTemplateData> =
+        withContext(Dispatchers.IO) {
+            ffi { coreTemplatesFn() }.map(::kindTemplateData)
+        }
+
+    private fun kindTemplateData(k: KindTemplateView): KindTemplateData = KindTemplateData(
+        kind = k.kind,
+        fields = k.fields.map {
+            TemplateFieldData(it.name, it.label, it.secret, it.required)
+        },
+        urls = k.urls,
+        custom = k.custom,
+    )
+
+    private fun requireClient(): VaultClient = client ?: throw VaultError.Locked()
+    /** Run one FFI call, mapping generated errors to secret-free VaultErrors. */
+    private fun <T> ffi(block: () -> T): T = try {
+        block()
+    } catch (e: FfiException) {
+        throw mapError(e)
+    }
+
+    private fun summaryData(s: ItemSummary): ItemSummaryData = ItemSummaryData(
+        id = s.id,
+        kind = s.kind,
+        title = s.title,
+        username = s.username,
+        favourite = s.favourite,
+        hasTotp = s.hasTotp,
+        urls = s.urls,
+    )
+
+    private fun fieldData(f: ItemFieldView): ItemFieldData = ItemFieldData(
+        name = f.name,
+        label = f.label,
+        secret = f.secret,
+        value = f.value,
+    )
+
+    private fun ItemInputData.toFfi(): ItemInput = ItemInput(
+        kind = kind,
+        fields = fields.map { FieldEntry(it.name, it.value) },
+        urls = urls,
+        tags = tags,
+        favourite = favourite,
+    )
 }

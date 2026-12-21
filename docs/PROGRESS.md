@@ -1419,6 +1419,86 @@ and the cargo-ndk `.so` files (3 ABIs, `scripts/android-build.ps1`).
   D-1307); re-key prompt when a biometric is enrolled later (R-1311
   degraded path); relay sync from the app.
 
+## Phase 13a — Android vault features, milestone 2 (branch phase-13a-vault-features)
+
+The D-1311 milestone 2: the vault features on top of the M1 shell, all crypto
+through core-ffi (nothing reimplemented in Kotlin), local-only until #100.
+
+- **Vault features**: list + search (core `search_items`), detail with masked
+  secret fields and explicit per-field reveal, generic editor over all 13 item
+  kinds driven by the new core-ffi `templates()` export (core stays the single
+  source of truth for field templates — no template knowledge duplicated in
+  Kotlin), add/edit/delete with a delete confirmation, first-URL editing with
+  further URLs and tags preserved, password generator (core generator, length
+  8–64 + symbols), TOTP display with countdown ring and tap-to-copy, health
+  dashboard (new core-ffi `health_report()` — scores/flags only, D-1312), and
+  auto-lock (below). Settings shows the auto-lock options and a visible
+  "Sync coming later" note (no dead sync button, R-1312).
+- **Auto-lock (founder rules)**: idle timeout 10 min default, configurable
+  1/5/10/15/30 min, reset by any touch; background grace 30 s default,
+  configurable immediately/30 s/1 min/5 min, detected app-level via
+  `ProcessLifecycleOwner` (rotation and in-app navigation never lock); screen
+  off / device lock always locks immediately. Locking drops the session through
+  core-ffi `lock()` (core zeroizes) and clears every decrypted piece of Compose
+  state (revealed values, editor draft, TOTP, generated password). Pure
+  `AutoLockPolicy` + `AutoLockManager`; config in SharedPreferences, re-read on
+  every evaluation so Settings changes apply live.
+- **core-ffi additions**: `health_report()` (D-1312), `templates()` (all kinds
+  with core-defined fields), and `update_item` reworked to `apply_update`
+  preserve semantics (D-1313, founder-approved during M2): edits apply on top
+  of the existing item, preserving secret history, custom fields, linked
+  passkeys, URL match rules and created_at; kind changes, unknown fields and
+  required-field removal are rejected. Desktop's `update_item` still rebuilds
+  from scratch — port tracked in issue #101.
+- **Bug found and fixed by the M2 tests**: `SensitiveClipboard`'s auto-clear
+  compared the primary clip by object reference, which is never true across
+  Android's parcel round-trip — the 30 s clear (SPEC §12.5) never fired. Now
+  compared by content. Platform limitation recorded: on Android 14+ clipboard
+  reads are denied to apps without window focus, so the timed clear is skipped
+  while the app is backgrounded (the normal paste-into-another-app flow) —
+  probed on the emulator, noted in THREAT_MODEL R-1305.
+- **Tests**: Kotlin unit tests — `AppViewModelTest` (10) + `PasswordRulesTest`
+  (4) + new `AutoLockPolicyTest` (11, every idle/grace/screen-off branch) +
+  `VaultViewModelTest` (12, list/search/reveal-once/add/edit/delete/generator/
+  health/lock-clears-state) against a shared `FakeVaultRepository`; core-ffi
+  Rust tests 4 -> 8 (+4: `health_report_flags_weak_and_reused_without_leaking_secrets`,
+  `templates_cover_every_kind_with_core_defined_fields`,
+  `apply_update_preserves_history_custom_passkeys_and_match_rules`,
+  `apply_update_rejects_kind_change_unknown_fields_and_required_removal`).
+  Instrumented emulator tests (API 34 x86_64 emulator, all green):
+  `OnboardingUnlockSmokeTest` (M1, still green),
+  new `VaultFlowsSmokeTest` (onboarding/unlock → add via editor → search →
+  detail/reveal/copy → TOTP copy → edit → generator → health → delete → idle
+  auto-lock → background grace both sides → screen-off lock; plus the
+  clipboard auto-clear mechanism test — 154 s end-to-end run),
+  `ScreenshotDriverTest` extended with
+  the six M2 screens (debug-only, D-1309).
+- **Release size (SPEC §12.6 ≤ 20 MB)**: measured with R8 + stripped .so +
+  per-ABI splits (temporary local config, reverted): arm64-v8a 9.55 MiB,
+  armeabi-v7a 7.91 MiB, x86_64 9.94 MiB (uncompressed content: .so 5.72/4.08/
+  6.11 MiB, dex 2.64 MiB, rest 1.30 MiB) — all under budget. Finding: the M2
+  `health_report()` pulls core's health module incl. zxcvbn's dictionaries into
+  the cdylib — +4.0 MiB per ABI unstripped vs an origin/main build (symbol
+  diff: 524 health/zxcvbn symbols vs 1; 12,896 vs 6,709 total). Within budget
+  today, but it stacks with the relay transport cost measured in #100
+  (+4.0 MiB/ABI) — flagged for the founder before sync lands.
+- **Checks**: cargo fmt --check, clippy --workspace --all-targets
+  --all-features -D warnings, cargo test --workspace (521 passed),
+  cargo deny check, pnpm -r lint/test + audit (0 findings), Android
+  assembleDebug + testDebugUnitTest (37 tests) + connectedDebugAndroidTest
+  (4 tests, 1 skipped by design on secure builds, 0 failed), gitleaks clean
+  on every commit of the branch range.
+- **Known gaps / follow-ups**: sync (#100) and with it the HIBP lookup;
+  desktop update_item port (#101); release minification is measured but not
+  yet enabled in the committed build config (R8 keep-rules for JNA/UniFFI
+  need a founder decision — the measurement used temporary local rules);
+  Android 14 clipboard-clear-while-backgrounded platform limitation (R-1305);
+  field labels come from core templates (English) like desktop — hi strings
+  cover the app chrome only.
+- **How to try**: `docs/android-setup.md` §5; screenshots in
+  `docs/screenshots/phase-13a-m2/` (light + dark, 6 screens) and refreshed
+  M1 shots in `docs/screenshots/phase-13a/`.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

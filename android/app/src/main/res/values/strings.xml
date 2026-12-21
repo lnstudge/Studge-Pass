@@ -32,7 +32,7 @@
 
     <!-- Vault (empty / locked states, M1) -->
     <string name="vault_empty_title">Your vault is empty</string>
-    <string name="vault_empty_body">Items you add will appear here. Vault editing arrives in the next milestone.</string>
+    <string name="vault_empty_body">Items you add will appear here. Tap Add to create your first login.</string>
     <string name="vault_locked_title">Vault locked</string>
     <string name="vault_locked_body">Your vault is locked. Unlock it to see your items.</string>
     <string name="item_count">%1$d items</string>
@@ -53,4 +53,86 @@
     <string name="error_generic">Something went wrong. Your data is safe; please try again.</string>
     <string name="nav_settings">Settings</string>
     <string name="nav_vault">Vault</string>
+
+    <!-- M2: list, search, navigation -->
+    <string name="nav_back">Back</string>
+    <string name="nav_health">Health</string>
+    <string name="nav_generator">Generator</string>
+    <string name="add_item">Add</string>
+    <string name="search_hint">Search</string>
+    <string name="search_no_results">No items match your search.</string>
+    <string name="loading">Loading…</string>
+    <string name="cancel">Cancel</string>
+    <string name="item_favourite">Favourite</string>
+    <string name="item_totp_badge">TOTP</string>
+
+    <!-- M2: item kind display names (wire ids from core ItemKind::as_str) -->
+    <string name="kind_login">Login</string>
+    <string name="kind_passkey">Passkey</string>
+    <string name="kind_secure_note">Secure note</string>
+    <string name="kind_card">Card</string>
+    <string name="kind_identity">Identity</string>
+    <string name="kind_ssh_key">SSH key</string>
+    <string name="kind_aadhaar">Aadhaar</string>
+    <string name="kind_pan">PAN</string>
+    <string name="kind_upi">UPI</string>
+    <string name="kind_netbanking">Netbanking</string>
+    <string name="kind_digilocker">DigiLocker</string>
+    <string name="kind_passport">Passport</string>
+    <string name="kind_voter_id">Voter ID</string>
+    <string name="kind_unknown">Unknown</string>
+
+    <!-- M2: item detail -->
+    <string name="field_masked">••••••••</string>
+    <string name="field_reveal">Reveal</string>
+    <string name="field_copy">Copy</string>
+    <string name="item_edit">Edit</string>
+    <string name="item_delete">Delete</string>
+    <string name="item_delete_confirm">Delete this item? This cannot be undone.</string>
+    <string name="totp_code_label">One-time code</string>
+    <string name="totp_tap_to_copy">Tap to copy — the clipboard clears itself in 30 seconds.</string>
+
+    <!-- M2: editor -->
+    <string name="editor_add_title">Add item</string>
+    <string name="editor_edit_title">Edit item</string>
+    <string name="editor_kind">Kind</string>
+    <string name="editor_url">Website URL</string>
+    <string name="editor_extra_urls_kept">%1$d more URL(s) kept unchanged</string>
+    <string name="editor_required_missing">Fill in every required field (marked *).</string>
+    <string name="editor_save">Save</string>
+
+    <!-- M2: generator -->
+    <string name="generator_title">Password generator</string>
+    <string name="generator_length">Length: %1$d</string>
+    <string name="generator_symbols">Symbols</string>
+    <string name="generator_generate">Generate</string>
+
+    <!-- M2: health -->
+    <string name="health_title">Vault health</string>
+    <string name="health_empty">No items yet — add items to see your health score.</string>
+    <string name="health_score">Score: %1$d/100</string>
+    <string name="health_count_row">%1$s: %2$d</string>
+    <string name="health_unknown_item">Item</string>
+    <string name="finding_breached">Found in a data breach</string>
+    <string name="finding_weak">Weak password</string>
+    <string name="finding_reused">Reused password</string>
+    <string name="finding_old">Old password</string>
+    <string name="finding_no_2fa">No two-factor authentication</string>
+    <string name="finding_passkey_capable">Passkey capable, password only</string>
+    <string name="finding_fallback_password">Fallback password</string>
+    <string name="finding_passkey_elsewhere">Passkey stored elsewhere</string>
+    <string name="finding_unknown">Flag</string>
+
+    <!-- M2: settings auto-lock + sync note -->
+    <string name="settings_autolock_title">Auto-lock</string>
+    <string name="settings_idle_timeout">Lock after inactivity</string>
+    <string name="settings_minutes">%1$d min</string>
+    <string name="settings_background_grace">Lock when in background longer than</string>
+    <string name="settings_grace_immediately">Immediately</string>
+    <string name="settings_grace_1min">1 min</string>
+    <string name="settings_grace_5min">5 min</string>
+    <string name="settings_grace_seconds">%1$d s</string>
+    <string name="settings_autolock_note">Screen off always locks immediately. The grace period lets copy-paste into another app keep working.</string>
+    <string name="settings_sync">Sync</string>
+    <string name="settings_sync_later">Coming later — this vault is local-only on this device for now (issue #100).</string>
 </resources>

@@ -754,6 +754,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -769,7 +773,9 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 // when the library is loaded.
 internal interface IntegrityCheckingUniffiLib : Library {
     // Integrity check functions only
-    fun uniffi_studge_core_ffi_checksum_func_version(
+    fun uniffi_studge_core_ffi_checksum_func_templates(
+): Short
+fun uniffi_studge_core_ffi_checksum_func_version(
 ): Short
 fun uniffi_studge_core_ffi_checksum_method_vaultclient_add_item(
 ): Short
@@ -780,6 +786,8 @@ fun uniffi_studge_core_ffi_checksum_method_vaultclient_export_store(
 fun uniffi_studge_core_ffi_checksum_method_vaultclient_generate_password(
 ): Short
 fun uniffi_studge_core_ffi_checksum_method_vaultclient_has_account(
+): Short
+fun uniffi_studge_core_ffi_checksum_method_vaultclient_health_report(
 ): Short
 fun uniffi_studge_core_ffi_checksum_method_vaultclient_import_store(
 ): Short
@@ -874,6 +882,8 @@ fun uniffi_studge_core_ffi_fn_method_vaultclient_generate_password(`ptr`: Pointe
 ): RustBuffer.ByValue
 fun uniffi_studge_core_ffi_fn_method_vaultclient_has_account(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
+fun uniffi_studge_core_ffi_fn_method_vaultclient_health_report(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_studge_core_ffi_fn_method_vaultclient_import_store(`ptr`: Pointer,`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_studge_core_ffi_fn_method_vaultclient_init(`ptr`: Pointer,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -899,6 +909,8 @@ fun uniffi_studge_core_ffi_fn_method_vaultclient_totp_code(`ptr`: Pointer,`idHex
 fun uniffi_studge_core_ffi_fn_method_vaultclient_unlock(`ptr`: Pointer,`password`: RustBuffer.ByValue,`secretKeyHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_studge_core_ffi_fn_method_vaultclient_update_item(`ptr`: Pointer,`idHex`: RustBuffer.ByValue,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_studge_core_ffi_fn_func_templates(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_studge_core_ffi_fn_func_version(uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1028,6 +1040,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_studge_core_ffi_checksum_func_templates() != 10936.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_studge_core_ffi_checksum_func_version() != 22067.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1044,6 +1059,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_has_account() != 63208.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_health_report() != 18592.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_import_store() != 58197.toShort()) {
@@ -1082,7 +1100,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_unlock() != 33979.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_update_item() != 39629.toShort()) {
+    if (lib.uniffi_studge_core_ffi_checksum_method_vaultclient_update_item() != 4612.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_studge_core_ffi_checksum_constructor_vaultclient_new() != 12232.toShort()) {
@@ -1274,6 +1292,29 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 
     override fun write(value: ULong, buf: ByteBuffer) {
         buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterDouble: FfiConverter<Double, Double> {
+    override fun lift(value: Double): Double {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Double {
+        return buf.getDouble()
+    }
+
+    override fun lower(value: Double): Double {
+        return value
+    }
+
+    override fun allocationSize(value: Double) = 8UL
+
+    override fun write(value: Double, buf: ByteBuffer) {
+        buf.putDouble(value)
     }
 }
 
@@ -1477,6 +1518,16 @@ public interface VaultClientInterface {
     fun `hasAccount`(): kotlin.Boolean
     
     /**
+     * Health score + per-item flags (SPEC §8, Phase 10 rules). Scores,
+     * counts and machine-name flags only — no titles, URLs, roots or any
+     * secret material cross the FFI. HIBP is off (empty breached set; the
+     * network lookup is not linked into this cdylib — see the Android sync
+     * issue); the offline dictionary check inside core still applies. The
+     * signed sites dataset is verified on every call.
+     */
+    fun `healthReport`(): HealthView
+    
+    /**
      * Restore a store previously produced by `export_store`.
      */
     fun `importStore`(`json`: kotlin.String)
@@ -1530,6 +1581,11 @@ public interface VaultClientInterface {
      */
     fun `unlock`(`password`: kotlin.String, `secretKeyHex`: kotlin.String): StatusView
     
+    /**
+     * `update_item`: apply the editor input on top of the existing item
+     * ([`apply_update`] — history, custom fields, passkeys and match rules
+     * are preserved) and commit an Update op on the same item id.
+     */
     fun `updateItem`(`idHex`: kotlin.String, `input`: ItemInput): ItemSummary
     
     companion object
@@ -1688,6 +1744,27 @@ open class VaultClient: Disposable, AutoCloseable, VaultClientInterface
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_studge_core_ffi_fn_method_vaultclient_has_account(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Health score + per-item flags (SPEC §8, Phase 10 rules). Scores,
+     * counts and machine-name flags only — no titles, URLs, roots or any
+     * secret material cross the FFI. HIBP is off (empty breached set; the
+     * network lookup is not linked into this cdylib — see the Android sync
+     * issue); the offline dictionary check inside core still applies. The
+     * signed sites dataset is verified on every call.
+     */
+    @Throws(FfiException::class)override fun `healthReport`(): HealthView {
+            return FfiConverterTypeHealthView.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_studge_core_ffi_fn_method_vaultclient_health_report(
         it, _status)
 }
     }
@@ -1879,6 +1956,11 @@ open class VaultClient: Disposable, AutoCloseable, VaultClientInterface
     
 
     
+    /**
+     * `update_item`: apply the editor input on top of the existing item
+     * ([`apply_update`] — history, custom fields, passkeys and match rules
+     * are preserved) and commit an Update op on the same item id.
+     */
     @Throws(FfiException::class)override fun `updateItem`(`idHex`: kotlin.String, `input`: ItemInput): ItemSummary {
             return FfiConverterTypeItemSummary.lift(
     callWithPointer {
@@ -1956,6 +2038,166 @@ public object FfiConverterTypeFieldEntry: FfiConverterRustBuffer<FieldEntry> {
     override fun write(value: FieldEntry, buf: ByteBuffer) {
             FfiConverterString.write(value.`name`, buf)
             FfiConverterString.write(value.`value`, buf)
+    }
+}
+
+
+
+data class HealthActionView (
+    var `itemId`: kotlin.String, 
+    var `finding`: kotlin.String, 
+    var `action`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHealthActionView: FfiConverterRustBuffer<HealthActionView> {
+    override fun read(buf: ByteBuffer): HealthActionView {
+        return HealthActionView(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HealthActionView) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterString.allocationSize(value.`finding`) +
+            FfiConverterString.allocationSize(value.`action`)
+    )
+
+    override fun write(value: HealthActionView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterString.write(value.`finding`, buf)
+            FfiConverterString.write(value.`action`, buf)
+    }
+}
+
+
+
+data class HealthCountView (
+    var `finding`: kotlin.String, 
+    var `count`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHealthCountView: FfiConverterRustBuffer<HealthCountView> {
+    override fun read(buf: ByteBuffer): HealthCountView {
+        return HealthCountView(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HealthCountView) = (
+            FfiConverterString.allocationSize(value.`finding`) +
+            FfiConverterUInt.allocationSize(value.`count`)
+    )
+
+    override fun write(value: HealthCountView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`finding`, buf)
+            FfiConverterUInt.write(value.`count`, buf)
+    }
+}
+
+
+
+/**
+ * One item's health flags. Ids and machine names only — never titles,
+ * URLs, roots or any secret material (founder rule for the M2 health FFI).
+ */
+data class HealthItemView (
+    var `itemId`: kotlin.String, 
+    var `weight`: kotlin.UInt, 
+    var `protection`: kotlin.Double, 
+    var `findings`: List<kotlin.String>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHealthItemView: FfiConverterRustBuffer<HealthItemView> {
+    override fun read(buf: ByteBuffer): HealthItemView {
+        return HealthItemView(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HealthItemView) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterUInt.allocationSize(value.`weight`) +
+            FfiConverterDouble.allocationSize(value.`protection`) +
+            FfiConverterSequenceString.allocationSize(value.`findings`)
+    )
+
+    override fun write(value: HealthItemView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterUInt.write(value.`weight`, buf)
+            FfiConverterDouble.write(value.`protection`, buf)
+            FfiConverterSequenceString.write(value.`findings`, buf)
+    }
+}
+
+
+
+/**
+ * Health score + flags (SPEC §8). Scores, counts and machine-name flags
+ * only; the UI maps item ids to titles via `list_items`.
+ */
+data class HealthView (
+    var `score`: kotlin.UInt, 
+    var `empty`: kotlin.Boolean, 
+    var `counts`: List<HealthCountView>, 
+    var `items`: List<HealthItemView>, 
+    var `actions`: List<HealthActionView>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHealthView: FfiConverterRustBuffer<HealthView> {
+    override fun read(buf: ByteBuffer): HealthView {
+        return HealthView(
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeHealthCountView.read(buf),
+            FfiConverterSequenceTypeHealthItemView.read(buf),
+            FfiConverterSequenceTypeHealthActionView.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: HealthView) = (
+            FfiConverterUInt.allocationSize(value.`score`) +
+            FfiConverterBoolean.allocationSize(value.`empty`) +
+            FfiConverterSequenceTypeHealthCountView.allocationSize(value.`counts`) +
+            FfiConverterSequenceTypeHealthItemView.allocationSize(value.`items`) +
+            FfiConverterSequenceTypeHealthActionView.allocationSize(value.`actions`)
+    )
+
+    override fun write(value: HealthView, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`score`, buf)
+            FfiConverterBoolean.write(value.`empty`, buf)
+            FfiConverterSequenceTypeHealthCountView.write(value.`counts`, buf)
+            FfiConverterSequenceTypeHealthItemView.write(value.`items`, buf)
+            FfiConverterSequenceTypeHealthActionView.write(value.`actions`, buf)
     }
 }
 
@@ -2206,6 +2448,49 @@ public object FfiConverterTypeItemView: FfiConverterRustBuffer<ItemView> {
 
 
 
+/**
+ * An item kind with its field template (mirrors desktop `KindView`).
+ */
+data class KindTemplateView (
+    var `kind`: kotlin.String, 
+    var `fields`: List<TemplateFieldView>, 
+    var `urls`: kotlin.Boolean, 
+    var `custom`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeKindTemplateView: FfiConverterRustBuffer<KindTemplateView> {
+    override fun read(buf: ByteBuffer): KindTemplateView {
+        return KindTemplateView(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeTemplateFieldView.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: KindTemplateView) = (
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterSequenceTypeTemplateFieldView.allocationSize(value.`fields`) +
+            FfiConverterBoolean.allocationSize(value.`urls`) +
+            FfiConverterBoolean.allocationSize(value.`custom`)
+    )
+
+    override fun write(value: KindTemplateView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterSequenceTypeTemplateFieldView.write(value.`fields`, buf)
+            FfiConverterBoolean.write(value.`urls`, buf)
+            FfiConverterBoolean.write(value.`custom`, buf)
+    }
+}
+
+
+
 data class MatchesView (
     var `host`: kotlin.String, 
     var `items`: List<ItemSummary>
@@ -2277,6 +2562,49 @@ public object FfiConverterTypeStatusView: FfiConverterRustBuffer<StatusView> {
             FfiConverterOptionalString.write(value.`accountId`, buf)
             FfiConverterOptionalString.write(value.`vaultId`, buf)
             FfiConverterUInt.write(value.`itemCount`, buf)
+    }
+}
+
+
+
+/**
+ * One template field, for the editor UI (mirrors desktop `FieldView`).
+ */
+data class TemplateFieldView (
+    var `name`: kotlin.String, 
+    var `label`: kotlin.String, 
+    var `secret`: kotlin.Boolean, 
+    var `required`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTemplateFieldView: FfiConverterRustBuffer<TemplateFieldView> {
+    override fun read(buf: ByteBuffer): TemplateFieldView {
+        return TemplateFieldView(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: TemplateFieldView) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterBoolean.allocationSize(value.`secret`) +
+            FfiConverterBoolean.allocationSize(value.`required`)
+    )
+
+    override fun write(value: TemplateFieldView, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterBoolean.write(value.`secret`, buf)
+            FfiConverterBoolean.write(value.`required`, buf)
     }
 }
 
@@ -2552,6 +2880,90 @@ public object FfiConverterSequenceTypeFieldEntry: FfiConverterRustBuffer<List<Fi
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeHealthActionView: FfiConverterRustBuffer<List<HealthActionView>> {
+    override fun read(buf: ByteBuffer): List<HealthActionView> {
+        val len = buf.getInt()
+        return List<HealthActionView>(len) {
+            FfiConverterTypeHealthActionView.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<HealthActionView>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeHealthActionView.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<HealthActionView>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeHealthActionView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeHealthCountView: FfiConverterRustBuffer<List<HealthCountView>> {
+    override fun read(buf: ByteBuffer): List<HealthCountView> {
+        val len = buf.getInt()
+        return List<HealthCountView>(len) {
+            FfiConverterTypeHealthCountView.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<HealthCountView>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeHealthCountView.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<HealthCountView>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeHealthCountView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeHealthItemView: FfiConverterRustBuffer<List<HealthItemView>> {
+    override fun read(buf: ByteBuffer): List<HealthItemView> {
+        val len = buf.getInt()
+        return List<HealthItemView>(len) {
+            FfiConverterTypeHealthItemView.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<HealthItemView>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeHealthItemView.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<HealthItemView>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeHealthItemView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeItemFieldView: FfiConverterRustBuffer<List<ItemFieldView>> {
     override fun read(buf: ByteBuffer): List<ItemFieldView> {
         val len = buf.getInt()
@@ -2600,7 +3012,78 @@ public object FfiConverterSequenceTypeItemSummary: FfiConverterRustBuffer<List<I
             FfiConverterTypeItemSummary.write(it, buf)
         }
     }
-} fun `version`(): kotlin.String {
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeKindTemplateView: FfiConverterRustBuffer<List<KindTemplateView>> {
+    override fun read(buf: ByteBuffer): List<KindTemplateView> {
+        val len = buf.getInt()
+        return List<KindTemplateView>(len) {
+            FfiConverterTypeKindTemplateView.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<KindTemplateView>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeKindTemplateView.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<KindTemplateView>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeKindTemplateView.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeTemplateFieldView: FfiConverterRustBuffer<List<TemplateFieldView>> {
+    override fun read(buf: ByteBuffer): List<TemplateFieldView> {
+        val len = buf.getInt()
+        return List<TemplateFieldView>(len) {
+            FfiConverterTypeTemplateFieldView.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TemplateFieldView>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTemplateFieldView.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<TemplateFieldView>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTemplateFieldView.write(it, buf)
+        }
+    }
+}
+        /**
+         * All item kinds with their field templates, so editors render exactly the
+         * fields core defines — core stays the single source of truth and no
+         * template knowledge is duplicated in clients (mirrors desktop
+         * `templates()`).
+         */ fun `templates`(): List<KindTemplateView> {
+            return FfiConverterSequenceTypeKindTemplateView.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_studge_core_ffi_fn_func_templates(
+        _status)
+}
+    )
+    }
+    
+ fun `version`(): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_studge_core_ffi_fn_func_version(

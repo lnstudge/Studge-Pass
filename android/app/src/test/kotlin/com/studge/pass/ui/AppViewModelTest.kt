@@ -1,12 +1,9 @@
 package com.studge.pass.ui
 
-import com.studge.pass.vault.AccountSecrets
-import com.studge.pass.vault.AuthKind
+import com.studge.pass.vault.FakeVaultRepository
 import com.studge.pass.vault.PasswordRules
 import com.studge.pass.vault.UiError
 import com.studge.pass.vault.VaultError
-import com.studge.pass.vault.VaultRepository
-import com.studge.pass.vault.VaultStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -43,45 +40,6 @@ class AppViewModelTest {
 
     /** Patterned, low-entropy test password — never a real credential. */
     private fun testPassword(): String = List(4) { "pw" }.joinToString("-") + "-demo"
-
-    private class FakeVaultRepository(
-        private var accountExists: Boolean,
-    ) : VaultRepository {
-        var createdPassword: String? = null
-        var persistedSecrets: AccountSecrets? = null
-        var unlockError: VaultError? = null
-        var lockCalled = false
-
-        override fun hasAccount(): Boolean = accountExists
-        override fun authKind(): AuthKind = AuthKind.NONE
-        override fun coreVersion(): String = "test"
-
-        override suspend fun createAccount(password: String): AccountSecrets {
-            createdPassword = password
-            accountExists = true
-            return AccountSecrets(
-                accountId = "account-1",
-                secretKey = "SP1-AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A",
-                deviceSeed = "00".repeat(32),
-            )
-        }
-
-        override suspend fun persistAccount(secrets: AccountSecrets): VaultStatus {
-            persistedSecrets = secrets
-            return VaultStatus(itemCount = 0, accountId = secrets.accountId)
-        }
-
-        override suspend fun unlock(password: String): VaultStatus {
-            unlockError?.let { throw it }
-            return VaultStatus(itemCount = 0, accountId = "account-1")
-        }
-
-        override fun lock() {
-            lockCalled = true
-        }
-
-        override fun currentStatus(): VaultStatus = VaultStatus(0, "account-1")
-    }
 
     @Test
     fun initialStateIsOnboardingWhenNoAccount() = runTest {

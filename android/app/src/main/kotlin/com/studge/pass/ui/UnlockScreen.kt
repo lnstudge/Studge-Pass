@@ -80,7 +80,7 @@ fun UnlockScreen(
         val errorMessage = when (state.error) {
             UiError.WRONG_CREDENTIALS -> stringResource(R.string.unlock_failed)
             UiError.AUTH_CANCELLED -> stringResource(R.string.error_generic)
-            UiError.STORAGE, UiError.GENERIC, null -> null
+            UiError.STORAGE, UiError.MISSING_REQUIRED, UiError.GENERIC, null -> null
         }
         if (errorMessage != null) {
             Spacer(Modifier.height(StudgeColors.space4))

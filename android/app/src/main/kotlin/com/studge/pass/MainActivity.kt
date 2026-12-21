@@ -4,36 +4,47 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.studge.pass.ui.AppState
 import com.studge.pass.ui.AppViewModel
+import com.studge.pass.ui.AutoLockManager
 import com.studge.pass.ui.BiometricGate
+import com.studge.pass.ui.GeneratorScreen
+import com.studge.pass.ui.HealthScreen
+import com.studge.pass.ui.ItemDetailScreen
+import com.studge.pass.ui.ItemEditorScreen
 import com.studge.pass.ui.OnboardingScreen
 import com.studge.pass.ui.SecretRevealScreen
 import com.studge.pass.ui.SettingsScreen
 import com.studge.pass.ui.UnlockScreen
-import com.studge.pass.ui.VaultScreen
+import com.studge.pass.ui.VaultListScreen
 import com.studge.pass.ui.theme.StudgeTheme
 import com.studge.pass.vault.AndroidVaultRepository
+import com.studge.pass.vault.VaultDestination
 import com.studge.pass.vault.VaultRepository
+import com.studge.pass.vault.VaultStatus
+import com.studge.pass.vault.VaultUiState
 
 class MainActivity : FragmentActivity() {
 
@@ -61,12 +72,45 @@ class MainActivity : FragmentActivity() {
                 val viewModel: AppViewModel = viewModel(factory = factory)
                 val state by viewModel.state.collectAsState()
                 val busy by viewModel.busy.collectAsState()
-                AppRoot(
-                    state = state,
-                    busy = busy,
-                    viewModel = viewModel,
-                    repository = repository,
-                )
+                val vaultUi by viewModel.vaultUi.collectAsState()
+
+                // Auto-lock (founder rules for 13a M2): app-level background
+                // grace via ProcessLifecycleOwner, idle timeout reset by any
+                // touch, immediate lock on screen off. Locking drops the
+                // session through core-ffi lock() and clears decrypted state.
+                val autoLock = remember {
+                    AutoLockManager(
+                        context = applicationContext,
+                        isUnlocked = { viewModel.state.value is AppState.Unlocked },
+                        onLock = { viewModel.lock() },
+                    )
+                }
+                DisposableEffect(Unit) {
+                    autoLock.start()
+                    onDispose { autoLock.stop() }
+                }
+
+                // Any touch resets the idle timer (observed, never consumed).
+                Box(
+                    modifier = Modifier.pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Press) {
+                                    autoLock.noteInteraction()
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    AppRoot(
+                        state = state,
+                        busy = busy,
+                        vaultUi = vaultUi,
+                        viewModel = viewModel,
+                        repository = repository,
+                    )
+                }
             }
         }
     }
@@ -80,16 +124,14 @@ class AppViewModelFactory(private val repository: VaultRepository) : ViewModelPr
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppRoot(
     state: AppState,
     busy: Boolean,
+    vaultUi: VaultUiState,
     viewModel: AppViewModel,
     repository: VaultRepository,
 ) {
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-
     when (val s = state) {
         is AppState.Loading -> {
             Text(
@@ -117,37 +159,97 @@ private fun AppRoot(
             onUnlock = { password -> viewModel.unlock(password) },
         )
 
-        is AppState.Unlocked -> {
-            if (showSettings) {
-                SettingsScreen(
-                    versionName = BuildConfig.VERSION_NAME,
-                    coreVersion = repository.coreVersion(),
-                    authKind = repository.authKind(),
-                    unlocked = true,
-                    onLock = {
-                        viewModel.lock()
-                        showSettings = false
+        is AppState.Unlocked -> VaultRoot(
+            status = s.status,
+            busy = busy,
+            ui = vaultUi,
+            viewModel = viewModel,
+            repository = repository,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VaultRoot(
+    status: VaultStatus,
+    busy: Boolean,
+    ui: VaultUiState,
+    viewModel: AppViewModel,
+    repository: VaultRepository,
+) {
+    when (ui.destination) {
+        VaultDestination.LIST -> Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(stringResource(R.string.nav_vault)) },
+                    actions = {
+                        TextButton(onClick = { viewModel.openHealth() }) {
+                            Text(stringResource(R.string.nav_health))
+                        }
+                        TextButton(onClick = { viewModel.openGenerator() }) {
+                            Text(stringResource(R.string.nav_generator))
+                        }
+                        TextButton(onClick = { viewModel.openSettings() }) {
+                            Text(stringResource(R.string.nav_settings))
+                        }
                     },
-                    onBack = { showSettings = false },
                 )
-            } else {
-                Scaffold(
-                    topBar = {
-                        TopAppBar(
-                            title = { Text(stringResource(R.string.nav_vault)) },
-                            actions = {
-                                TextButton(onClick = { showSettings = true }) {
-                                    Text(stringResource(R.string.nav_settings))
-                                }
-                            },
-                        )
-                    },
-                ) { padding ->
-                    androidx.compose.foundation.layout.Box(Modifier.padding(padding)) {
-                        VaultScreen(status = s.status)
-                    }
+            },
+            floatingActionButton = {
+                FloatingActionButton(
+                    onClick = { viewModel.startAdd("login") },
+                    modifier = Modifier.testTag("fab_add"),
+                ) {
+                    Text(stringResource(R.string.add_item))
                 }
-            }
+            },
+        ) { padding ->
+            VaultListScreen(
+                ui = ui,
+                itemCount = status.itemCount,
+                onQueryChange = { viewModel.setQuery(it) },
+                onOpenItem = { viewModel.openItem(it) },
+                modifier = Modifier.padding(padding),
+            )
         }
+
+        VaultDestination.DETAIL -> ItemDetailScreen(
+            ui = ui,
+            onBack = { viewModel.backToList() },
+            onReveal = { viewModel.revealField(it) },
+            onRefreshTotp = { viewModel.refreshTotp() },
+            onEdit = { viewModel.startEdit() },
+            onDelete = { viewModel.deleteItem() },
+        )
+
+        VaultDestination.EDITOR -> ItemEditorScreen(
+            ui = ui,
+            busy = busy,
+            onDraftChange = { viewModel.updateDraft(it) },
+            onKindChange = { viewModel.startAdd(it) },
+            onSave = { viewModel.saveDraft() },
+            onCancel = { viewModel.cancelEditor() },
+        )
+
+        VaultDestination.GENERATOR -> GeneratorScreen(
+            ui = ui,
+            onGenerate = { length, symbols -> viewModel.generate(length, symbols) },
+            onBack = { viewModel.backToList() },
+        )
+
+        VaultDestination.HEALTH -> HealthScreen(
+            ui = ui,
+            onBack = { viewModel.backToList() },
+        )
+
+        VaultDestination.SETTINGS -> SettingsScreen(
+            versionName = BuildConfig.VERSION_NAME,
+            coreVersion = repository.coreVersion(),
+            authKind = repository.authKind(),
+            unlocked = true,
+            onLock = { viewModel.lock() },
+            onBack = { viewModel.backToList() },
+        )
     }
 }

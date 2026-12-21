@@ -1,6 +1,7 @@
 package com.studge.pass.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,13 +15,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
 import com.studge.pass.vault.AuthKind
 
-/** Settings stub for M1: storage facts, unlock-guard status, lock action. */
+/**
+ * Settings (M1 stub + M2 auto-lock). Auto-lock writes straight to
+ * [AutoLockPrefs]; the [AutoLockManager] re-reads them on every evaluation,
+ * so changes apply live. Sync is intentionally absent: the Android vault is
+ * local-only until issue #100, and the note says so instead of showing a
+ * dead button (founder rule, D-1311 amendment).
+ */
 @Composable
 fun SettingsScreen(
     versionName: String,
@@ -30,6 +42,9 @@ fun SettingsScreen(
     onLock: () -> Unit,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var config by remember { mutableStateOf(AutoLockPrefs.read(context)) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -60,6 +75,61 @@ fun SettingsScreen(
                 AuthKind.NONE -> stringResource(R.string.settings_guard_none)
             },
         )
+        HorizontalDivider(Modifier.padding(vertical = StudgeColors.space3))
+
+        // ── Auto-lock (founder rules for 13a M2) ──
+        Text(
+            text = stringResource(R.string.settings_autolock_title),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Spacer(Modifier.height(StudgeColors.space2))
+        Text(
+            text = stringResource(R.string.settings_idle_timeout),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row {
+            AutoLockConfig.IDLE_OPTIONS.forEach { minutes ->
+                OptionChip(
+                    label = stringResource(R.string.settings_minutes, minutes),
+                    selected = config.idleTimeoutMinutes == minutes,
+                    onClick = {
+                        config = config.copy(idleTimeoutMinutes = minutes)
+                        AutoLockPrefs.write(context, config)
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(StudgeColors.space2))
+        Text(
+            text = stringResource(R.string.settings_background_grace),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row {
+            AutoLockConfig.GRACE_OPTIONS.forEach { seconds ->
+                OptionChip(
+                    label = graceLabelRes(seconds),
+                    selected = config.backgroundGraceSeconds == seconds,
+                    onClick = {
+                        config = config.copy(backgroundGraceSeconds = seconds)
+                        AutoLockPrefs.write(context, config)
+                    },
+                )
+            }
+        }
+        Spacer(Modifier.height(StudgeColors.space2))
+        Text(
+            text = stringResource(R.string.settings_autolock_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        HorizontalDivider(Modifier.padding(vertical = StudgeColors.space3))
+
+        SettingsRow(
+            label = stringResource(R.string.settings_sync),
+            value = stringResource(R.string.settings_sync_later),
+        )
         Spacer(Modifier.height(StudgeColors.space6))
 
         if (unlocked) {
@@ -72,6 +142,31 @@ fun SettingsScreen(
             Text(stringResource(R.string.settings_back))
         }
     }
+}
+
+@Composable
+private fun OptionChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = Modifier.padding(end = StudgeColors.space1),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+    }
+}
+
+@Composable
+private fun graceLabelRes(seconds: Int): String = when (seconds) {
+    0 -> stringResource(R.string.settings_grace_immediately)
+    60 -> stringResource(R.string.settings_grace_1min)
+    300 -> stringResource(R.string.settings_grace_5min)
+    else -> stringResource(R.string.settings_grace_seconds, seconds)
 }
 
 @Composable

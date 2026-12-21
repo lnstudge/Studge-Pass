@@ -1358,5 +1358,46 @@ with the approved SPEC; the founder approves them by merging PR #47.
   generator, TOTP, health and sync. 13b (autofill) and 13c (passkeys) are
   unchanged. The branch is `phase-13a-app-shell`; commits, PROGRESS.md and
   the PR title say "13a app shell".
+- **Amendment (13a M2 planning, founder-approved):** sync moves out of M2 to
+  issue #100 — `core-ffi` has no sync surface and linking `HttpRelayTransport`
+  costs a measured +4.0 MiB per ABI (unstripped release) against the SPEC §12.6
+  APK budget. M2 = vault list, search, detail, editor, generator, TOTP, health
+  and auto-lock (idle timeout + background grace + screen-off, founder rules).
+  The Android vault is local-only until #100, with a visible "Sync coming
+  later" note in Settings (no dead sync button). SPEC §12.2 and THREAT_MODEL
+  R-1312 updated to match.
 - **Why:** founder-approved scope cut to keep each PR reviewable.
 - **Status:** Approved by founder (13a app shell planning).
+
+## D-1312 — M2 health over FFI carries scores and flags only (13a M2)
+
+- **Decision:** `core-ffi`'s `health_report()` wraps core's health scoring
+  (SPEC §8) and returns `HealthView` — score, empty flag, per-finding counts,
+  per-item weights/protection/findings and suggested actions — with item ids
+  and machine names only. No titles, URLs, roots or any secret material cross
+  the FFI; the UI maps item ids to titles through `list_items`. HIBP stays
+  opt-in and off (the offline dictionary still applies inside core); the
+  signed sites dataset is embedded and verified exactly like desktop (dev key
+  until the Phase 15 swap, D-1002). The network lookup itself is not linked
+  into the cdylib, so HIBP is out of M2 and noted on issue #100.
+- **Why:** founder rule for M2 — "scores/flags only, never plaintext
+  passwords across the FFI".
+- **Status:** Approved by founder (13a M2 planning).
+
+## D-1313 — core-ffi update preserves history, custom fields and passkeys (13a M2)
+
+- **Decision:** `update_item` applies the editor input on top of the existing
+  item (`apply_update`): every template field is replaced by the input value
+  (empty or absent removes it; required fields may not be removed), unknown
+  field names and kind changes are rejected, URL match rules are kept for
+  unchanged URLs, and what the input does not mention — per-field secret
+  history, custom fields, linked passkeys, `created_at` — is preserved.
+  `templates()` exposes every kind's core-defined field template so editors
+  render exactly what core defines (no template knowledge duplicated in
+  clients). Desktop's `update_item` still rebuilds from scratch and drops
+  history/custom fields/passkeys on edit (which also resets the health
+  "old password" signal to `created_at`) — porting this fix to desktop is
+  tracked in a follow-up issue.
+- **Why:** founder-approved fix (option A) after the M2 self-review found the
+  rebuild-from-scratch semantics silently dropped data on every edit.
+- **Status:** Approved by founder (13a M2, during implementation).

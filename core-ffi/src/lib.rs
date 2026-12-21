@@ -22,6 +22,8 @@ use studge_core::account::{create_account, unlock as unlock_account, UnlockedAcc
 use studge_core::crypto::keys::{unwrap_vault_key, AccountKey, VaultKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
+use studge_core::health::sites::{verify_dataset, SiteDataset, SITES_SIGNING_PUBLIC_KEY};
+use studge_core::health::HealthContext;
 use studge_core::oplog::head::VaultHead;
 use studge_core::oplog::materialise;
 use studge_core::oplog::op::{Op, OpKind, StoredOp};
@@ -55,6 +57,14 @@ fn now_unix_seconds() -> u64 {
 
 fn now_ts() -> Result<Timestamp, FfiError> {
     Timestamp::from_unix_seconds(now_unix_seconds() as i64).map_err(FfiError::from)
+}
+
+/// The signed site-capability dataset embedded in the binary, verified on
+/// load against the project public key — the same pattern as desktop
+/// (dev key until the Phase 15 key swap, D-1002). Hard error on tamper.
+fn embedded_sites() -> FResult<SiteDataset> {
+    let bytes = include_bytes!("../../core/data/sites-v1.json");
+    verify_dataset(bytes, &SITES_SIGNING_PUBLIC_KEY).map_err(|_| FfiError::Internal)
 }
 
 /// Errors crossing the FFI. Display messages are static and secret-free.
@@ -199,6 +209,58 @@ pub struct TotpView {
 pub struct MatchesView {
     pub host: String,
     pub items: Vec<ItemSummary>,
+}
+
+/// One item's health flags. Ids and machine names only — never titles,
+/// URLs, roots or any secret material (founder rule for the M2 health FFI).
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct HealthItemView {
+    pub item_id: String,
+    pub weight: u32,
+    pub protection: f64,
+    pub findings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct HealthActionView {
+    pub item_id: String,
+    pub finding: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct HealthCountView {
+    pub finding: String,
+    pub count: u32,
+}
+
+/// Health score + flags (SPEC §8). Scores, counts and machine-name flags
+/// only; the UI maps item ids to titles via `list_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct HealthView {
+    pub score: u32,
+    pub empty: bool,
+    pub counts: Vec<HealthCountView>,
+    pub items: Vec<HealthItemView>,
+    pub actions: Vec<HealthActionView>,
+}
+
+/// One template field, for the editor UI (mirrors desktop `FieldView`).
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct TemplateFieldView {
+    pub name: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+}
+
+/// An item kind with its field template (mirrors desktop `KindView`).
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct KindTemplateView {
+    pub kind: String,
+    pub fields: Vec<TemplateFieldView>,
+    pub urls: bool,
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,9 +566,106 @@ fn build_item(input: &ItemInput, vault_id: [u8; 16], id: [u8; 16]) -> FResult<It
     Ok(item)
 }
 
+/// Apply an editor input on top of an existing item (founder decision, 13a
+/// M2): editing preserves what the input does not mention — per-field secret
+/// history (the health "old password" signal reads it), custom fields,
+/// linked passkeys, URL match rules and `created_at`. A rebuild-from-scratch
+/// would silently drop all of those (desktop's `update_item` still does; see
+/// the follow-up issue linked in PROGRESS.md).
+///
+/// Semantics: every template field is replaced by the input value; an empty
+/// or absent value removes the field (required fields may not be removed);
+/// unknown field names and kind changes are rejected, never silently
+/// re-interpreted. Custom fields and linked passkeys are preserved untouched
+/// — they are not editable through this path.
+fn apply_update(existing: &Item, input: &ItemInput, now: &Timestamp) -> FResult<Item> {
+    let input_kind = ItemKind::parse(&input.kind).map_err(FfiError::from)?;
+    if input_kind != existing.kind() {
+        // A kind change would orphan fields; the editor never offers one.
+        return Err(FfiError::Internal);
+    }
+    let specs = template(existing.kind()).fields;
+    for entry in &input.fields {
+        if !specs.iter().any(|s| s.name == entry.name.as_str()) {
+            return Err(FfiError::Internal);
+        }
+    }
+    let mut item = existing.clone();
+    for spec in specs {
+        match input.fields.iter().find(|f| f.name.as_str() == spec.name) {
+            Some(entry) if !entry.value.is_empty() => {
+                item.set_field(spec.name, &entry.value, now)
+                    .map_err(FfiError::from)?;
+            }
+            _ => {
+                if item.field(spec.name).is_none() {
+                    continue;
+                }
+                if spec.required {
+                    return Err(FfiError::Internal);
+                }
+                item.clear_field(spec.name, now).map_err(FfiError::from)?;
+            }
+        }
+    }
+    // Replace the URL list, keeping the match rule of any URL whose text is
+    // unchanged; new URLs default to ExactHost.
+    let rules: Vec<(String, UrlMatch)> = item
+        .urls()
+        .iter()
+        .map(|u| (u.url().to_string(), u.match_rule()))
+        .collect();
+    let urls: Vec<(String, UrlMatch)> = input
+        .urls
+        .iter()
+        .map(|u| {
+            let rule = rules
+                .iter()
+                .find(|(existing_url, _)| existing_url == u)
+                .map(|(_, r)| *r)
+                .unwrap_or(UrlMatch::ExactHost);
+            (u.clone(), rule)
+        })
+        .collect();
+    item.set_urls(urls, now).map_err(FfiError::from)?;
+    item.set_tags(input.tags.clone(), now)
+        .map_err(FfiError::from)?;
+    item.set_favourite(input.favourite, now);
+    Ok(item)
+}
+
 #[uniffi::export]
 fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// All item kinds with their field templates, so editors render exactly the
+/// fields core defines — core stays the single source of truth and no
+/// template knowledge is duplicated in clients (mirrors desktop
+/// `templates()`).
+#[uniffi::export]
+fn templates() -> Vec<KindTemplateView> {
+    ItemKind::ALL
+        .iter()
+        .map(|kind| {
+            let t = template(*kind);
+            KindTemplateView {
+                kind: kind.as_str().to_string(),
+                fields: t
+                    .fields
+                    .iter()
+                    .map(|f| TemplateFieldView {
+                        name: f.name.to_string(),
+                        label: f.label.to_string(),
+                        secret: f.secret,
+                        required: f.required,
+                    })
+                    .collect(),
+                urls: t.urls,
+                custom: t.custom,
+            }
+        })
+        .collect()
 }
 
 #[uniffi::export]
@@ -819,16 +978,22 @@ impl VaultClient {
         })
     }
 
+    /// `update_item`: apply the editor input on top of the existing item
+    /// ([`apply_update`] — history, custom fields, passkeys and match rules
+    /// are preserved) and commit an Update op on the same item id.
     fn update_item(&self, id_hex: String, input: ItemInput) -> FResult<ItemSummary> {
         self.with_app(|app| {
             let id: [u8; 16] = hex_decode(&id_hex)?
                 .try_into()
                 .map_err(|_| FfiError::NoItem)?;
             let (session, mut ctx) = open_vault(app)?;
-            if !session.items.iter().any(|i| *i.id() == id) {
-                return Err(FfiError::NoItem);
-            }
-            let item = build_item(&input, ctx.vault_id, id)?;
+            let existing = session
+                .items
+                .iter()
+                .find(|i| *i.id() == id)
+                .ok_or(FfiError::NoItem)?;
+            let now = now_ts()?;
+            let item = apply_update(existing, &input, &now)?;
             let payload = item.to_payload_bytes().map_err(FfiError::from)?;
             commit_op(app, &mut ctx, &session, OpKind::Update, id, &payload)?;
             app.session
@@ -884,6 +1049,59 @@ impl VaultClient {
             Ok(TotpView {
                 code: code.to_string(),
                 remaining_seconds: totp.step() - (now % totp.step()),
+            })
+        })
+    }
+
+    /// Health score + per-item flags (SPEC §8, Phase 10 rules). Scores,
+    /// counts and machine-name flags only — no titles, URLs, roots or any
+    /// secret material cross the FFI. HIBP is off (empty breached set; the
+    /// network lookup is not linked into this cdylib — see the Android sync
+    /// issue); the offline dictionary check inside core still applies. The
+    /// signed sites dataset is verified on every call.
+    fn health_report(&self) -> FResult<HealthView> {
+        self.with_session(|s| {
+            let ctx = HealthContext::new().map_err(FfiError::from)?;
+            let sites = embedded_sites()?;
+            let now = now_ts()?;
+            let report = studge_core::health::report(
+                &ctx,
+                &s.items,
+                &now,
+                Some(&sites),
+                &std::collections::BTreeSet::new(),
+            )
+            .map_err(FfiError::from)?;
+            Ok(HealthView {
+                score: report.score,
+                empty: report.empty,
+                counts: report
+                    .counts
+                    .iter()
+                    .map(|(k, v)| HealthCountView {
+                        finding: k.to_string(),
+                        count: *v as u32,
+                    })
+                    .collect(),
+                items: report
+                    .items
+                    .iter()
+                    .map(|i| HealthItemView {
+                        item_id: i.item_id.clone(),
+                        weight: i.weight,
+                        protection: i.protection,
+                        findings: i.findings.iter().map(|f| f.as_str().to_string()).collect(),
+                    })
+                    .collect(),
+                actions: report
+                    .actions
+                    .iter()
+                    .map(|a| HealthActionView {
+                        item_id: a.item_id.clone(),
+                        finding: a.finding.as_str().to_string(),
+                        action: a.action.as_str().to_string(),
+                    })
+                    .collect(),
             })
         })
     }
@@ -1110,5 +1328,225 @@ mod tests {
     #[test]
     fn version_is_nonempty() {
         assert!(!version().is_empty());
+    }
+
+    #[test]
+    fn apply_update_preserves_history_custom_passkeys_and_match_rules() {
+        let now = Timestamp::from_unix_seconds(1_700_000_000).expect("ts");
+        let later = Timestamp::from_unix_seconds(1_700_000_100).expect("ts");
+        let first_pw = demo_value();
+        let second_pw = wrong_value();
+        let mut existing =
+            Item::new([0x11; 16], [0x22; 16], ItemKind::Login, now.clone()).expect("item");
+        existing.set_field("title", "Bank", &now).expect("title");
+        existing
+            .set_field("username", "demo.user", &now)
+            .expect("username");
+        existing.set_field("password", &first_pw, &now).expect("pw");
+        // An earlier edit already pushed one history entry.
+        existing
+            .set_field("password", &second_pw, &later)
+            .expect("pw2");
+        existing
+            .add_url("https://bank.example/login", UrlMatch::BaseDomain, &now)
+            .expect("url");
+        existing
+            .add_custom("Recovery hint", "patterned-hint", true, &now)
+            .expect("custom");
+        existing.add_passkey(&[0xAB; 32], &now).expect("passkey");
+
+        let third_pw = ["pw"; 6].join("-") + "-third";
+        let input = ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                field("title", "Bank"),
+                field("username", "demo.user"),
+                field("password", &third_pw),
+                field("totp", ""), // not present before: empty is a no-op
+                field("notes", ""),
+            ],
+            urls: vec!["https://bank.example/login".to_string()],
+            tags: vec!["finance".to_string()],
+            favourite: true,
+        };
+        let updated = apply_update(&existing, &input, &later).expect("update");
+
+        // History: the value this edit replaced is pushed newest-first and
+        // the older entry survives (the health "old password" signal reads
+        // this list).
+        let history = updated.history("password");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].value(), second_pw);
+        assert_eq!(history[1].value(), first_pw);
+
+        // Custom fields and linked passkeys survive untouched.
+        assert_eq!(updated.custom().len(), 1);
+        assert_eq!(updated.custom()[0].label(), "Recovery hint");
+        assert!(updated.custom()[0].hidden());
+        assert_eq!(updated.passkeys().len(), 1);
+        assert_eq!(updated.passkeys()[0], vec![0xAB; 32]);
+
+        // created_at and the URL match rule are preserved.
+        assert_eq!(updated.created_at().unix_seconds(), now.unix_seconds());
+        assert_eq!(updated.urls().len(), 1);
+        assert_eq!(updated.urls()[0].match_rule(), UrlMatch::BaseDomain);
+
+        // The edited scalars took effect.
+        assert_eq!(updated.field("title"), Some("Bank"));
+        assert_eq!(updated.field("password"), Some(third_pw.as_str()));
+        assert!(updated.favourite());
+        assert_eq!(updated.tags(), vec!["finance"]);
+    }
+
+    #[test]
+    fn apply_update_rejects_kind_change_unknown_fields_and_required_removal() {
+        let now = Timestamp::from_unix_seconds(1_700_000_000).expect("ts");
+        let mut existing =
+            Item::new([0x11; 16], [0x22; 16], ItemKind::Login, now.clone()).expect("item");
+        existing.set_field("title", "Bank", &now).expect("title");
+        existing
+            .set_field("password", &demo_value(), &now)
+            .expect("pw");
+
+        let base = |kind: &str, fields: Vec<FieldEntry>| ItemInput {
+            kind: kind.to_string(),
+            fields,
+            urls: vec![],
+            tags: vec![],
+            favourite: false,
+        };
+
+        // A kind change is rejected, never silently re-interpreted.
+        let kind_change = base("card", vec![field("title", "Bank")]);
+        assert_eq!(
+            apply_update(&existing, &kind_change, &now).unwrap_err(),
+            FfiError::Internal
+        );
+
+        // Unknown field names are rejected (custom fields stay read-only
+        // through this path rather than being dropped or overwritten).
+        let unknown = base("login", vec![field("title", "Bank"), field("bogus", "x")]);
+        assert_eq!(
+            apply_update(&existing, &unknown, &now).unwrap_err(),
+            FfiError::Internal
+        );
+
+        // The required title may not be removed — empty or absent alike.
+        let empty_title = base(
+            "login",
+            vec![field("title", ""), field("password", &demo_value())],
+        );
+        assert_eq!(
+            apply_update(&existing, &empty_title, &now).unwrap_err(),
+            FfiError::Internal
+        );
+        let absent_title = base("login", vec![field("password", &demo_value())]);
+        assert_eq!(
+            apply_update(&existing, &absent_title, &now).unwrap_err(),
+            FfiError::Internal
+        );
+
+        // An unknown kind string is rejected as well.
+        let bad_kind = base("not-a-kind", vec![field("title", "Bank")]);
+        assert_eq!(
+            apply_update(&existing, &bad_kind, &now).unwrap_err(),
+            FfiError::Internal
+        );
+    }
+
+    #[test]
+    fn templates_cover_every_kind_with_core_defined_fields() {
+        let all = templates();
+        assert_eq!(all.len(), 13);
+
+        let login = all.iter().find(|k| k.kind == "login").expect("login kind");
+        let names: Vec<&str> = login.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["title", "username", "password", "totp", "notes"]);
+        let title = login
+            .fields
+            .iter()
+            .find(|f| f.name == "title")
+            .expect("title");
+        assert!(title.required);
+        assert!(!title.secret);
+        let password = login
+            .fields
+            .iter()
+            .find(|f| f.name == "password")
+            .expect("pw");
+        assert!(password.secret);
+        assert!(!password.required);
+        assert!(login.urls);
+        assert!(login.custom);
+
+        // Every kind parses back through ItemKind::parse (wire-stable ids).
+        for k in &all {
+            ItemKind::parse(&k.kind).expect("kind id round-trips");
+        }
+        // SecureNote has no urls and no secret fields (title + notes only).
+        let note = all
+            .iter()
+            .find(|k| k.kind == "secure_note")
+            .expect("note kind");
+        assert!(!note.urls);
+        assert!(note.fields.iter().all(|f| !f.secret));
+    }
+
+    #[test]
+    fn health_report_flags_weak_and_reused_without_leaking_secrets() {
+        // Locked client refuses.
+        let locked = VaultClient::new();
+        assert_eq!(locked.health_report().unwrap_err(), FfiError::Locked);
+
+        let (client, _init) = unlocked_client();
+        // Empty vault: D-0116 empty state.
+        let empty = client.health_report().expect("health empty");
+        assert!(empty.empty);
+        assert!(empty.items.is_empty());
+
+        // Two items sharing one patterned password (reuse) + one definitely
+        // weak password built at run time (no credential literal).
+        let shared = demo_value();
+        let a = client
+            .add_item(login_input("Alpha", &shared))
+            .expect("add a");
+        let b = client
+            .add_item(login_input("Beta", &shared))
+            .expect("add b");
+        let weak_pw = ["z"; 4].concat();
+        let c = client
+            .add_item(login_input("Gamma", &weak_pw))
+            .expect("add c");
+
+        let report = client.health_report().expect("health");
+        assert!(!report.empty);
+        assert!(report.score < 100, "weak/reused items must lower the score");
+
+        let findings_of = |id: &str| {
+            report
+                .items
+                .iter()
+                .find(|i| i.item_id == id)
+                .expect("item present")
+                .findings
+                .clone()
+        };
+        assert!(findings_of(&a.id).contains(&"reused".to_string()));
+        assert!(findings_of(&b.id).contains(&"reused".to_string()));
+        assert!(!findings_of(&c.id).contains(&"reused".to_string()));
+        assert!(findings_of(&c.id).contains(&"weak".to_string()));
+
+        // Counts agree with the per-item flags.
+        let reused = report
+            .counts
+            .iter()
+            .find(|c| c.finding == "reused")
+            .expect("reused count");
+        assert_eq!(reused.count, 2);
+
+        // No secret material anywhere in the view's Debug output.
+        let dbg = format!("{:?}", report);
+        assert!(!dbg.contains(&shared));
+        assert!(!dbg.contains(&weak_pw));
     }
 }
