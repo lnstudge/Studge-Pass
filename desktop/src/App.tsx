@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Banner, Button, IconButton } from "@studge/design";
-import logoUrl from "@studge/design/brand/logo.svg";
-import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users, LifeBuoy } from "lucide-react";
+import logoDarkUrl from "@studge/design/brand/monochrome/logo-dark.svg";
+import logoLightUrl from "@studge/design/brand/monochrome/logo-light.svg";
+import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users, LifeBuoy, Vault } from "lucide-react";
 import * as api from "./lib/api";
 import { filterItems, initialState, reducer } from "./lib/state";
 import { initI18n, setLanguage } from "./i18n";
@@ -191,42 +192,35 @@ export default function App() {
     }
   };
 
+  const go = (screen: "vault" | "generator" | "import" | "recovery" | "settings") => () => dispatch({ type: "navigate", screen });
+  const sections = [
+    { id: "vault", icon: Vault, open: go("vault") },
+    { id: "generator", icon: KeyRound, open: go("generator") },
+    { id: "import", icon: Download, open: go("import") },
+    { id: "devices", icon: MonitorSmartphone, open: () => void openDevices() },
+    { id: "share", icon: Users, open: () => void openShare() },
+    { id: "recovery", icon: LifeBuoy, open: go("recovery") },
+    { id: "health", icon: ShieldCheck, open: () => void openHealth() },
+    { id: "settings", icon: SettingsIcon, open: go("settings") },
+  ];
   const nav = state.unlocked ? (
-    <nav className="sd-row" aria-label="Sections">
-      <Button size="sm" variant={state.screen === "vault" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "vault" })}>
-        {t("nav.vault")}
-      </Button>
-      <Button size="sm" variant={state.screen === "generator" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "generator" })}>
-        <KeyRound size={16} aria-hidden="true" /> {t("nav.generator")}
-      </Button>
-      <Button size="sm" variant={state.screen === "import" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "import" })}>
-        <Download size={16} aria-hidden="true" /> {t("nav.import")}
-      </Button>
-      <Button size="sm" variant={state.screen === "devices" ? "primary" : "ghost"} onClick={openDevices}>
-        <MonitorSmartphone size={16} aria-hidden="true" /> {t("nav.devices")}
-      </Button>
-      <Button size="sm" variant={state.screen === "share" ? "primary" : "ghost"} onClick={() => void openShare()}>
-        <Users size={16} aria-hidden="true" /> {t("nav.share")}
-      </Button>
-      <Button size="sm" variant={state.screen === "recovery" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "recovery" })}>
-        <LifeBuoy size={16} aria-hidden="true" /> {t("nav.recovery")}
-      </Button>
-      <Button size="sm" variant={state.screen === "health" ? "primary" : "ghost"} onClick={openHealth}>
-        <ShieldCheck size={16} aria-hidden="true" /> {t("nav.health")}
-      </Button>
-      <Button size="sm" variant={state.screen === "settings" ? "primary" : "ghost"} onClick={() => dispatch({ type: "navigate", screen: "settings" })}>
-        <SettingsIcon size={16} aria-hidden="true" /> {t("nav.settings")}
-      </Button>
+    <nav className="sd-nav" aria-label="Sections">
+      {sections.map(({ id, icon: Icon, open }) => (
+        <button key={id} type="button" className="sd-nav-item" aria-current={state.screen === id ? "page" : undefined} onClick={open}>
+          <Icon size={18} aria-hidden="true" /> {t(`nav.${id}`)}
+        </button>
+      ))}
     </nav>
   ) : null;
 
   return (
-    <main className="sd-page">
+    <main className="sd-page sd-shell">
       <header className="sd-page-header">
-        <div className="sd-row">
-          <img src={logoUrl} width={28} height={28} alt="" aria-hidden="true" />
-          <h1 className="sd-page-title">{t("app.name")}</h1>
-        </div>
+        <h1 className="sd-logo">
+          <img className="sd-logo-light" src={logoLightUrl} alt="" />
+          <img className="sd-logo-dark" src={logoDarkUrl} alt="" />
+          <span className="sd-visually-hidden">{t("app.name")}</span>
+        </h1>
         <div className="sd-row">
           {state.unlocked && (
             <>
@@ -240,7 +234,9 @@ export default function App() {
           )}
         </div>
       </header>
+      <div className={nav ? "sd-shell-body sd-shell-body--nav" : "sd-shell-body"}>
       {nav}
+      <div className="sd-stack">
       {state.error && <Banner variant="critical" title={state.error} />}
       {state.screen === "onboarding" && (
         <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />
@@ -331,6 +327,8 @@ export default function App() {
           />
         </>
       )}
+      </div>
+      </div>
     </main>
   );
 }

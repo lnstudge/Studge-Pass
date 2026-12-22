@@ -1,48 +1,33 @@
 {
   "$name": "Studge Pass base tokens (theme-independent)",
   "brand": {
-    "teal": {
-      "$type": "color",
-      "50": { "$value": "#E6F4F3" },
-      "100": { "$value": "#C2E5E2" },
-      "200": { "$value": "#96CBC7" },
-      "300": { "$value": "#63ABA5" },
-      "400": { "$value": "#3D8B84" },
-      "500": { "$value": "#25706A" },
-      "600": { "$value": "#1A5D58" },
-      "700": { "$value": "#144B47" },
-      "800": { "$value": "#123B38" },
-      "900": { "$value": "#0F2E2C" }
-    },
-    "neutral": {
-      "$type": "color",
-      "0": { "$value": "#FCFBFA" },
-      "50": { "$value": "#F6F5F3" },
-      "100": { "$value": "#EDEBE8" },
-      "200": { "$value": "#DCD9D4" },
-      "300": { "$value": "#C4BFB8" },
-      "400": { "$value": "#A39C93" },
-      "500": { "$value": "#857E76" },
-      "600": { "$value": "#6B655D" },
-      "700": { "$value": "#54504A" },
-      "800": { "$value": "#3A3733" },
-      "900": { "$value": "#26241F" },
-      "950": { "$value": "#1B1917" }
-    }
-  },
-  "dataviz": {
     "$type": "color",
-    "teal": { "$value": "#2F7B74" },
-    "blue": { "$value": "#4E7FB8" },
-    "amber": { "$value": "#D9A441" },
-    "coral": { "$value": "#D96C5F" },
-    "green": { "$value": "#5FA37A" },
-    "slate": { "$value": "#8A94A6" }
+    "ink": { "$value": "#101112" },
+    "base": { "$value": "#141517" },
+    "panel": { "$value": "#202124" },
+    "lift": { "$value": "#2B2C30" },
+    "line": { "$value": "#35363A" },
+    "white": { "$value": "#FAFAF8" },
+    "ash": { "$value": "#ACADB7" },
+    "lime": { "$value": "#D0FA68" },
+    "green": { "$value": "#465D0F" },
+    "deep": { "$value": "#293222" },
+    "iris": { "$value": "#C2BAFF" },
+    "violet": { "$value": "#5846A0" },
+    "coral": { "$value": "#FF9888" },
+    "brick": { "$value": "#B53327" },
+    "paper": { "$value": "#F5F5F1" },
+    "slate": { "$value": "#60616B" },
+    "edge": { "$value": "#DEDFDB" },
+    "muted": { "$value": "#EAEAE6" },
+    "mint": { "$value": "#E5F3C9" },
+    "pure": { "$value": "#FFFFFF" }
   },
   "font": {
     "family": {
       "$type": "string",
-      "ui": { "$value": "Figtree" },
+      "ui": { "$value": "Geist" },
+      "mono": { "$value": "Geist Mono" },
       "devanagari": { "$value": "Noto Sans Devanagari" },
       "bengali": { "$value": "Noto Sans Bengali" },
       "tamil": { "$value": "Noto Sans Tamil" },
@@ -71,6 +56,11 @@
       "tight": { "$value": "1.2" },
       "normal": { "$value": "1.5" },
       "relaxed": { "$value": "1.6" }
+    },
+    "letterSpacing": {
+      "$type": "string",
+      "text": { "$value": "-0.018em" },
+      "tight": { "$value": "-0.045em" }
     }
   },
   "space": {
@@ -88,16 +78,17 @@
   },
   "radius": {
     "$type": "dimension",
-    "s": { "$value": "6px" },
-    "m": { "$value": "10px" },
-    "l": { "$value": "16px" },
+    "s": { "$value": "8px" },
+    "m": { "$value": "14px" },
+    "l": { "$value": "20px" },
+    "xl": { "$value": "26px" },
     "pill": { "$value": "999px" }
   },
   "elevation": {
     "$type": "shadow",
-    "sm": { "$value": { "color": "#1B1917", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px", "alpha": 0.08 } },
-    "md": { "$value": { "color": "#1B1917", "offsetX": "0px", "offsetY": "4px", "blur": "12px", "spread": "0px", "alpha": 0.12 } },
-    "lg": { "$value": { "color": "#1B1917", "offsetX": "0px", "offsetY": "12px", "blur": "32px", "spread": "0px", "alpha": 0.16 } }
+    "sm": { "$value": { "color": "#10111214", "offsetX": "0px", "offsetY": "1px", "blur": "2px", "spread": "0px" } },
+    "md": { "$value": { "color": "#1011121F", "offsetX": "0px", "offsetY": "4px", "blur": "12px", "spread": "0px" } },
+    "lg": { "$value": { "color": "#10111229", "offsetX": "0px", "offsetY": "12px", "blur": "32px", "spread": "0px" } }
   },
   "motion": {
     "duration": {

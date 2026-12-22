@@ -191,7 +191,7 @@ export const Domain: StoryObj = {
           <div>
             <strong>Vault health</strong>
             <p className="sd-muted" style={{ margin: "4px 0 0" }}>1 leaked password to fix.</p>
-            <ProgressBar segments={[{ value: 82, color: "var(--color-good)" }, { value: 18, color: "var(--color-border)" }]} />
+            <ProgressBar segments={[{ value: 82, color: "var(--color-good)" }, { value: 18, color: "var(--color-line)" }]} />
           </div>
         </div>
         <Menu
@@ -210,7 +210,9 @@ export const Domain: StoryObj = {
 
 export const VaultRows: StoryObj = {
   render: () => (
-    <div className="sd-stack" style={{ maxWidth: 560 }}>
+    <div className="sd-list" style={{ maxWidth: 560 }}>
+      <VaultListRow title="Northwind Mail" subtitle="asha@demo.example" feature trailing={<KeyRound size={16} className="sd-muted" />} />
+      <VaultListRow title="आयकर पोर्टल और बैंक खाता" subtitle="வங்கி கணக்கு" />
       <VaultListRow title="Demo Bank" subtitle="user@demo.example" selected trailing={<KeyRound size={16} className="sd-muted" />} />
       <VaultListRow title=" PAN card (できます)" subtitle="Aadhaar vault" trailing={<Badge tone="accent">Secure note</Badge>} />
       <VaultListRow title="GitHub" subtitle="lnstudge" />

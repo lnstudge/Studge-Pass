@@ -4,7 +4,8 @@ package com.studge.pass.design
 import androidx.compose.ui.unit.sp
 
 object StudgeType {
-    val fontFamilyUi = "Figtree"
+    val fontFamilyUi = "Geist"
+    val fontFamilyMono = "Geist Mono"
     val fontFamilyDevanagari = "Noto Sans Devanagari"
     val fontFamilyBengali = "Noto Sans Bengali"
     val fontFamilyTamil = "Noto Sans Tamil"
@@ -24,4 +25,6 @@ object StudgeType {
     val fontLineHeightTight = 1.2
     val fontLineHeightNormal = 1.5
     val fontLineHeightRelaxed = 1.6
+    val fontLetterSpacingText = "-0.018em"
+    val fontLetterSpacingTight = "-0.045em"
 }

@@ -44,7 +44,7 @@ export const SearchAndList: StoryObj = {
       </div>
       <div className="sd-stack">
         <Input aria-label="Search" placeholder="Search items…" defaultValue="bank" autoFocus />
-        <div className="sd-stack" role="list" aria-label="Vault">
+        <div className="sd-list" role="list" aria-label="Vault">
           {demoItems.slice(0, 1).map((item) => (
             <div key={item.id} role="listitem">
               <VaultListRow title={item.title} subtitle={item.sub} selected trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />} />
@@ -82,7 +82,7 @@ export const ItemDetailWithTotp: StoryObj = {
             <TotpCode secret={rfc6238TestSecret()} now={59_000} />
           </div>
           <Banner variant="info" title="Copied password — clipboard clears in 24s">
-            <ProgressBar segments={[{ value: 24, color: "var(--color-accent)" }, { value: 6, color: "var(--color-border)" }]} />
+            <ProgressBar segments={[{ value: 24, color: "var(--color-info)" }, { value: 6, color: "var(--color-line)" }]} />
           </Banner>
         </div>
       </Card>
@@ -172,7 +172,7 @@ export const Devices: StoryObj = {
             { id: "77bc…12", current: false, revoked: false, at: "2026-12-05T18:22:00Z" },
           ].map((d) => (
             <div key={d.id} className="sd-row" style={{ justifyContent: "space-between" }}>
-              <span style={{ fontFamily: "monospace", fontSize: 13 }}>{d.id}</span>
+              <span className="sd-mono">{d.id}</span>
               <span className="sd-row">
                 {d.current && <Badge tone="accent">This device</Badge>}
                 <span className="sd-muted">{d.at}</span>

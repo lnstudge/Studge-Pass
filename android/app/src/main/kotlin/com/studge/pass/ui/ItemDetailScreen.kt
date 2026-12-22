@@ -227,10 +227,11 @@ private fun TotpRow(code: String, remainingSeconds: Long, onCopy: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(modifier = Modifier.size(StudgeColors.space12), contentAlignment = Alignment.Center) {
+            val ringColor = MaterialTheme.colorScheme.primary
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val progress = (remainingSeconds.coerceIn(0L, 30L)) / 30f
                 drawArc(
-                    color = StudgeColors.brandTeal500,
+                    color = ringColor,
                     startAngle = -90f,
                     sweepAngle = 360f * progress,
                     useCenter = false,

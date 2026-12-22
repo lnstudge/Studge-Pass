@@ -58,8 +58,20 @@ const pairs: [string, string, string, number][] = [
   ["good badge label", "goodFg", "good", 4.5],
   ["warning badge label", "warningFg", "warning", 4.5],
   ["critical banner label", "criticalFg", "critical", 4.5],
-  ["critical text on bg", "critical", "bg", 4.5],
+  ["muted text on sunken", "fgMuted", "bgSunken", 4.5],
+  ["muted text on a selected row", "fgMuted", "accentSubtle", 4.5],
+  ["body text on a selected row", "fg", "accentSubtle", 7],
+  ["primary hover label", "accentFg", "accentHover", 4.5],
+  ["info label", "infoFg", "info", 4.5],
+  ...(["accentText", "info", "good", "warning", "critical"] as const).flatMap((fg): [string, string, string, number][] => [
+    [`${fg} as text`, fg, "bg", 4.5],
+    [`${fg} as text on raised`, fg, "bgRaised", 4.5],
+  ]),
+  ["avatar initials and selected outline", "accentText", "accentSubtle", 4.5],
   ["border is visible", "border", "bg", 3],
+  ["border is visible on raised", "border", "bgRaised", 3],
+  ["focus ring", "focusRing", "bg", 3],
+  ["focus ring on raised", "focusRing", "bgRaised", 3],
 ];
 
 describe.each([

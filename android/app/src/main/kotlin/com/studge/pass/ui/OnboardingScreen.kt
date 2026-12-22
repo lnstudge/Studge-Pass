@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -23,6 +22,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.vault.PasswordRules
 import com.studge.pass.vault.UiError
 
@@ -73,7 +73,7 @@ fun OnboardingScreen(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(StudgeColors.space4))
-        Button(
+        PrimaryButton(
             onClick = { onCreate(password, confirm) },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),

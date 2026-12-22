@@ -18,6 +18,7 @@ import {
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
 import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
+import { tokens } from "@studge/design/tokens";
 import {
   allowCredentialIds,
   b64urlEncode,
@@ -74,7 +75,7 @@ async function refreshBadge(): Promise<void> {
     const status = c.status() as { unlocked: boolean; item_count: number };
     if (pendingSave && status.unlocked) {
       await browser.action.setBadgeText({ text: "!" });
-      await browser.action.setBadgeBackgroundColor({ color: "#0f766e" });
+      await browser.action.setBadgeBackgroundColor({ color: tokens.color.accentText });
     } else {
       await browser.action.setBadgeText({ text: "" });
     }

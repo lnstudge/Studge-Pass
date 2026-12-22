@@ -298,7 +298,7 @@ function MainApp() {
               text="Add your first login from the desktop app or import an export."
             />
           ) : (
-            <div role="list" aria-label="Vault" className="sd-stack">
+            <div role="list" aria-label="Vault" className="sd-list">
               {visible.map((m) => (
                 <div key={m.id} role="listitem">
                   <VaultListRow
@@ -472,7 +472,7 @@ function ItemDetail({
           here (R-0804). Rendered as text, never as HTML. */}
       {totp && (
         <div className="sd-row" style={{ gap: 8 }} aria-live="polite">
-          <code style={{ fontSize: 20, letterSpacing: 4 }}>{totp.code}</code>
+          <code className="sd-totp-code">{totp.code}</code>
           <span className="sd-muted">{totp.remaining_seconds}s</span>
         </div>
       )}

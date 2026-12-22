@@ -3,8 +3,8 @@ import { tokens, darkColor } from "../src/index";
 
 describe("@studge/design tokens", () => {
   it("exposes the light palette and the separately-designed dark palette", () => {
-    expect(tokens.color.accent).toBe("#144B47");
-    expect(darkColor.accent).toBe("#63ABA5");
+    expect(tokens.color.accent).toBe("#D0FA68");
+    expect(darkColor.accent).toBe("#D0FA68");
     expect(tokens.color.bg).not.toBe(darkColor.bg);
   });
 
