@@ -17,6 +17,8 @@ minimumReleaseAgeExclude:
 overrides:
   glob: ^14.0.6
   minimatch: ^11.0.8
+  # Test-only types; use the patched parse5 that jsdom already uses (GHSA-wp8c-jm64-5g84).
+  "@types/jsdom>parse5": 8.1.1
 
 # esbuild is the only dependency allowed to run its install script (it
 # validates the platform binary that vite needs); everything else stays
