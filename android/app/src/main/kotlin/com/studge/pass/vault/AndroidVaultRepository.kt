@@ -49,6 +49,17 @@ class AndroidVaultRepository(
             } catch (e: FfiException) {
                 throw mapError(e)
             }
+            // core-ffi contract (init_unlock_crud_lock_roundtrip): init()
+            // creates the account but does NOT establish the session —
+            // unlock() does, and set_device_seed must follow before any op
+            // is committed. Without this the UI shows "unlocked" after
+            // onboarding while every vault operation throws Locked.
+            try {
+                created.`unlock`(password, init.secretKey)
+                created.`setDeviceSeed`(init.deviceSeed)
+            } catch (e: FfiException) {
+                throw mapError(e)
+            }
             client = created
             AccountSecrets(
                 accountId = init.accountId,
@@ -143,13 +154,39 @@ class AndroidVaultRepository(
         withContext(Dispatchers.IO) { ffi { requireClient().`revealField`(id, field) } }
 
     override suspend fun addItem(input: ItemInputData): ItemSummaryData =
-        withContext(Dispatchers.IO) { summaryData(ffi { requireClient().`addItem`(input.toFfi()) }) }
+        withContext(Dispatchers.IO) {
+            val client = requireClient()
+            val added = summaryData(ffi { client.`addItem`(input.toFfi()) })
+            persistStore(client)
+            added
+        }
 
     override suspend fun updateItem(id: String, input: ItemInputData): ItemSummaryData =
-        withContext(Dispatchers.IO) { summaryData(ffi { requireClient().`updateItem`(id, input.toFfi()) }) }
+        withContext(Dispatchers.IO) {
+            val client = requireClient()
+            val updated = summaryData(ffi { client.`updateItem`(id, input.toFfi()) })
+            persistStore(client)
+            updated
+        }
 
     override suspend fun deleteItem(id: String) =
-        withContext(Dispatchers.IO) { ffi { requireClient().`deleteItem`(id) } }
+        withContext(Dispatchers.IO) {
+            val client = requireClient()
+            ffi { client.`deleteItem`(id) }
+            persistStore(client)
+        }
+
+    /**
+     * Persist the store file after every mutation. The op log lives in the
+     * store; without this, adds/edits/deletes exist only in the in-memory
+     * session and are lost when the process dies (found by the 13b e2e
+     * test: the store's op log stayed empty after adding an item). If the
+     * write fails the in-memory op stays and a later successful mutation
+     * persists it — the user sees the Storage error either way.
+     */
+    private fun persistStore(client: VaultClient) {
+        storeFile.write(ffi { client.`exportStore`() })
+    }
 
     override suspend fun generatePassword(length: Int, symbols: Boolean): String =
         withContext(Dispatchers.IO) { ffi { requireClient().`generatePassword`(length.toUInt(), symbols) } }
