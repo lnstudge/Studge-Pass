@@ -1417,3 +1417,18 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Fonts:** Geist 1.800 and Geist Mono 1.701, SIL OFL 1.1, Latin subsets taken
   from the founder's Studge 2FA file. No new dependency and no runtime request.
 - **Status:** Approved by founder (2026-12-22).
+
+## D-0606 — English only for now, for an international audience
+
+- **Decision:** the apps ship in English only. The Hindi strings and the
+  bundled Noto fonts for Devanagari, Bengali, Tamil and Telugu are removed.
+  The i18n framework stays (i18next on desktop, Android string resources), so
+  a language can be added later.
+- **Replaces:** the "Noto families stay" part of D-0605, and the Hindi and
+  Indian-script goals in the Phase 6 and Phase 7 planning.
+- **Effects:** text in other scripts, for example an item name, now uses the
+  system font. A saved `"hi"` language setting falls back to English. The
+  language picker is hidden until there is a second language. The Aadhaar,
+  PAN, UPI and netbanking item types stay.
+- **Options considered:** keeping Hindi next to English; keeping only the fonts.
+- **Status:** Approved by founder (2026-12-22).

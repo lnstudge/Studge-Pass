@@ -1535,6 +1535,18 @@ through core-ffi (nothing reimplemented in Kotlin), local-only until #100.
   cannot load, so it stays on the system font); the `tools/preview` dashboard
   keeps its old palette; Android screenshots need an emulator run.
 
+## English only for now (2026-12-22, D-0606)
+
+- **What changed**: removed the Hindi strings (desktop, extension popup and
+  Android), the four bundled Noto fonts and their tokens. The language picker
+  is gone from desktop settings while English is the only language. README,
+  AGENTS, DESIGN and SPEC no longer promise Indian languages.
+- **Kept**: the i18n framework and every item type.
+- **How to try**: set `"language": "hi"` in a test `config.json` and start the
+  desktop app. It opens in English.
+- **Tests**: see the pull request for the results on this branch.
+- **Follow-ups**: none.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

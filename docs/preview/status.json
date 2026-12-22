@@ -74,14 +74,6 @@
     {
       "path": "screenshots/design-refresh/desktop-vault-760-en-dark.png",
       "caption": "Desktop vault, 760px, dark"
-    },
-    {
-      "path": "screenshots/design-refresh/desktop-vault-1080-hi-light.png",
-      "caption": "Desktop vault in Hindi, 1080px, light"
-    },
-    {
-      "path": "screenshots/design-refresh/desktop-vault-1080-hi-dark.png",
-      "caption": "Desktop vault in Hindi, 1080px, dark"
     }
   ],
   "try_it": [

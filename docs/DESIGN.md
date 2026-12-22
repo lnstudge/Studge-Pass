@@ -44,9 +44,7 @@ visual identity — nothing here is copied from any product's look and feel.
   generous whitespace, strong type hierarchy; import/export is a first-class
   guided flow, not an afterthought.
 - vs **Proton Pass**: a quiet charcoal and paper palette with one lime accent
-  (no purple gradients), real empty states that teach, and Indian-script
-  typography done properly (Noto Devanagari/Tamil/Telugu/Bengali bundled, so
-  Hindi and Tamil item names never break layout).
+  (no purple gradients), and real empty states that teach.
 - vs **Dashlane**: no dark-web-marketing wall; the security dashboard is one
   honest ring plus a short fix-list; the app starts instantly because it is
   a lean native shell.
@@ -55,7 +53,7 @@ visual identity — nothing here is copied from any product's look and feel.
 
 ## Brand personality
 
-Calm, confident, warm, trustworthy — Indian roots, global feel. Shares its look
+Calm, confident, warm, trustworthy, made for people everywhere. Shares its look
 with Studge 2FA (D-0605): charcoal and warm paper, one lime accent, flat rounded
 surfaces, Geist type and the monochrome S mark.
 Motion 150–300 ms ease-out, disabled under `prefers-reduced-motion`. Touch
@@ -75,10 +73,10 @@ targets >= 44 px. Light and dark themes designed separately, WCAG 2.2 AA
 - **One lime feature card per screen at most.** The vault list gives it to the
   first favourite.
 - **Flat surfaces.** Shadows only on menus, toasts and dialogs.
-- **Latin gets tighter tracking**; Hindi, Bengali, Tamil and Telugu get none.
+- **Text gets slightly tighter tracking.**
   Codes that people compare or retype by hand keep normal spacing.
 - **Geist and Geist Mono are bundled as Latin subsets.** Characters they lack,
-  such as the rupee sign, come from the bundled Noto families.
+  such as the rupee sign, come from the system font.
 
 ## Self-critique (Studge 2FA look)
 

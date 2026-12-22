@@ -76,7 +76,7 @@ The goal is the most beautiful, calm and trustworthy password manager available,
 - Motion of 150–250 ms ease-out that feels quick and calm, and that respects reduced-motion settings. Add small moments of delight: copy confirmation, unlock, the score ring filling.
 - Design empty, loading and error states with care. Use skeletons instead of spinners. Error messages say what happened and what to do next.
 - Design light and dark themes separately, not as inversions of each other. Meet WCAG 2.2 AA (aim for AAA on body text). Support full keyboard and screen-reader use. Touch targets are at least 44 px.
-- Indian scripts must render beautifully (pair the UI font with Noto Sans Devanagari and other Noto families). Layouts must not break with long Hindi or Tamil strings.
+- The app is for an international audience and ships in English only for now (D-0606). Keep the i18n framework, so languages can be added later. Layouts must not break with long strings.
 - Privacy in the UI: never fetch site favicons from third parties by default. Use locally generated monogram avatars.
 - Security UX: never trade safety for looks. No dark patterns. Warnings are calm, clear and specific.
 - Every UI phase ends with screenshots in docs/screenshots/ (light and dark, desktop and narrow widths) and a short self-critique against this design bar.
