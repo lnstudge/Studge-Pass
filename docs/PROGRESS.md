@@ -1499,6 +1499,52 @@ through core-ffi (nothing reimplemented in Kotlin), local-only until #100.
   `docs/screenshots/phase-13a-m2/` (light + dark, 6 screens) and refreshed
   M1 shots in `docs/screenshots/phase-13a/`.
 
+## Android session + persistence fixes (branch fix/android-session-persistence)
+
+Two M2 repository bugs found by the Phase 13b e2e, fixed on main first so
+13b can rebase onto them, plus crash-atomic store writes:
+
+1. **Onboarding never established the core-ffi session.** `init()` creates
+   the account but does not unlock; `createAccount` installed the client
+   without `unlock()` + `setDeviceSeed()`, so the UI showed "unlocked"
+   while every vault operation threw `Locked`. `createAccount` now
+   establishes the session per the core-ffi contract
+   (`init_unlock_crud_lock_roundtrip`).
+2. **Add/edit/delete never persisted the store file** — mutations lived
+   only in the in-memory session and were lost on process death. Every
+   mutation now re-exports and writes the store (`persistStore`).
+3. **Store writes are crash-atomic.** `StoreFile.write` used to delete the
+   old store before renaming: a crash in that window left no store at all,
+   and a failed rename after a successful delete destroyed the only
+   remaining copy. Now: temp file in the same directory → fsync → atomic
+   replace move, so a crash leaves either the previous or the new complete
+   store — never a partial or missing file. The containing directory is
+   also fsynced best-effort after the move (`android.system.Os` on Android;
+   no-op on the host JVM), so the rename itself survives power loss.
+- **Regression tests**: `VaultPersistenceRegressionTest` (emulator, real
+  FFI/Keystore/store file) — create-then-add-immediately; add/edit/delete
+  followed by rebuilding the repository from disk; and a leftover partial
+  temp from a simulated crash is never loaded as the vault and is cleaned
+  up by the next write; `StoreFileTest` (host JVM, runs in CI) —
+  atomic-write invariants (stale/partial temp never read, failed write
+  leaves the previous store byte-identical, no temp left behind). Red
+  check on unfixed main: both original emulator tests fail
+  (`VaultError.Locked` at the first add;
+  `expected:<[Beta Edited]> but was:<[]>` after the rebuild) and pass with
+  the fix; re-verified green after restoring the fix.
+- **Checks**: cargo fmt --check, cargo deny, pnpm -r lint/test + design
+  build, Android testDebugUnitTest (43 tests incl. 6 new StoreFileTest),
+  emulator connectedDebugAndroidTest for the regression class (3/3),
+  gitleaks clean on the branch range. cargo clippy/test --workspace run in
+  CI on this PR (ubuntu + windows); not run locally — the branch changes
+  no Rust file and a cold own target dir on this RAM-constrained shared
+  machine would take hours.
+- **Known gaps**: the emulator regression tests run locally only (CI's
+  android job runs unit tests; emulator CI is a Phase 13b follow-up). No
+  THREAT_MODEL row number taken for store crash-integrity, to avoid
+  colliding with the in-flight 13b docs — next free R-number after 13b
+  lands.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs
