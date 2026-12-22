@@ -13,6 +13,7 @@ import android.service.autofill.SaveRequest
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
 import com.studge.pass.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,49 +68,66 @@ class StudgeAutofillService : AutofillService() {
         callback: FillCallback,
     ) {
         scope.launch {
-            val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
-            val unlocked = bridge.isUnlocked()
-            val matches = if (unlocked && parsed.hasWebOrigin()) {
-                bridge.matchesForUrl(parsed.originUrl().orEmpty())
-            } else {
-                emptyList()
-            }
-            val decision = decideFill(
-                hasWebOrigin = parsed.hasWebOrigin(),
-                scheme = parsed.webScheme,
-                domain = parsed.webDomain,
-                isUnlocked = unlocked,
-                matches = matches,
-            )
-            when (decision) {
-                FillDecision.NoOrigin, FillDecision.NoMatches -> callback.onSuccess(null)
-                FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
-                is FillDecision.Fill -> callback.onSuccess(buildFillResponse(request, parsed, decision))
+            try {
+                val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
+                val unlocked = bridge.isUnlocked()
+                val matches = if (unlocked && parsed.hasWebOrigin()) {
+                    bridge.matchesForUrl(parsed.originUrl().orEmpty())
+                } else {
+                    emptyList()
+                }
+                val decision = decideFill(
+                    hasWebOrigin = parsed.hasWebOrigin(),
+                    scheme = parsed.webScheme,
+                    domain = parsed.webDomain,
+                    isUnlocked = unlocked,
+                    matches = matches,
+                )
+                when (decision) {
+                    FillDecision.NoOrigin, FillDecision.NoMatches -> callback.onSuccess(null)
+                    FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
+                    is FillDecision.Fill -> callback.onSuccess(buildFillResponse(request, parsed, decision))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fail closed: a vault error (e.g. the auto-lock landing
+                // mid-request) must never crash the filled app's session —
+                // fill nothing. Nothing secret is logged.
+                callback.onSuccess(null)
             }
         }
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
         scope.launch {
-            val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
-            val draft = parser.toSaveDraft(parsed)
-            when (val decision = decideSave(draft)) {
-                SaveDecision.NothingToSave -> callback.onSuccess()
-                is SaveDecision.Confirm -> {
-                    val id = SaveRequestRegistry.put(decision.draft)
-                    val intent = Intent(this@StudgeAutofillService, SaveConfirmActivity::class.java)
-                        .putExtra(SaveConfirmActivity.EXTRA_SAVE_ID, id)
-                    val pending = PendingIntent.getActivity(
-                        this@StudgeAutofillService,
-                        REQUEST_SAVE,
-                        intent,
-                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                    )
-                    // The system launches the confirmation UI from the
-                    // autofilled app's context; the activity performs the
-                    // save itself and returns RESULT_OK (API 28 contract).
-                    callback.onSuccess(pending.intentSender)
+            try {
+                val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
+                val draft = parser.toSaveDraft(parsed)
+                when (val decision = decideSave(draft)) {
+                    SaveDecision.NothingToSave -> callback.onSuccess()
+                    is SaveDecision.Confirm -> {
+                        val id = SaveRequestRegistry.put(decision.draft)
+                        val intent = Intent(this@StudgeAutofillService, SaveConfirmActivity::class.java)
+                            .putExtra(SaveConfirmActivity.EXTRA_SAVE_ID, id)
+                        val pending = PendingIntent.getActivity(
+                            this@StudgeAutofillService,
+                            REQUEST_SAVE,
+                            intent,
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                        )
+                        // The system launches the confirmation UI from the
+                        // autofilled app's context; the activity performs the
+                        // save itself and returns RESULT_OK (API 28 contract).
+                        callback.onSuccess(pending.intentSender)
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fail closed on any error (e.g. auto-lock mid-request):
+                // save nothing. Nothing secret is logged.
+                callback.onSuccess()
             }
         }
     }

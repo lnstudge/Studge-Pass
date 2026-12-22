@@ -97,10 +97,18 @@ class AutofillAuthActivity : FragmentActivity() {
         }
 
         // Once the vault is unlocked (here or already), build the real
-        // response and hand it to the framework, then close.
+        // response and hand it to the framework, then close. Fail closed if
+        // the vault locks (the auto-lock landing mid-flow) or any vault
+        // error occurs while building: RESULT_CANCELED, nothing filled —
+        // never a crash in the filled app's session.
         LaunchedEffect(unlocked) {
             if (unlocked) {
-                deliverResult(buildResponse())
+                val response = try {
+                    buildResponse()
+                } catch (_: Exception) {
+                    null
+                }
+                deliverResult(response)
             }
         }
 
