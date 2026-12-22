@@ -1,6 +1,8 @@
 package com.studge.pass.vault
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -17,17 +19,19 @@ import java.nio.file.StandardCopyOption
  *
  * Writes are crash-atomic: the new store is written to a temp file in the
  * same directory, fsynced, then moved over the old store with replace
- * semantics (rename(2) on Android's ext4/f2fs). A crash at any point leaves
- * either the previous complete store or the new complete store — never a
- * partial file and never a missing file. The previous implementation
- * deleted the old store before renaming, which opened a window where a
- * crash left no store at all, and a failed rename after a successful
- * delete destroyed the only remaining copy (the temp). Found while fixing
- * the M2 persistence bug (13a follow-up).
+ * semantics (rename(2) on Android's ext4/f2fs), and finally the containing
+ * directory is fsynced best-effort so the rename itself survives power
+ * loss. A crash at any point leaves either the previous complete store or
+ * the new complete store — never a partial file and never a missing file.
+ * The previous implementation deleted the old store before renaming, which
+ * opened a window where a crash left no store at all, and a failed rename
+ * after a successful delete destroyed the only remaining copy (the temp).
+ * Found while fixing the M2 persistence bug (13a follow-up).
  *
- * The directory fsync that would make the rename itself durable across
- * power loss is not portable through java.io; process death (the reported
- * data-loss class) does not need it. Recorded as a hardening follow-up.
+ * A temp file left behind by a crash is never read (the read path only
+ * ever opens the store file), is truncated and replaced by the next write,
+ * and lives in app-private storage excluded from backup — it can never be
+ * loaded as the vault.
  */
 class StoreFile internal constructor(private val directory: File) {
 
@@ -77,11 +81,41 @@ class StoreFile internal constructor(private val directory: File) {
                     throw e
                 }
             }
+            // 3. Best-effort: fsync the containing directory so the rename
+            //    itself is durable across power loss, not just the file
+            //    contents. Android (Linux) allows opening a directory
+            //    O_RDONLY and fsyncing it; java.io cannot do this portably.
+            syncParentDirectory()
         } catch (e: IOException) {
             // The previous store is still in place — the replace only swaps
             // at the final step — so dropping the temp cannot destroy data.
             temp.delete()
             throw VaultError.Storage("cannot write the vault store")
+        }
+    }
+
+    /**
+     * Best-effort fsync of the containing directory after the atomic move,
+     * so the directory entry itself survives power loss. Android (Linux)
+     * permits opening a directory O_RDONLY and fsyncing it. On the host JVM
+     * used for unit tests the android.system stubs throw, and some
+     * filesystems refuse directory fsync — both are fine: this is a
+     * durability hint on top of the atomic rename, never a reason to fail
+     * the write. Process death (the reported data-loss class) does not
+     * need it either.
+     */
+    private fun syncParentDirectory() {
+        try {
+            val fd = Os.open(directory.absolutePath, OsConstants.O_RDONLY, 0)
+            try {
+                Os.fsync(fd)
+            } finally {
+                Os.close(fd)
+            }
+        } catch (e: Exception) {
+            // Host-JVM stubs or a filesystem that refuses directory fsync.
+        } catch (e: LinkageError) {
+            // android.system.Os unavailable on this runtime.
         }
     }
 

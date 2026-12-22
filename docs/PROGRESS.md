@@ -1518,20 +1518,23 @@ Two M2 repository bugs found by the Phase 13b e2e, fixed on main first so
    and a failed rename after a successful delete destroyed the only
    remaining copy. Now: temp file in the same directory → fsync → atomic
    replace move, so a crash leaves either the previous or the new complete
-   store — never a partial or missing file. (Directory fsync for
-   power-loss durability of the rename itself: recorded follow-up.)
+   store — never a partial or missing file. The containing directory is
+   also fsynced best-effort after the move (`android.system.Os` on Android;
+   no-op on the host JVM), so the rename itself survives power loss.
 - **Regression tests**: `VaultPersistenceRegressionTest` (emulator, real
-  FFI/Keystore/store file) — create-then-add-immediately, and
-  add/edit/delete followed by rebuilding the repository from disk;
-  `StoreFileTest` (host JVM, runs in CI) — atomic-write invariants
-  (stale/partial temp never read, failed write leaves the previous store
-  byte-identical, no temp left behind). Red check on unfixed main: both
-  emulator tests fail (`VaultError.Locked` at the first add;
+  FFI/Keystore/store file) — create-then-add-immediately; add/edit/delete
+  followed by rebuilding the repository from disk; and a leftover partial
+  temp from a simulated crash is never loaded as the vault and is cleaned
+  up by the next write; `StoreFileTest` (host JVM, runs in CI) —
+  atomic-write invariants (stale/partial temp never read, failed write
+  leaves the previous store byte-identical, no temp left behind). Red
+  check on unfixed main: both original emulator tests fail
+  (`VaultError.Locked` at the first add;
   `expected:<[Beta Edited]> but was:<[]>` after the rebuild) and pass with
   the fix; re-verified green after restoring the fix.
 - **Checks**: cargo fmt --check, cargo deny, pnpm -r lint/test + design
   build, Android testDebugUnitTest (43 tests incl. 6 new StoreFileTest),
-  emulator connectedDebugAndroidTest for the regression class (2/2),
+  emulator connectedDebugAndroidTest for the regression class (3/3),
   gitleaks clean on the branch range. cargo clippy/test --workspace run in
   CI on this PR (ubuntu + windows); not run locally — the branch changes
   no Rust file and a cold own target dir on this RAM-constrained shared

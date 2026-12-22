@@ -13,12 +13,14 @@ import com.studge.pass.vault.StoreFile
 import kotlinx.coroutines.runBlocking
 import org.json.JSONTokener
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 /**
  * Regression tests for the two M2 repository bugs found by the 13b e2e and
@@ -125,5 +127,33 @@ class VaultPersistenceRegressionTest {
         val items = rebuilt.listItems()
         assertEquals(listOf("Beta Edited"), items.map { it.title })
         assertStoreFileParses()
+    }
+
+    @Test
+    fun leftoverTempFromACrashIsNeverLoadedAsTheVault() = runBlocking {
+        // A crash mid-write can leave a partial temp file next to the
+        // complete store. It must never be read as the vault, and the next
+        // write must clean it up.
+        val secrets = repo.createAccount(testPassword())
+        repo.persistAccount(secrets)
+        repo.addItem(loginInput("Real Item"))
+
+        val temp = File(context.filesDir, StoreFile.FILE_NAME + ".tmp")
+        temp.writeText("""{"partial":"truncated""") // simulated crash mid-write
+
+        val rebuilt = AndroidVaultRepository(context, gate)
+        rebuilt.unlock(testPassword())
+        assertEquals(
+            "the read path must never load the leftover temp as the vault",
+            listOf("Real Item"),
+            rebuilt.listItems().map { it.title },
+        )
+
+        rebuilt.addItem(loginInput("Second Item"))
+        assertFalse("the next write truncates and removes the stale temp", temp.exists())
+        assertEquals(
+            listOf("Real Item", "Second Item"),
+            rebuilt.listItems().map { it.title },
+        )
     }
 }
