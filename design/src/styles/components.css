@@ -85,7 +85,7 @@
 
 .sd-password-wrap { position: relative; display: flex; align-items: center; }
 .sd-password-wrap .sd-input { padding-right: 48px; font-family: var(--font-family-mono), ui-monospace, monospace; }
-.sd-password-wrap .sd-input::placeholder { font-family: var(--font-family-ui), var(--font-family-devanagari), system-ui, sans-serif; }
+.sd-password-wrap .sd-input::placeholder { font-family: var(--font-family-ui), system-ui, sans-serif; }
 .sd-password-toggle {
   position: absolute;
   right: 0;

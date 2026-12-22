@@ -27,11 +27,7 @@ export const tokens = {
     "family": {
       "$type": "string",
       "ui": "Geist",
-      "mono": "Geist Mono",
-      "devanagari": "Noto Sans Devanagari",
-      "bengali": "Noto Sans Bengali",
-      "tamil": "Noto Sans Tamil",
-      "telugu": "Noto Sans Telugu"
+      "mono": "Geist Mono"
     },
     "size": {
       "$type": "dimension",

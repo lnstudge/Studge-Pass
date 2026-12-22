@@ -212,9 +212,9 @@ export const VaultRows: StoryObj = {
   render: () => (
     <div className="sd-list" style={{ maxWidth: 560 }}>
       <VaultListRow title="Northwind Mail" subtitle="asha@demo.example" feature trailing={<KeyRound size={16} className="sd-muted" />} />
-      <VaultListRow title="आयकर पोर्टल और बैंक खाता" subtitle="வங்கி கணக்கு" />
+      <VaultListRow title="Tax portal" subtitle="asha@demo.example" />
       <VaultListRow title="Demo Bank" subtitle="user@demo.example" selected trailing={<KeyRound size={16} className="sd-muted" />} />
-      <VaultListRow title=" PAN card (できます)" subtitle="Aadhaar vault" trailing={<Badge tone="accent">Secure note</Badge>} />
+      <VaultListRow title="Passport" subtitle="Travel documents" trailing={<Badge tone="accent">Secure note</Badge>} />
       <VaultListRow title="GitHub" subtitle="lnstudge" />
       <VaultListRow title="Very long item title that must ellipsize instead of breaking the layout across two lines" subtitle="a very long subtitle as well" />
     </div>

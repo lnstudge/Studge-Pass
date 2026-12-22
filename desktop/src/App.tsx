@@ -6,7 +6,7 @@ import logoLightUrl from "@studge/design/brand/monochrome/logo-light.svg";
 import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users, LifeBuoy, Vault } from "lucide-react";
 import * as api from "./lib/api";
 import { filterItems, initialState, reducer } from "./lib/state";
-import { initI18n, setLanguage } from "./i18n";
+import { initI18n, resolveLanguage, setLanguage } from "./i18n";
 import { Onboarding } from "./screens/Onboarding";
 import { Unlock } from "./screens/Unlock";
 import { VaultList } from "./screens/VaultList";
@@ -173,7 +173,8 @@ export default function App() {
       await api.setSettings(s);
       dispatch({ type: "settings", settings: s });
       applyTheme(s.theme);
-      if (s.language !== i18n.language) setLanguage(s.language as "en" | "hi");
+      const language = resolveLanguage(s.language);
+      if (language !== i18n.language) setLanguage(language);
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }

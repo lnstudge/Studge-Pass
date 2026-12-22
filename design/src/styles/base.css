@@ -1,8 +1,8 @@
 /* Studge Pass base styles: bundled OFL fonts (no runtime font requests),
    reset, theme-agnostic body defaults. Tokens come from tokens.css. */
 
-/* Geist and Geist Mono are Latin subsets; other scripts and symbols (such as
-   the rupee sign) fall through to the Noto families below. */
+/* Geist and Geist Mono are Latin subsets; characters they lack (such as the
+   rupee sign) come from the system font. */
 @font-face {
   font-family: "Geist";
   src: url("../../fonts/Geist-Variable-Latin.woff2") format("woff2");
@@ -13,34 +13,6 @@
 @font-face {
   font-family: "Geist Mono";
   src: url("../../fonts/GeistMono-Variable-Latin.woff2") format("woff2");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Noto Sans Devanagari";
-  src: url("../../fonts/NotoSansDevanagari-Variable.ttf") format("truetype-variations");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Noto Sans Bengali";
-  src: url("../../fonts/NotoSansBengali-Variable.ttf") format("truetype-variations");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Noto Sans Tamil";
-  src: url("../../fonts/NotoSansTamil-Variable.ttf") format("truetype-variations");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Noto Sans Telugu";
-  src: url("../../fonts/NotoSansTelugu-Variable.ttf") format("truetype-variations");
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
@@ -60,9 +32,7 @@ html[data-theme="dark"] { color-scheme: dark; }
 
 body {
   margin: 0;
-  font-family: var(--font-family-ui), var(--font-family-devanagari),
-    var(--font-family-bengali), var(--font-family-tamil), var(--font-family-telugu),
-    system-ui, sans-serif;
+  font-family: var(--font-family-ui), system-ui, sans-serif;
   font-size: var(--font-size-md);
   line-height: var(--font-line-height-normal);
   letter-spacing: var(--font-letter-spacing-text);
@@ -77,21 +47,6 @@ h1, h2, h3 { font-weight: var(--font-weight-semibold); line-height: var(--font-l
 h1, h2 { letter-spacing: var(--font-letter-spacing-tight); }
 
 code, kbd, pre { font-family: var(--font-family-mono), ui-monospace, monospace; }
-
-/* Indian scripts get their own Noto family so long Hindi/Tamil strings render
-   beautifully and never fall back to tofu. */
-:lang(hi), :lang(mr), :lang(ne), :lang(sa) { font-family: var(--font-family-devanagari), var(--font-family-ui), sans-serif; }
-:lang(bn), :lang(as) { font-family: var(--font-family-bengali), var(--font-family-ui), sans-serif; }
-:lang(ta) { font-family: var(--font-family-tamil), var(--font-family-ui), sans-serif; }
-:lang(te) { font-family: var(--font-family-telugu), var(--font-family-ui), sans-serif; }
-
-/* The tighter tracking is for Latin only. Resetting the tokens also covers
-   components that set their own letter-spacing. */
-:lang(hi), :lang(mr), :lang(ne), :lang(sa), :lang(bn), :lang(as), :lang(ta), :lang(te) {
-  --font-letter-spacing-text: 0;
-  --font-letter-spacing-tight: 0;
-  letter-spacing: 0;
-}
 
 :focus-visible {
   outline: 2px solid var(--color-focus-ring);

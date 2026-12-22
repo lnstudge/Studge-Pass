@@ -27,11 +27,7 @@
     "family": {
       "$type": "string",
       "ui": { "$value": "Geist" },
-      "mono": { "$value": "Geist Mono" },
-      "devanagari": { "$value": "Noto Sans Devanagari" },
-      "bengali": { "$value": "Noto Sans Bengali" },
-      "tamil": { "$value": "Noto Sans Tamil" },
-      "telugu": { "$value": "Noto Sans Telugu" }
+      "mono": { "$value": "Geist Mono" }
     },
     "size": {
       "$type": "dimension",

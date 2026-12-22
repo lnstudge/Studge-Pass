@@ -28,10 +28,6 @@ object StudgeColors {
     val brandPure = Color(0xFFFFFFFF)
     val fontFamilyUi = "Geist"
     val fontFamilyMono = "Geist Mono"
-    val fontFamilyDevanagari = "Noto Sans Devanagari"
-    val fontFamilyBengali = "Noto Sans Bengali"
-    val fontFamilyTamil = "Noto Sans Tamil"
-    val fontFamilyTelugu = "Noto Sans Telugu"
     val fontSizeXs = 12.sp
     val fontSizeSm = 14.sp
     val fontSizeMd = 16.sp

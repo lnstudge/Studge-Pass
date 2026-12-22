@@ -188,7 +188,6 @@ export const Devices: StoryObj = {
 export const Settings: StoryObj = {
   render: () => {
     const [theme, setTheme] = useState("system");
-    const [lang, setLang] = useState("en");
     return (
       <Page>
         <Card style={{ maxWidth: 520 }}>
@@ -197,7 +196,6 @@ export const Settings: StoryObj = {
             <Field label="Auto-lock after (minutes)"><Input type="number" defaultValue="10" /></Field>
             <Field label="Clipboard clears after (seconds)"><Input type="number" defaultValue="30" /></Field>
             <SelectField label="Theme" value={theme} onValueChange={setTheme} options={[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]} />
-            <SelectField label="Language" value={lang} onValueChange={setLang} options={[{ value: "en", label: "English" }, { value: "hi", label: "हिन्दी" }]} />
             <div><Button variant="primary">Save</Button></div>
           </div>
         </Card>

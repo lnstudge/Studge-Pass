@@ -91,7 +91,6 @@
     "autoLock": "Auto-lock after (minutes)",
     "clipboard": "Clipboard clears after (seconds)",
     "theme": "Theme",
-    "language": "Language",
     "themes": {
       "system": "System",
       "light": "Light",
