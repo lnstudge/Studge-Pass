@@ -1547,6 +1547,16 @@ through core-ffi (nothing reimplemented in Kotlin), local-only until #100.
 - **Tests**: see the pull request for the results on this branch.
 - **Follow-ups**: none.
 
+## Proposal: sign-in, unlock and backup options (2026-12-22, D-0607)
+
+- **What changed:** a design proposal for the options the founder asked for,
+  with risks, tests to write, a build order and four choices to make. Documents
+  only. No app code, SPEC or threat model change.
+- **How to read it:** `docs/proposals/sign-in-and-backup-options.md`. The
+  matching screens are in the Figma file "Studge Pass mockup".
+- **Test results:** none needed, documents only.
+- **Open questions:** section 10 of the proposal.
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

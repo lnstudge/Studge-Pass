@@ -1432,3 +1432,13 @@ with the approved SPEC; the founder approves them by merging PR #47.
   PAN, UPI and netbanking item types stay.
 - **Options considered:** keeping Hindi next to English; keeping only the fonts.
 - **Status:** Approved by founder (2026-12-22).
+
+## D-0607 — More ways to sign in, unlock and back up
+
+- **Decision:** Studge Pass will offer a PIN, passkeys, security keys, Google,
+  Apple and email sign-in, cloud drives, WebDAV, USB, automatic backup and
+  backup history. The master password and Secret Key stay the root of all keys.
+- **Design:** `docs/proposals/sign-in-and-backup-options.md`. SPEC.md and
+  THREAT_MODEL.md change only when each part is approved, before its code.
+- **Options considered:** leaving out account sign-in and the PIN.
+- **Status:** Options requested by founder (2026-12-22). Design details Proposed.
