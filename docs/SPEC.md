@@ -1580,11 +1580,38 @@ changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
 
 - An `AutofillService` provides fill and save; inline suggestions on
   Android 11+ (API 30), the classic dataset UI on API 28–29.
-- The origin always comes from the framework's `FillRequest` structure, never
-  from app-provided data; matching uses the same public-suffix matcher and
-  bundled sites dataset as the browser extension (D-1002).
+- Scope (founder-approved 13b): browser/WebView fills by web origin only.
+  Native-app (package-name) filling is deferred to issue #104 (app↔domain
+  association / Digital Asset Links design); TOTP fill to issue #105.
+- The origin always comes from the framework's `FillRequest` structure —
+  the web scheme (`ViewNode.getWebScheme`, API 28+) and web domain
+  (`getWebDomain`) reported by the browser/WebView, never from app- or
+  page-provided data. Both must be present and the scheme must be
+  `http`/`https`; otherwise the service fails closed and offers nothing
+  (compat-mode browsers included).
+- The origin is reconstructed as `scheme://domain/` and matched in Rust
+  core through the same public-suffix matcher as the browser extension
+  (D-0801), scheme-bound so an `https://` entry never fills on an
+  `http://` page. No matching logic lives in Kotlin.
+- A locked vault answers with one dataset carrying an authentication
+  intent plus a placeholder field value (AOSP requires at least one field
+  per dataset; the placeholder is never applied); no secrets appear in
+  any dataset before unlock. The auth UI (`AutofillAuthActivity`) is not
+  exported — only the service's immutable `PendingIntent` can launch it,
+  so no other app can start it with forged extras and harvest the
+  returned response. On unlock it returns the real `FillResponse` in
+  `AutofillManager.EXTRA_AUTHENTICATION_RESULT`; the framework replaces
+  the original response and re-shows the picker (AOSP never re-issues
+  `onFillRequest` after an auth activity — verified against
+  `Session.setAuthenticationResultLocked`). On any failure it returns
+  `RESULT_CANCELED` and nothing is filled.
+- Save requests offer an explicit confirmation activity (`FLAG_SECURE`)
+  which unlocks first when needed; nothing is saved without the user's
+  tap. Save drafts hand off in-process (bounded, expiring, single-use),
+  never in Intent extras or persisted storage.
 - No exported components except the autofill and credential provider
-  services, each guarded by its system signature permission.
+  services, each guarded by its system signature permission
+  (`BIND_AUTOFILL_SERVICE`).
 
 ### 12.4 Passkeys (sub-phase 13c)
 

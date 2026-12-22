@@ -1,8 +1,6 @@
 package com.studge.pass.autofill
 
-import com.studge.pass.core.FieldEntry
 import com.studge.pass.core.FfiException
-import com.studge.pass.core.ItemInput
 import com.studge.pass.vault.SharedVaultSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,9 +11,11 @@ import kotlinx.coroutines.withContext
  * own; when the session is absent every method fails closed (empty/null).
  *
  * All crypto and matching stay in Rust core through core-ffi: this bridge
- * only calls `matchesForUrl` (PSL-aware, scheme-bound), `revealField` and
- * `addItem`. FFI work runs on the IO dispatcher. Errors map to fail-closed
- * results; no secret material is logged anywhere.
+ * only calls `matchesForUrl` (PSL-aware, scheme-bound) and `revealField`.
+ * FFI work runs on the IO dispatcher. Errors map to fail-closed
+ * results; no secret material is logged anywhere. Saving goes through
+ * [com.studge.pass.vault.AndroidVaultRepository] instead — it persists the
+ * store file after every mutation, which this bridge must not bypass.
  */
 class AutofillVaultBridge {
 
@@ -47,30 +47,6 @@ class AutofillVaultBridge {
                 client.`revealField`(itemId, FIELD_PASSWORD)
             } catch (_: FfiException) {
                 null
-            }
-        }
-
-    /** Save a new login item; false when locked or on any error. */
-    suspend fun addLogin(draft: SaveDraft): Boolean =
-        withContext(Dispatchers.IO) {
-            val client = SharedVaultSession.current() ?: return@withContext false
-            val fields = buildList {
-                add(FieldEntry("title", draft.title))
-                add(FieldEntry(FIELD_USERNAME, draft.username))
-                add(FieldEntry(FIELD_PASSWORD, draft.password))
-            }
-            val input = ItemInput(
-                kind = LOGIN_KIND,
-                fields = fields,
-                urls = listOfNotNull(draft.originUrl),
-                tags = emptyList(),
-                favourite = false,
-            )
-            try {
-                client.`addItem`(input)
-                true
-            } catch (_: FfiException) {
-                false
             }
         }
 }

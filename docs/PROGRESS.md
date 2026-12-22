@@ -1544,6 +1544,94 @@ Two M2 repository bugs found by the Phase 13b e2e, fixed on main first so
   THREAT_MODEL row number taken for store crash-integrity, to avoid
   colliding with the in-flight 13b docs — next free R-number after 13b
   lands.
+## Phase 13b — Android autofill, browser web-origin fill (branch phase-13b-android-autofill)
+
+Founder-approved scope (D-1314): browser/WebView forms filled by web origin
+only, fail closed when no framework origin exists; native-app package filling
+deferred to #104, TOTP fill to #105, relay sync to #100.
+
+- **Autofill service** (`StudgeAutofillService`, exported, guarded by
+  `BIND_AUTOFILL_SERVICE`): origin reconstructed only from framework
+  structure data (web scheme + domain), matched in Rust core
+  (`matches_for_url`, PSL-aware, scheme-bound) through `AutofillVaultBridge`;
+  no matching logic in Kotlin. One dataset per matched login (max 5), classic
+  picker on API 28–29, inline suggestions on API 30+ keyboards
+  (`androidx.autofill:autofill:1.1.0` pinned, UiVersions v1 slices against
+  the IME's own `InlinePresentationSpec`).
+- **One shared session** (`SharedVaultSession`, D-1315): the UI repository
+  and the service share exactly one decrypted session; every lock path drops
+  it for both; the service never unlocks on its own.
+- **Locked-vault auth flow — AOSP contract corrected during e2e**
+  (D-1315 amended): AOSP never re-issues `onFillRequest` after an auth
+  activity (verified against `Session.setAuthenticationResultLocked` and
+  `AutofillManager.onAuthenticationResult`). The locked answer is one dataset
+  carrying an authentication intent plus a placeholder field value (AOSP
+  requires ≥1 field per dataset; the placeholder is never applied — the
+  framework discards the original dataset on any auth result). The auth UI
+  is `AutofillAuthActivity`, **not exported** — only the service's immutable
+  `PendingIntent` can launch it, so no app can start it with forged extras
+  and harvest the returned response (the first design used MainActivity's
+  auth mode, which was exported and therefore exploitable; removed). On
+  unlock it returns the real `FillResponse` in
+  `AutofillManager.EXTRA_AUTHENTICATION_RESULT`; the framework replaces the
+  response and re-shows the picker. On any failure: `RESULT_CANCELED`,
+  nothing filled. Dataset building is shared
+  (`AutofillResponseFactory`) so the post-auth response is identical to the
+  service's.
+- **Save flow**: `SaveInfo` on every fill response (without it the system
+  never calls `onSaveRequest` — found by e2e); system save dialog →
+  `SaveConfirmActivity` (not exported, FLAG_SECURE, unlocks first when
+  needed) via an in-process bounded/expiring/single-use registry
+  (`SaveRequestRegistry`); nothing saved without an explicit tap.
+- **Bugs found by the 13b e2e** (the first two were in M2-merged code and
+  are fixed on main first via #107 — this branch keeps main's versions):
+  1. `createAccount` never unlocked the session (init → unlock →
+     setDeviceSeed is the core-ffi contract) — the UI showed "unlocked"
+     while every vault op threw `Locked`.
+  2. add/update/delete never persisted the store file — data loss on
+     process death; fixed on main with `persistStore` after every mutation.
+  3. Chromium reports the hint `current-password`, not `password` —
+     hint matching made case-insensitive substring.
+  4. Missing `SaveInfo` (above).
+  5. The auth-flow contract redesign (above).
+- **Debug-only test hooks** (D-1315(4), mirrors D-1309): `src/debug`
+  `TestBrowserActivity` (non-exported WebView host) + debug-only INTERNET
+  permission and cleartext opt-in so the e2e page has a real http origin.
+  **Release manifest verified** (merged manifest inspected): no INTERNET,
+  no cleartext, no TestBrowserActivity; `SaveConfirmActivity` and
+  `AutofillAuthActivity` exported=false.
+- **Tests**: Kotlin unit — `FillDecisionTest` 13 (every decideFill/
+  decideSave branch + `fillableMatches` + `isAllowedOriginUrl`), 50 unit
+  tests total, 0 failures. Instrumented e2e `AutofillFlowsSmokeTest`
+  (single end-to-end test, 5 phases: wiring → onboarding+add → web fill →
+  save via system dialog + confirmation → locked auth → unlock → fill).
+  **Status at commit time**: phases 0–4 verified green repeatedly on the
+  API 34 emulator; phase 5 verified up to the framework contract —
+  locked vault → auth dataset → dataset click launches
+  `AutofillAuthActivity` via its authentication intent (AOSP START log +
+  activity onCreate captured), and window-scoped accessibility setText
+  lands in the Compose unlock form (onValueChange captured). The final
+  UI click-through (button tap → unlock → post-auth fill) could not be
+  completed reliably on the build machine: host RAM pressure (~1–2 GB
+  free with another agent session compiling) froze WebView/IME processes
+  mid-run and made touch/a11y input simulation into the auth activity
+  flaky (a11y bounds lag the real layout during IME relayouts). The
+  test retains the window-scoped lookup, IME-hide and settle fixes that
+  made each step individually reproducible; the remaining flake is
+  environmental, not a known app defect. Re-run on a free machine:
+  `gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.studge.pass.AutofillFlowsSmokeTest`.
+- **Release size**: no Rust changes in 13b, so the cdylib is identical to
+  M2's; committed-config universal release APK 44.6 MiB unsigned (no R8/
+  strip/splits in the committed config — same class as M2's pre-minification
+  measurement); M2's per-ABI R8+strip+split numbers (arm64 9.55 MiB, armv7
+  7.91 MiB, x86_64 9.94 MiB, all ≤ SPEC §12.6's 20 MB) still apply to the
+  native side; 13b adds dex only (androidx.autofill + autofill UI).
+- **Known gaps / follow-ups**: native-app filling (#104), TOTP fill (#105),
+  sync + HIBP (#100), inline suggestions verified on the classic picker path
+  only (no inline-capable IME on the test emulator), the phase-5 e2e
+  click-through and the phase-13b screenshots pending (see Tests above).
+- **How to try**: `docs/android-setup.md` §5; enable Studge Pass in
+  Settings → Autofill service, open a browser login form, tap a field.
 
 ## Pre-release checklist (founder, private keys — never in the repo)
 

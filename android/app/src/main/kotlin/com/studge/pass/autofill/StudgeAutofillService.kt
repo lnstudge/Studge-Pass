@@ -2,24 +2,16 @@ package com.studge.pass.autofill
 
 import android.app.PendingIntent
 import android.content.Intent
-import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
-import android.service.autofill.InlinePresentation
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
 import android.view.autofill.AutofillValue
-import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.RemoteViews
-import android.widget.inline.InlinePresentationSpec
-import androidx.annotation.RequiresApi
-import androidx.autofill.inline.UiVersions
-import androidx.autofill.inline.v1.InlineSuggestionUi
-import com.studge.pass.MainActivity
 import com.studge.pass.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,9 +29,14 @@ import kotlinx.coroutines.launch
  *   web domain); no origin → no fill, fail closed (R-1301).
  * - Matching runs in Rust core (`matches_for_url`, PSL-aware and
  *   scheme-bound) via [AutofillVaultBridge]; no matching logic in Kotlin.
- * - Locked vault → a dataset carrying only an authentication intent; the
- *   system re-issues the fill request after a successful unlock. No
- *   secrets in datasets before unlock.
+ * - Locked vault → one dataset carrying an authentication intent plus a
+ *   placeholder field value (AOSP requires at least one field per
+ *   dataset; the placeholder is never applied — on any auth result the
+ *   framework discards this dataset). [AutofillAuthActivity] unlocks and
+ *   returns the real FillResponse in
+ *   AutofillManager.EXTRA_AUTHENTICATION_RESULT; the framework replaces
+ *   the response (it never re-issues onFillRequest). No secrets in
+ *   datasets before unlock.
  * - Inline suggestions on API 30+ keyboards (androidx.autofill
  *   `InlineSuggestionUi` v1 slices attached to each dataset); classic
  *   dataset picker everywhere, and the only UI on API 28–29.
@@ -77,15 +74,16 @@ class StudgeAutofillService : AutofillService() {
             } else {
                 emptyList()
             }
-            when (val decision = decideFill(
+            val decision = decideFill(
                 hasWebOrigin = parsed.hasWebOrigin(),
                 scheme = parsed.webScheme,
                 domain = parsed.webDomain,
                 isUnlocked = unlocked,
                 matches = matches,
-            )) {
+            )
+            when (decision) {
                 FillDecision.NoOrigin, FillDecision.NoMatches -> callback.onSuccess(null)
-                FillDecision.AuthRequired -> callback.onSuccess(authResponse(request))
+                FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
                 is FillDecision.Fill -> callback.onSuccess(buildFillResponse(request, parsed, decision))
             }
         }
@@ -94,7 +92,8 @@ class StudgeAutofillService : AutofillService() {
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
         scope.launch {
             val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
-            when (val decision = decideSave(parser.toSaveDraft(parsed))) {
+            val draft = parser.toSaveDraft(parsed)
+            when (val decision = decideSave(draft)) {
                 SaveDecision.NothingToSave -> callback.onSuccess()
                 is SaveDecision.Confirm -> {
                     val id = SaveRequestRegistry.put(decision.draft)
@@ -116,15 +115,41 @@ class StudgeAutofillService : AutofillService() {
     }
 
     /**
-     * Locked-vault answer: one dataset that carries only an authentication
+     * Locked-vault answer: one dataset that carries an authentication
      * intent ([Dataset.Builder.setAuthentication], API 26 — works on every
-     * supported API level). The user taps the "Unlock" row, the system
-     * launches MainActivity in auth mode, and on RESULT_OK re-issues the
-     * fill request, which is then answered with real datasets.
+     * supported API level) plus a placeholder field value.
+     *
+     * AOSP requires every dataset to carry at least one field value
+     * (`Dataset.Builder.build` throws otherwise). The placeholder is an
+     * empty string on a real form field and is never applied: on any auth
+     * result the framework either replaces the whole response with the
+     * FillResponse [AutofillAuthActivity] returns in
+     * AutofillManager.EXTRA_AUTHENTICATION_RESULT, auto-fills only the
+     * Dataset from that extra, or does nothing on cancel (verified against
+     * AOSP `Session.setAuthenticationResultLocked`).
+     *
+     * The auth activity is not exported, so only this immutable
+     * PendingIntent can launch it; the origin, field ids and inline spec
+     * travel as extras and are re-validated there before any matching.
      */
-    private fun authResponse(request: FillRequest): FillResponse {
-        val intent = Intent(this, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_AUTOFILL_AUTH, true)
+    private fun authResponse(request: FillRequest, parsed: ParsedStructure): FillResponse? {
+        val origin = parsed.originUrl() ?: return null
+        val usernameId = parsed.usernameFieldId
+        val passwordId = parsed.passwordFieldId
+        val fieldId = usernameId ?: passwordId ?: return null
+        val intent = Intent(this, AutofillAuthActivity::class.java)
+            .putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, origin)
+        if (usernameId != null) {
+            intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, usernameId)
+        }
+        if (passwordId != null) {
+            intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, passwordId)
+        }
+        val inline = AutofillResponseFactory.inlineConfigOrNull(request)
+        if (inline != null) {
+            intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_INLINE_SPEC, inline.spec)
+            intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_INLINE_MAX, inline.maxCount)
+        }
         val pending = PendingIntent.getActivity(
             this,
             REQUEST_AUTH,
@@ -135,10 +160,12 @@ class StudgeAutofillService : AutofillService() {
         val presentation = RemoteViews(packageName, R.layout.autofill_dataset_item)
             .apply { setTextViewText(R.id.autofill_dataset_text, label) }
         val datasetBuilder = Dataset.Builder(presentation)
+            .setValue(fieldId, AutofillValue.forText(""))
             .setAuthentication(pending.intentSender)
-        val inline = inlineSpecOrNull(request)
         if (inline != null) {
-            datasetBuilder.setInlinePresentation(inlinePresentation(label, inline.spec))
+            datasetBuilder.setInlinePresentation(
+                AutofillResponseFactory.inlinePresentation(this, label, inline.spec),
+            )
         }
         return FillResponse.Builder()
             .addDataset(datasetBuilder.build())
@@ -146,8 +173,8 @@ class StudgeAutofillService : AutofillService() {
     }
 
     /**
-     * One dataset per matched login item. Passwords cross the FFI only
-     * here, only while unlocked, only for the framework origin's matches.
+     * One dataset per matched login item, built by the shared factory so
+     * the auth activity returns the identical shape after an unlock.
      * Returns null when no field ids or no reveal succeeded (fail closed).
      */
     private suspend fun buildFillResponse(
@@ -157,74 +184,18 @@ class StudgeAutofillService : AutofillService() {
     ): FillResponse? {
         val usernameId = parsed.usernameFieldId ?: return null
         val passwordId = parsed.passwordFieldId ?: return null
-        val inline = inlineSpecOrNull(request)
-        val response = FillResponse.Builder()
-        var added = 0
-        for (match in decision.matches) {
-            val password = bridge.revealPassword(match.itemId) ?: continue
-            val label = getString(R.string.autofill_dataset_label, match.title, match.username)
-            val presentation = RemoteViews(packageName, R.layout.autofill_dataset_item)
-                .apply { setTextViewText(R.id.autofill_dataset_text, label) }
-            val datasetBuilder = Dataset.Builder(presentation)
-                .setValue(usernameId, AutofillValue.forText(match.username))
-                .setValue(passwordId, AutofillValue.forText(password))
-            if (inline != null && added < inline.maxCount) {
-                datasetBuilder.setInlinePresentation(inlinePresentation(label, inline.spec))
-            }
-            response.addDataset(datasetBuilder.build())
-            added++
-        }
-        return if (added == 0) null else response.build()
+        return AutofillResponseFactory.buildFillResponse(
+            context = this,
+            bridge = bridge,
+            matches = decision.matches,
+            usernameId = usernameId,
+            passwordId = passwordId,
+            inline = AutofillResponseFactory.inlineConfigOrNull(request),
+        )
     }
-
-    /** The IME's inline presentation spec, when it supports UiVersions v1. */
-    private data class InlineSpec(val spec: InlinePresentationSpec, val maxCount: Int)
-
-    private fun inlineSpecOrNull(request: FillRequest): InlineSpec? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            inlineSpecApi30(request)
-        } else {
-            null
-        }
-
-    @RequiresApi(Build.VERSION_CODES.R)
-    private fun inlineSpecApi30(request: FillRequest): InlineSpec? {
-        val inlineRequest = request.inlineSuggestionsRequest ?: return null
-        val specs = inlineRequest.inlinePresentationSpecs
-        if (specs.isEmpty()) return null
-        val spec = specs.firstOrNull { candidate ->
-            UiVersions.getVersions(candidate.style).contains(UiVersions.INLINE_UI_VERSION_1)
-        } ?: return null
-        val requested = inlineRequest.maxSuggestionCount
-        val maxCount = if (requested == InlineSuggestionsRequest.SUGGESTION_COUNT_UNLIMITED || requested <= 0) {
-            Int.MAX_VALUE
-        } else {
-            requested
-        }
-        return InlineSpec(spec, maxCount)
-    }
-
-    /** One inline suggestion slice for a dataset row (title — username). */
-    @RequiresApi(Build.VERSION_CODES.R)
-    private fun inlinePresentation(label: String, spec: InlinePresentationSpec): InlinePresentation {
-        val content = InlineSuggestionUi.newContentBuilder(attributionIntent())
-            .setTitle(label)
-            .setContentDescription(label)
-            .build()
-        return InlinePresentation(content.slice, spec, false)
-    }
-
-    /** Long-press attribution on an inline suggestion opens the app. */
-    private fun attributionIntent(): PendingIntent = PendingIntent.getActivity(
-        this,
-        REQUEST_ATTRIBUTION,
-        Intent(this, MainActivity::class.java),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-    )
 
     private companion object {
         const val REQUEST_AUTH = 1001
         const val REQUEST_SAVE = 1002
-        const val REQUEST_ATTRIBUTION = 1003
     }
 }

@@ -54,7 +54,7 @@
                 android:resource="@xml/autofill_service" />
         </service>
 
-        <!--
+        ><!--
           Save-confirmation UI (13b). Not exported: only the system launches
           it, via the PendingIntent the service hands to SaveCallback. The
           window sets FLAG_SECURE in code like MainActivity (R-1303).
@@ -64,6 +64,20 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:theme="@style/Theme.StudgePass.SaveDialog" />
+
+        <!--
+          Unlock-to-fill auth UI (13b). Not exported: only the system
+          launches it, via the immutable PendingIntent the service attaches
+          to the locked-vault dataset, so no other app can start it with
+          forged extras. On success it returns the real FillResponse in
+          AutofillManager.EXTRA_AUTHENTICATION_RESULT (AOSP auth contract,
+          D-1314). FLAG_SECURE is set in code like MainActivity (R-1303).
+        -->
+        <activity
+            android:name=".autofill.AutofillAuthActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.StudgePass" />
     </application>
 
 </manifest>

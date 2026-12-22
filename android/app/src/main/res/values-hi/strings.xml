@@ -140,6 +140,8 @@
     <string name="autofill_service_label">Studge Pass ऑटोफिल</string>
     <string name="autofill_dataset_label">%1$s — %2$s</string>
     <string name="autofill_unlock_action">फिल करने के लिए Studge Pass अनलॉक करें</string>
+    <string name="unlock_to_fill_title">फिल करने के लिए अनलॉक करें</string>
+    <string name="unlock_to_fill_body">आपका वॉल्ट लॉक है। यह लॉगिन फिल करने के लिए इसे अनलॉक करें।</string>
     <string name="unlock_to_save_title">सेव करने के लिए अनलॉक करें</string>
     <string name="unlock_to_save_body">आपका वॉल्ट लॉक है। यह लॉगिन सेव करने के लिए इसे अनलॉक करें।</string>
     <string name="save_login_title">यह लॉगिन सेव करें?</string>

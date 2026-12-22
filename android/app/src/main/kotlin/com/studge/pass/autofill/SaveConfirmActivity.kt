@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -23,18 +22,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.studge.pass.BuildConfig
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
 import com.studge.pass.ui.BiometricGate
 import com.studge.pass.ui.theme.StudgeTheme
 import com.studge.pass.vault.AndroidVaultRepository
+import com.studge.pass.vault.FieldEntryData
+import com.studge.pass.vault.ItemInputData
 import com.studge.pass.vault.SharedVaultSession
 import com.studge.pass.vault.VaultError
 import kotlinx.coroutines.launch
@@ -74,7 +73,6 @@ class SaveConfirmActivity : FragmentActivity() {
     @Composable
     private fun SaveConfirmRoot(saveId: Long) {
         val scope = rememberCoroutineScope()
-        val bridge = remember { AutofillVaultBridge() }
         val repository = remember {
             AndroidVaultRepository(
                 context = applicationContext,
@@ -106,7 +104,9 @@ class SaveConfirmActivity : FragmentActivity() {
         if (current == null) return
 
         if (!unlocked) {
-            UnlockToSaveForm(
+            UnlockForm(
+                title = stringResource(R.string.unlock_to_save_title),
+                body = stringResource(R.string.unlock_to_save_body),
                 busy = busy,
                 error = error,
                 onUnlock = { password ->
@@ -134,7 +134,26 @@ class SaveConfirmActivity : FragmentActivity() {
                     scope.launch {
                         busy = true
                         error = null
-                        val ok = bridge.addLogin(current)
+                        // Save through the repository, not the bridge: the
+                        // repository persists the store file after every
+                        // mutation, so the saved login survives process
+                        // death (the bridge writes only the in-memory
+                        // session — found in the 13b self-review).
+                        val ok = runCatching {
+                            repository.addItem(
+                                ItemInputData(
+                                    kind = LOGIN_KIND,
+                                    fields = listOf(
+                                        FieldEntryData("title", current.title),
+                                        FieldEntryData(FIELD_USERNAME, current.username),
+                                        FieldEntryData(FIELD_PASSWORD, current.password),
+                                    ),
+                                    urls = listOfNotNull(current.originUrl),
+                                    tags = emptyList(),
+                                    favourite = false,
+                                ),
+                            )
+                        }.isSuccess
                         busy = false
                         if (ok) {
                             SaveRequestRegistry.take(saveId)
@@ -147,61 +166,6 @@ class SaveConfirmActivity : FragmentActivity() {
                 },
                 onCancel = { discard() },
             )
-        }
-    }
-}
-
-@Composable
-private fun UnlockToSaveForm(
-    busy: Boolean,
-    error: String?,
-    onUnlock: (String) -> Unit,
-    onCancel: () -> Unit,
-) {
-    var password by rememberSaveable { mutableStateOf("") }
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(StudgeColors.space6),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            text = stringResource(R.string.unlock_to_save_title),
-            style = MaterialTheme.typography.headlineSmall,
-        )
-        Spacer(Modifier.height(StudgeColors.space3))
-        Text(
-            text = stringResource(R.string.unlock_to_save_body),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(StudgeColors.space6))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text(stringResource(R.string.master_password)) },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        if (error != null) {
-            Spacer(Modifier.height(StudgeColors.space3))
-            Text(
-                text = error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        Spacer(Modifier.height(StudgeColors.space6))
-        Button(
-            onClick = { onUnlock(password) },
-            enabled = !busy && password.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(stringResource(R.string.unlock))
-        }
-        Spacer(Modifier.height(StudgeColors.space3))
-        OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.cancel))
         }
     }
 }

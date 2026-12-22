@@ -66,7 +66,7 @@ fun decideFill(
         return FillDecision.AuthRequired
     }
     val origin = PageOrigin(scheme = scheme.lowercase(), domain = domain.lowercase())
-    val fillable = matches.filter { it.kind == LOGIN_KIND }.take(MAX_FILL_MATCHES)
+    val fillable = fillableMatches(matches)
     if (fillable.isEmpty()) {
         return FillDecision.NoMatches
     }
@@ -75,6 +75,26 @@ fun decideFill(
 
 /** The only item kind with username/password fields fillable into forms. */
 const val LOGIN_KIND = "login"
+
+/** Schemes the autofill flow will ever fill into (SPEC §12.3, R-1301). */
+val ALLOWED_WEB_SCHEMES = setOf("http", "https")
+
+/**
+ * True when an origin URL is a well-formed http(s) origin. The auth
+ * activity re-validates the origin extra with this before matching
+ * (defence in depth: the extra arrives through our own immutable
+ * PendingIntent, but the activity still fails closed on anything else).
+ */
+fun isAllowedOriginUrl(url: String?): Boolean {
+    if (url == null) return false
+    val scheme = url.substringBefore("://", "")
+    val rest = url.substringAfter("://", "")
+    return scheme.lowercase() in ALLOWED_WEB_SCHEMES && rest.isNotEmpty()
+}
+
+/** The fillable subset of matches: login kind only, capped for the picker. */
+fun fillableMatches(matches: List<FillMatch>): List<FillMatch> =
+    matches.filter { it.kind == LOGIN_KIND }.take(MAX_FILL_MATCHES)
 
 /** Field names inside a login item (core templates, D-1302). */
 const val FIELD_USERNAME = "username"

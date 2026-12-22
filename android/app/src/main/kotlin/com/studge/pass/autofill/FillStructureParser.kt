@@ -28,15 +28,11 @@ data class ParsedStructure(
     val enteredPassword: String?,
 ) {
     fun hasWebOrigin(): Boolean =
-        webScheme in ALLOWED_SCHEMES && !webDomain.isNullOrEmpty()
+        webScheme in ALLOWED_WEB_SCHEMES && !webDomain.isNullOrEmpty()
 
     /** The origin URL reconstructed from framework data, for core matching. */
     fun originUrl(): String? =
         if (hasWebOrigin()) "$webScheme://${webDomain!!.lowercase()}/" else null
-
-    private companion object {
-        val ALLOWED_SCHEMES = setOf("http", "https")
-    }
 }
 
 class FillStructureParser {
@@ -107,8 +103,11 @@ class FillStructureParser {
                 it.equals(View.AUTOFILL_HINT_USERNAME, ignoreCase = true) ||
                     it.equals(View.AUTOFILL_HINT_EMAIL_ADDRESS, ignoreCase = true)
             } == true
+            // Chromium reports the HTML autocomplete token as the hint
+            // (e.g. "current-password"), not just View.AUTOFILL_HINT_PASSWORD
+            // ("password") — found by the 13b e2e test on a real WebView.
             val isPassword = hints?.any {
-                it.equals(View.AUTOFILL_HINT_PASSWORD, ignoreCase = true)
+                it.contains("password", ignoreCase = true)
             } == true
 
             if (isUsername && usernameId == null) {
