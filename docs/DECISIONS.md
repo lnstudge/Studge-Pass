@@ -1401,3 +1401,19 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Why:** founder-approved fix (option A) after the M2 self-review found the
   rebuild-from-scratch semantics silently dropped data on every edit.
 - **Status:** Approved by founder (13a M2, during implementation).
+
+## D-0605 — Studge Pass shares the Studge 2FA look
+
+- **Decision:** the palette, type, corners and flat surfaces follow Studge 2FA.
+  The logo is the monochrome S mark from PR 95, used unaltered. Geist replaces
+  Figtree, with Geist Mono for passwords and codes; the Noto families stay.
+  Status colours keep a separate green (good) and amber (caution), because
+  Studge 2FA uses lime for success and has no caution colour.
+- **Options considered:** keeping the teal keyhole logo; keeping Figtree;
+  using lime for "good".
+- **New tokens:** `bgSunken`, `line`, `accentText`, `info`, `infoFg`,
+  `radius.xl`, `font.family.mono`, `font.letterSpacing`. **Removed:** the teal
+  and neutral scales and `dataviz`, which nothing uses any more.
+- **Fonts:** Geist 1.800 and Geist Mono 1.701, SIL OFL 1.1, Latin subsets taken
+  from the founder's Studge 2FA file. No new dependency and no runtime request.
+- **Status:** Approved by founder (2026-12-22).

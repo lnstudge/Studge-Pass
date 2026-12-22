@@ -1,59 +1,38 @@
 {
   "phase": {
-    "id": 12,
-    "name": "Recovery & emergency UI (SPEC §10, Part B)",
-    "branch": "phase-12b-recovery-ui",
+    "id": 6,
+    "name": "Design refresh: the Studge 2FA look",
+    "branch": "claude/project-thread-xrksbj",
     "pr_url": null
   },
   "steps": [
     {
       "n": 1,
-      "title": "Desktop: 12 recovery/emergency Tauri commands + Recovery screen (kit, guardians, inbox, recover, emergency)",
+      "title": "Design tokens, Geist fonts and component styles",
       "state": "done",
-      "summary": "api.rs/commands.rs/lib.rs; password-gated kit with cloud-folder warning; code-gated approve; new Secret Key stored in the keyring, never over IPC",
-      "commit_sha": "ec4eae0"
+      "summary": "design/tokens, design/src; contrast tests cover the new pairs",
+      "commit_sha": "dbca2cb"
     },
     {
       "n": 2,
-      "title": "Isolation allowlist 27 -> 39 commands with parity test (R-0711/R-1121)",
+      "title": "Monochrome logo, desktop sidebar and extension colours",
       "state": "done",
-      "summary": "desktop/isolation/isolation.js + lib.rs kept in sync; desktop/tests/isolation.test.ts passes",
-      "commit_sha": "ec4eae0"
+      "summary": "design/brand/monochrome, desktop/src, extension/src and all icons",
+      "commit_sha": "dbca2cb"
     },
     {
       "n": 3,
-      "title": "XSS vitest with hostile grant contact data + code-gate and lockout-banner tests",
+      "title": "Android theme, primary button and launcher icon",
       "state": "done",
-      "summary": "desktop/tests/recovery-xss.test.tsx (6 tests)",
-      "commit_sha": "ec4eae0"
+      "summary": "android/app; colours come from the generated token files",
+      "commit_sha": "dbca2cb"
     },
     {
       "n": 4,
-      "title": "Extension: recovery banner (lockout warning / armed info) via worker message + wasm recovery_status",
+      "title": "Screenshots and docs",
       "state": "done",
-      "summary": "messages.ts, background.ts, popup App.tsx; en/hi banner strings; wasm bindings regenerated",
-      "commit_sha": "c715e01"
-    },
-    {
-      "n": 5,
-      "title": "Preview: Phase 12 DEMO ONLY demo (4 fake accounts, timeline) + screenshots",
-      "state": "done",
-      "summary": "tools/preview/src/recovery-demo.ts; docs/preview/demo-phase-12.json from recovery_tour --json; docs/screenshots/phase-12/",
-      "commit_sha": "c715e01"
-    },
-    {
-      "n": 6,
-      "title": "en/hi i18n for the Recovery screen (desktop)",
-      "state": "done",
-      "summary": "desktop/src/i18n/en.json + hi.json recovery.* keys",
-      "commit_sha": "ec4eae0"
-    },
-    {
-      "n": 7,
-      "title": "Security fixes (D-1209): kit save path via Rust-side OS dialog; code copies clear the OS clipboard",
-      "state": "done",
-      "summary": "recovery_kit_write no longer takes a frontend path (tauri-plugin-dialog 2.9.0, Rust-side only); CopyButton clearOnExpire for the confirmation + invite/safety codes; THREAT_MODEL items 5/10 closed",
-      "commit_sha": "ea9f9d0"
+      "summary": "docs/screenshots/design-refresh, DESIGN.md, DECISIONS.md D-0605, PROGRESS.md",
+      "commit_sha": "63ab03e"
     }
   ],
   "checks": {
@@ -69,89 +48,68 @@
   },
   "commits": [
     {
-      "sha": "ec4eae0",
-      "message": "feat(desktop): Phase 12b recovery + emergency screen and 12 Tauri commands (Refs #19)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/ec4eae0"
+      "sha": "dbca2cb",
+      "message": "feat(design): share the Studge 2FA look across design, desktop, extension and Android",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/dbca2cb"
     },
     {
-      "sha": "c715e01",
-      "message": "feat(extension,preview): Phase 12b recovery banner, demo section and screenshots (Refs #19)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/c715e01"
-    },
-    {
-      "sha": "1dd600c",
-      "message": "chore(preview): Phase 12b status.json with real SHAs and test counts; robust screenshot capture",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/1dd600c"
-    },
-    {
-      "sha": "ea9f9d0",
-      "message": "fix(desktop,design): kit save path via Rust-side OS dialog; code copies clear the OS clipboard (D-1209)",
-      "url": "https://github.com/lnstudge/Studge-Pass/commit/ea9f9d0"
+      "sha": "63ab03e",
+      "message": "test(design): refresh visual baselines and screenshots for the new look",
+      "url": "https://github.com/lnstudge/Studge-Pass/commit/63ab03e"
     }
   ],
   "screenshots": [
     {
-      "path": "screenshots/phase-12/recovery-demo-light.png",
-      "caption": "Phase 12 recovery demo (4 fake accounts + timeline), light, 1440px"
+      "path": "screenshots/design-refresh/desktop-vault-1080-en-light.png",
+      "caption": "Desktop vault, 1080px, light"
     },
     {
-      "path": "screenshots/phase-12/recovery-demo-dark.png",
-      "caption": "Phase 12 recovery demo, dark, 1440px"
+      "path": "screenshots/design-refresh/desktop-vault-1080-en-dark.png",
+      "caption": "Desktop vault, 1080px, dark"
     },
     {
-      "path": "screenshots/phase-12/recovery-demo-narrow-light.png",
-      "caption": "Phase 12 recovery demo, light, 390px"
+      "path": "screenshots/design-refresh/desktop-vault-760-en-light.png",
+      "caption": "Desktop vault, 760px, light"
     },
     {
-      "path": "screenshots/phase-12/recovery-demo-narrow-dark.png",
-      "caption": "Phase 12 recovery demo, dark, 390px"
+      "path": "screenshots/design-refresh/desktop-vault-760-en-dark.png",
+      "caption": "Desktop vault, 760px, dark"
+    },
+    {
+      "path": "screenshots/design-refresh/desktop-vault-1080-hi-light.png",
+      "caption": "Desktop vault in Hindi, 1080px, light"
+    },
+    {
+      "path": "screenshots/design-refresh/desktop-vault-1080-hi-dark.png",
+      "caption": "Desktop vault in Hindi, 1080px, dark"
     }
   ],
   "try_it": [
     {
-      "label": "Run the recovery demo tour (DEMO ONLY)",
-      "command_or_url": "cargo run -p studge-core --example recovery_tour",
-      "expect": "prints the DEMO-ONLY recovery tour: arm guardians, request + 10-digit code, wrong-code refusal, two approvals, finish, lockout guard, emergency grant"
-    },
-    {
-      "label": "Regenerate the demo JSON",
-      "command_or_url": "cargo run -p studge-core --example recovery_tour -- --json=docs/preview/demo-phase-12.json",
-      "expect": "writes docs/preview/demo-phase-12.json rendered by the preview dashboard"
-    },
-    {
-      "label": "Open the preview dashboard",
-      "command_or_url": "pnpm preview (http://localhost:4400)",
-      "expect": "Phase 12 demo section with 4 fake accounts and the recovery timeline"
+      "label": "Storybook",
+      "command_or_url": "pnpm --filter @studge/design storybook",
+      "expect": "every component in the new look at http://localhost:6006"
     }
   ],
   "risks": [
     {
-      "title": "R-1201..R-1210 recovery + emergency rows: the UI adds the out-of-band code gate, cloud-folder warning and lockout banner on top of the 12a protocol mitigations",
-      "severity": "medium",
-      "status": "accepted"
-    },
-    {
-      "title": "Relay submission of recovery/emergency blobs from desktop and extension is follow-up #80; payloads are produced locally and printed for manual submission",
-      "severity": "medium",
+      "title": "Android stays on the system font until a TTF of Geist is added",
+      "severity": "low",
       "status": "open"
     }
   ],
   "links": [
     {
-      "label": "SPEC §10",
-      "url": "docs/SPEC.md"
+      "label": "DESIGN.md",
+      "url": "docs/DESIGN.md"
     },
     {
-      "label": "THREAT_MODEL R-1201..R-1210 + Phase 12 self-attack review",
-      "url": "docs/THREAT_MODEL.md"
+      "label": "Decision D-0605",
+      "url": "docs/DECISIONS.md"
     },
     {
-      "label": "PROGRESS.md Phase 12a/12b",
-      "url": "docs/PROGRESS.md"
-    },
-    {
-      "label": "Phase issue #19",
-      "url": "https://github.com/lnstudge/Studge-Pass/issues/19"
+      "label": "Phase issue #13",
+      "url": "https://github.com/lnstudge/Studge-Pass/issues/13"
     }
   ]
 }

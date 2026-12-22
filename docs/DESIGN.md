@@ -43,8 +43,8 @@ visual identity — nothing here is copied from any product's look and feel.
 - vs **Bitwarden**: a design system built for clarity first — 8-pt grid,
   generous whitespace, strong type hierarchy; import/export is a first-class
   guided flow, not an afterthought.
-- vs **Proton Pass**: a warm, human palette (deep teal + warm neutrals, no
-  purple gradients), real empty states that teach, and Indian-script
+- vs **Proton Pass**: a quiet charcoal and paper palette with one lime accent
+  (no purple gradients), real empty states that teach, and Indian-script
   typography done properly (Noto Devanagari/Tamil/Telugu/Bengali bundled, so
   Hindi and Tamil item names never break layout).
 - vs **Dashlane**: no dark-web-marketing wall; the security dashboard is one
@@ -55,11 +55,39 @@ visual identity — nothing here is copied from any product's look and feel.
 
 ## Brand personality
 
-Calm, confident, warm, trustworthy — Indian roots, global feel. Deep teal
-primary (trust, depth), warm teal-biased neutrals, clear semantic colours.
+Calm, confident, warm, trustworthy — Indian roots, global feel. Shares its look
+with Studge 2FA (D-0605): charcoal and warm paper, one lime accent, flat rounded
+surfaces, Geist type and the monochrome S mark.
 Motion 150–300 ms ease-out, disabled under `prefers-reduced-motion`. Touch
 targets >= 44 px. Light and dark themes designed separately, WCAG 2.2 AA
 (aiming AAA on body text).
+
+## How to use the palette
+
+- **Lime (`accent`) is a fill, never text or an outline.** On paper it reaches
+  only about 1.1:1. Use `accentText` for text, icons, rings and outlines. Where
+  a lime shape carries meaning on its own (a switch), keep the `border` outline.
+- **`line` divides, `border` outlines controls.** `line` is deliberately faint
+  (below 3:1), so it must never be the only sign of an input or a button.
+- **`bgSunken`** is for hover, tab tracks and skeletons. `accentSubtle` means
+  selected.
+- **`info` (lavender) is only for information**, never for success or actions.
+- **One lime feature card per screen at most.** The vault list gives it to the
+  first favourite.
+- **Flat surfaces.** Shadows only on menus, toasts and dialogs.
+- **Latin gets tighter tracking**; Hindi, Bengali, Tamil and Telugu get none.
+  Codes that people compare or retype by hand keep normal spacing.
+- **Geist and Geist Mono are bundled as Latin subsets.** Characters they lack,
+  such as the rupee sign, come from the bundled Noto families.
+
+## Self-critique (Studge 2FA look)
+
+1. Android has the colours, corners, main button and launcher icon, but still
+   uses the system font: Android cannot load the bundled WOFF2 files.
+2. The extension popup keeps its dense header with a text name. A logo would
+   not fit legibly beside five 44 px buttons.
+3. Several screens still set small gaps and sizes inline. They follow the grid
+   but bypass the tokens.
 
 ## Self-critique (Phase 6b, against the teardown above)
 
@@ -67,7 +95,7 @@ Five weakest points found when comparing the mockups/screens to this brief,
 and what was done about each:
 
 1. **Brand presence was text-only** — the app header had no logo mark.
-   Fixed: `design/brand/logo.svg` now renders in the app header and Storybook.
+   Fixed: the brand logo renders in the app header.
 2. **`Banner` required children**, forcing empty wrappers for title-only
    alerts. Fixed: children are optional; App error and Onboarding errors use
    title-only critical banners.
