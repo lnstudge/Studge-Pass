@@ -306,7 +306,7 @@ jobs:
         run: |
           cd android
           status=0
-          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest; do
+          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest com.studge.pass.AutofillAuthRealClockTest; do
             echo "=== $cls ==="
             adb shell pm clear com.studge.pass || true
             ./gradlew --no-daemon connectedDebugAndroidTest \

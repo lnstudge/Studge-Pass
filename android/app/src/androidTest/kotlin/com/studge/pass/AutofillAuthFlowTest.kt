@@ -179,52 +179,43 @@ class AutofillAuthFlowTest {
             ) ?: throw AssertionError("password field not found")
             field.click()
             assertTrue("IME must be open for this test", waitForImeShown(10_000))
-            // 13b diagnostics run 3, experiment B: enter the wrong password
-            // via accessibility setText on the SAME node that was just
-            // clicked (window now focused), and verify receipt by length
-            // only — content is never logged. This isolates whether
-            // UiObject2.setText drives the Compose state when the window is
-            // focused, which the smoke test's unscoped entry could not.
-            field.text = wrongPassword()
-            val received = waitForFieldLength(field, wrongPassword().length, 10_000)
-            assertTrue("password field did not receive the full input", received)
-            assertTrue("IME must still be open at tap time", waitForImeShown(5_000))
-            // The button must be enabled and clickable with stable bounds.
-            val button = waitForEnabledUnlock(device, 15_000)
-                ?: throw AssertionError("Unlock button not enabled+clickable with the IME open")
+            // Original typing: real key events into the focused field.
+            instrumentation.sendStringSync(wrongPassword())
+            instrumentation.waitForIdleSync()
+
+            // STEP 1A probe (founder, 2026-12-23): log the button's enabled
+            // state after 5 s with NO composeRule call, then after
+            // composeRule.waitForIdle(). Expected false, then true — the
+            // test-clocked recomposer only recomposes when the rule pumps
+            // it, so a UiAutomator-only wait sees a stale semantics tree.
+            Thread.sleep(5_000)
+            val beforePump = findUnlockButton(device)
+            Log.i("DiagClock", "A: enabled after 5s without composeRule = ${beforePump?.isEnabled}")
+            composeRule.waitForIdle()
+            val afterPump = findUnlockButton(device)
+            Log.i("DiagClock", "A: enabled after waitForIdle = ${afterPump?.isEnabled}")
+
+            // With the clock pumped the full flow must work: wait for
+            // enabled via the rule, tap once, wait for the error via the
+            // rule (this is the step-3 fix shape for #109).
+            composeRule.waitUntil(20_000) { findUnlockButton(device)?.isEnabled == true }
+            val button = findUnlockButton(device)
+                ?: throw AssertionError("Unlock button not found after waitForIdle")
             val bounds = button.visibleBounds
-            // Reachable means still visible, not clipped away under the
-            // IME: with adjustResize + imePadding the window shrinks above
-            // the keyboard, so a button pushed under the IME would lose
-            // its visible bounds.
             assertTrue(
                 "Unlock button must keep visible bounds with the IME open: $bounds",
                 bounds.width() > 0 && bounds.height() > 0,
             )
-            // Deliver the tap through the node's accessibility ACTION_CLICK:
-            // this window sets FLAG_SECURE, and raw coordinate injection
-            // (UiDevice.click) is dropped on secure windows while a11y
-            // actions are delivered (CI evidence 2026-12-23: field.click()
-            // on this same window opened the IME and accepted key input;
-            // every device.click(x, y) was a silent no-op). A real user's
-            // finger is not affected by FLAG_SECURE; only injected input is.
             diagTap("before", button)
             button.click()
             diagTap("after", button)
-            // The tap must reach the button: wrong password -> error text.
-            // 13b diagnostics (diag branch only): wait up to 90 s so a slow
-            // unlock is distinguishable from one that never happened.
-            val waitStart = System.currentTimeMillis()
-            val error = device.wait(
-                Until.findObject(By.text(context.getString(R.string.unlock_failed))),
-                90_000,
-            )
-            Log.i(
-                "DiagTap",
-                "authflow error-wait elapsed=${System.currentTimeMillis() - waitStart}ms " +
-                    "found=${error != null}",
-            )
-            assertNotNull("tap with the IME open must reach the Unlock button", error)
+            val errorShown = runCatching {
+                composeRule.waitUntil(60_000) {
+                    device.findObject(By.text(context.getString(R.string.unlock_failed))) != null
+                }
+            }.isSuccess
+            Log.i("DiagClock", "A: error shown after pumped single tap = $errorShown")
+            assertTrue("tap with the IME open must reach the Unlock button", errorShown)
             assertTrue(
                 "wrong password must not close the auth activity",
                 scenario.state == Lifecycle.State.RESUMED,
@@ -234,6 +225,16 @@ class AutofillAuthFlowTest {
         }
     }
 
+    /** Single lookup of the clickable Unlock button (walk up from the label). */
+    private fun findUnlockButton(device: UiDevice): UiObject2? {
+        val label = device.findObject(By.text(context.getString(R.string.unlock))) ?: return null
+        var node: UiObject2? = label
+        while (node != null && !node.isClickable) node = node.parent
+        return if (node?.isClickable == true) node else null
+    }
+            // The tap must reach the button: wrong password -> error text.
+            // 13b diagnostics (diag branch only): wait up to 90 s so a slow
+            // unlock is distinguishable from one that never happened.
     /**
      * 13b diagnostics (diag branch only): screen + hierarchy + button/IME
      * state around an Unlock tap. Files land in /sdcard/diag and are pulled
@@ -262,35 +263,6 @@ class AutofillAuthFlowTest {
         )
     }
 
-    /** Poll the password field until its text length matches (content never logged). */
-    private fun waitForFieldLength(field: UiObject2, expected: Int, timeoutMillis: Long): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMillis
-        while (System.currentTimeMillis() < deadline) {
-            val len = runCatching { field.text?.length ?: -1 }.getOrDefault(-1)
-            if (len == expected) return true
-            Thread.sleep(300L)
-        }
-        return false
-    }
-
-    /** The clickable AND enabled Unlock button (walk up from the label), stable bounds. */
-    private fun waitForEnabledUnlock(device: UiDevice, timeoutMillis: Long): UiObject2? {
-        val deadline = System.currentTimeMillis() + timeoutMillis
-        var lastBounds: android.graphics.Rect? = null
-        while (System.currentTimeMillis() < deadline) {
-            val label = device.findObject(By.text(context.getString(R.string.unlock)))
-            var node: UiObject2? = label
-            while (node != null && !node.isClickable) node = node.parent
-            if (node != null && node.isClickable && node.isEnabled) {
-                val bounds = node.visibleBounds
-                if (bounds == lastBounds) return node
-                lastBounds = bounds
-            }
-            Thread.sleep(400L)
-        }
-        return null
-    }
-
     /** Poll dumpsys until the system reports the IME shown. */
     private fun waitForImeShown(timeoutMillis: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMillis
@@ -302,24 +274,6 @@ class AutofillAuthFlowTest {
             Thread.sleep(300L)
         }
         return false
-    }
-
-    /** The clickable Unlock button (walk up from the label), stable bounds. */
-    private fun waitForClickableUnlock(device: UiDevice, timeoutMillis: Long): UiObject2? {
-        val deadline = System.currentTimeMillis() + timeoutMillis
-        var lastBounds: android.graphics.Rect? = null
-        while (System.currentTimeMillis() < deadline) {
-            val label = device.findObject(By.text(context.getString(R.string.unlock)))
-            var node: UiObject2? = label
-            while (node != null && !node.isClickable) node = node.parent
-            if (node != null && node.isClickable) {
-                val bounds = node.visibleBounds
-                if (bounds == lastBounds) return node
-                lastBounds = bounds
-            }
-            Thread.sleep(400L)
-        }
-        return null
     }
 
     @Test
