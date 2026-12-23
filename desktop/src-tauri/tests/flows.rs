@@ -138,11 +138,11 @@ fn devices_settings_and_totp() {
 
     let mut settings = api::get_settings(&state);
     assert_eq!(settings.auto_lock_minutes, 10);
-    settings.language = "hi".to_string();
+    settings.language = "en-GB".to_string();
     settings.theme = "dark".to_string();
     api::set_settings(&state, settings.clone()).expect("set");
     let loaded = api::get_settings(&state);
-    assert_eq!(loaded.language, "hi");
+    assert_eq!(loaded.language, "en-GB");
     assert_eq!(loaded.theme, "dark");
 
     // TOTP: add an item with the public RFC 6238 test secret.

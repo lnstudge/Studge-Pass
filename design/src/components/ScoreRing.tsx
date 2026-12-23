@@ -1,5 +1,3 @@
-import { tokens } from "../generated/tokens";
-
 /** Animated health-score ring. Honours prefers-reduced-motion via the global
  *  CSS override (transition-duration ~0). */
 export function ScoreRing({ score, caption = "Health score", size = 96 }: { score: number; caption?: string; size?: number }) {
@@ -40,7 +38,7 @@ export function ProgressBar({ segments }: { segments: { value: number; color?: s
         <span
           key={i}
           className="sd-progress-seg"
-          style={{ width: `${(seg.value / total) * 100}%`, background: seg.color ?? tokens.dataviz.teal }}
+          style={{ width: `${(seg.value / total) * 100}%`, background: seg.color ?? "var(--color-accent-text)" }}
         />
       ))}
     </div>
