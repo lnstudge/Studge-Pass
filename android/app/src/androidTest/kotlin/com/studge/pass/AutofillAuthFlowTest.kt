@@ -179,12 +179,19 @@ class AutofillAuthFlowTest {
             ) ?: throw AssertionError("password field not found")
             field.click()
             assertTrue("IME must be open for this test", waitForImeShown(10_000))
-            // Real key events into the focused field (wrong password).
-            instrumentation.sendStringSync(wrongPassword())
-            instrumentation.waitForIdleSync()
+            // 13b diagnostics run 3, experiment B: enter the wrong password
+            // via accessibility setText on the SAME node that was just
+            // clicked (window now focused), and verify receipt by length
+            // only — content is never logged. This isolates whether
+            // UiObject2.setText drives the Compose state when the window is
+            // focused, which the smoke test's unscoped entry could not.
+            field.text = wrongPassword()
+            val received = waitForFieldLength(field, wrongPassword().length, 10_000)
+            assertTrue("password field did not receive the full input", received)
+            assertTrue("IME must still be open at tap time", waitForImeShown(5_000))
             // The button must be enabled and clickable with stable bounds.
-            val button = waitForClickableUnlock(device, 15_000)
-                ?: throw AssertionError("Unlock button not clickable with the IME open")
+            val button = waitForEnabledUnlock(device, 15_000)
+                ?: throw AssertionError("Unlock button not enabled+clickable with the IME open")
             val bounds = button.visibleBounds
             // Reachable means still visible, not clipped away under the
             // IME: with adjustResize + imePadding the window shrinks above
@@ -253,6 +260,35 @@ class AutofillAuthFlowTest {
             "authflow-$tag uptime=${android.os.SystemClock.uptimeMillis()} $state " +
                 "imeShown=$imeShown",
         )
+    }
+
+    /** Poll the password field until its text length matches (content never logged). */
+    private fun waitForFieldLength(field: UiObject2, expected: Int, timeoutMillis: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            val len = runCatching { field.text?.length ?: -1 }.getOrDefault(-1)
+            if (len == expected) return true
+            Thread.sleep(300L)
+        }
+        return false
+    }
+
+    /** The clickable AND enabled Unlock button (walk up from the label), stable bounds. */
+    private fun waitForEnabledUnlock(device: UiDevice, timeoutMillis: Long): UiObject2? {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        var lastBounds: android.graphics.Rect? = null
+        while (System.currentTimeMillis() < deadline) {
+            val label = device.findObject(By.text(context.getString(R.string.unlock)))
+            var node: UiObject2? = label
+            while (node != null && !node.isClickable) node = node.parent
+            if (node != null && node.isClickable && node.isEnabled) {
+                val bounds = node.visibleBounds
+                if (bounds == lastBounds) return node
+                lastBounds = bounds
+            }
+            Thread.sleep(400L)
+        }
+        return null
     }
 
     /** Poll dumpsys until the system reports the IME shown. */

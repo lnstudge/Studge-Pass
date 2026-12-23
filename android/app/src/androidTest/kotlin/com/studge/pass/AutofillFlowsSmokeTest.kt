@@ -227,61 +227,78 @@ class AutofillFlowsSmokeTest {
      * FLAG_SECURE SaveConfirmActivity. A real user's finger is not
      * affected by FLAG_SECURE; only injected input is.
      */
-    private fun tapUnlockWhenSettled(titleText: String) {
+    /**
+     * 13b diagnostics run 3 / proposed #109 fix shape: wait until the real
+     * clickable Unlock button is ENABLED (clear time limit), tap it ONCE,
+     * then wait for a definite result — unlocked (auth title gone) or an
+     * error text. No retries, no fixed sleeps as the solution. On failure,
+     * capture screen, hierarchy and button state.
+     */
+    private fun tapUnlockOnceWhenEnabled(titleText: String) {
         val unlockText = text(R.string.unlock)
         val errorText = text(R.string.unlock_failed)
-        val maxAttempts = 3
-        for (attempt in 1..maxAttempts) {
-            // Bounded poll only: if an IME window were somehow still on
-            // screen, log it and continue — the a11y click below is
-            // delivered to the node directly and does not depend on what
-            // is visually on top. (The password is entered via a11y
-            // setText, which never opens the IME over this window.)
-            waitForImeHidden(20_000)
-            // The real clickable button (walk up from the label), with
-            // bounds stable across two fresh lookups.
-            val button = waitForStableClickableUnlock(titleText, unlockText, 15_000)
-                ?: throw AssertionError(
-                    "no stable clickable Unlock button (attempt $attempt; " +
-                        "password input may not have landed)",
+        val button = waitForEnabledUnlock(titleText, unlockText, 20_000)
+            ?: throw AssertionError(
+                "Unlock button never became enabled within 20s — " +
+                    "the password entry did not reach the app state",
+            )
+        diagCapture("before-tap", button)
+        Log.i("AutofillE2E", "tapping enabled Unlock once: ${button.visibleBounds}")
+        button.click()
+        diagCapture("after-tap", button)
+        val waitStart = System.currentTimeMillis()
+        val deadline = waitStart + 60_000
+        while (System.currentTimeMillis() < deadline) {
+            if (device.findObject(By.textContains(titleText)) == null) {
+                Log.i(
+                    "AutofillE2E",
+                    "unlocked: auth closed after ${System.currentTimeMillis() - waitStart}ms",
                 )
-            val bounds = button.visibleBounds
-            Log.i("AutofillE2E", "unlock attempt $attempt: a11y-clicking $bounds")
-            diagCapture("before-$attempt", button)
-            button.click()
-            diagCapture("after-$attempt", button)
-            // Wait for a definite outcome: success (auth title gone) or an
-            // error text. An error means the tap reached the button — never
-            // retry then. No outcome means the tap had no effect — retry.
-            // 13b diagnostics (diag branch only): wait up to 90 s so a slow
-            // unlock is distinguishable from one that never happened, and
-            // log the elapsed time when the result appears.
-            val waitStart = System.currentTimeMillis()
-            val deadline = waitStart + 90_000
-            while (System.currentTimeMillis() < deadline) {
-                if (device.findObject(By.textContains(titleText)) == null) {
-                    Log.i(
-                        "AutofillE2E",
-                        "unlock attempt $attempt: success (auth closed) after " +
-                            "${System.currentTimeMillis() - waitStart}ms",
-                    )
-                    return
-                }
-                if (device.findObject(By.text(errorText)) != null) {
-                    Log.i(
-                        "AutofillE2E",
-                        "unlock attempt $attempt: error text shown after " +
-                            "${System.currentTimeMillis() - waitStart}ms, no retry",
-                    )
-                    diagCapture("waitend-$attempt", button)
-                    throw AssertionError("unlock failed with error text (attempt $attempt)")
-                }
-                Thread.sleep(300L)
+                return
             }
-            diagCapture("waitend-$attempt", button)
-            Log.i("AutofillE2E", "unlock attempt $attempt: no effect after 90s, retrying")
+            if (device.findObject(By.text(errorText)) != null) {
+                Log.i("AutofillE2E", "error text shown after ${System.currentTimeMillis() - waitStart}ms")
+                diagCapture("error-shown", button)
+                throw AssertionError("unlock failed with error text")
+            }
+            Thread.sleep(300L)
         }
-        throw AssertionError("unlock tap had no effect after $maxAttempts attempts")
+        diagCapture("no-result", button)
+        throw AssertionError("no definite result within 60s of the single tap")
+    }
+
+    /** Poll the window-scoped password field until its text length matches. */
+    private fun waitForFieldLength(titleText: String, expected: Int, timeoutMillis: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            val field = authRoot(titleText)?.findObject(By.clazz("android.widget.EditText"))
+            val len = runCatching { field?.text?.length ?: -1 }.getOrDefault(-1)
+            if (len == expected) return true
+            Thread.sleep(300L)
+        }
+        return false
+    }
+
+    /** Fresh lookup of the clickable AND enabled Unlock button, stable bounds. */
+    private fun waitForEnabledUnlock(
+        titleText: String,
+        unlockText: String,
+        timeoutMillis: Long,
+    ): UiObject2? {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        var lastBounds: android.graphics.Rect? = null
+        while (System.currentTimeMillis() < deadline) {
+            val label = authRoot(titleText)?.findObject(By.text(unlockText))
+            var node: UiObject2? = label
+            while (node != null && !node.isClickable) node = node.parent
+            if (node != null && node.isClickable && node.isEnabled) {
+                val bounds = node.visibleBounds
+                if (bounds == lastBounds) return node
+                lastBounds = bounds
+            }
+            Thread.sleep(400L)
+        }
+        return null
     }
 
     /**
@@ -516,14 +533,21 @@ class AutofillFlowsSmokeTest {
             val titleText = context.getString(R.string.unlock_to_fill_title)
 
             waitForObject(By.textContains(titleText), 25_000, "auth activity title")
+            // 13b diagnostics run 3, experiment A: enter the password the
+            // way a real user does. Focus the field, dismiss the IME with
+            // the real-user BACK gesture (first BACK hides the IME, it does
+            // not leave the activity), then inject the text through the
+            // input system as a hardware keyboard would. Receipt is verified
+            // by length only — the content is never logged.
             val field = authRoot(titleText)?.findObject(By.clazz("android.widget.EditText"))
             assertNotNull("password field inside the auth window", field)
-            // Accessibility setText on the window-scoped node lands in the
-            // Compose state (verified via onValueChange); an unscoped search
-            // can match the background MainActivity window instead, where
-            // the action is silently rejected.
-            field!!.text = testPassword()
-            tapUnlockWhenSettled(titleText)
+            field!!.click()
+            shell("input keyevent 4")
+            waitForImeHidden(10_000)
+            shell("input text '${testPassword()}'")
+            val received = waitForFieldLength(titleText, testPassword().length, 10_000)
+            assertTrue("password field did not receive the full input", received)
+            tapUnlockOnceWhenEnabled(titleText)
             // The auth activity returns the real FillResponse in
             // EXTRA_AUTHENTICATION_RESULT; the framework replaces the
             // response and re-shows the picker (AOSP never re-issues
