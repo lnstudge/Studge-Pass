@@ -148,7 +148,7 @@ class AutofillAuthRealClockTest {
 
             // Focus the real password field like a real user: the IME opens.
             val field = findPasswordField(device, LOG_TAG)
-            assertTrue("IME should open on field focus", waitForImeShown(10_000))
+            assertTrue("IME not ready for typing", waitForTypingReady(device, 30_000))
 
             // Real key events with the IME open (soft-keyboard user).
             instrumentation.sendStringSync(wrongPassword())
@@ -197,6 +197,7 @@ class AutofillAuthRealClockTest {
             // Type the correct password (13 chars, label is 15), wait for
             // enabled, tap once, and the screen must close.
             findPasswordField(device, LOG_TAG)
+            assertTrue("IME not ready for typing", waitForTypingReady(device, 30_000))
             instrumentation.sendStringSync(testPassword())
             instrumentation.waitForIdleSync()
             val typedCorrect = pollUntil(10_000) { fieldLength(device) == testPassword().length }
@@ -235,6 +236,7 @@ class AutofillAuthRealClockTest {
                     "enabled=${field.isEnabled} clickable=${field.isClickable}",
             )
             assertEquals("android.widget.EditText", field.className)
+            assertTrue("IME not ready for typing", waitForTypingReady(device, 30_000))
             instrumentation.sendStringSync(wrongPassword())
             instrumentation.waitForIdleSync()
             val typed = pollUntil(15_000) { fieldLength(device) == wrongPassword().length }
@@ -278,13 +280,57 @@ class AutofillAuthRealClockTest {
         instrumentation.uiAutomation.executeShellCommand(cmd),
     ).bufferedReader().readText()
 
-    /** Poll dumpsys until the system reports the IME shown. */
-    private fun waitForImeShown(timeoutMillis: Long): Boolean {
+    /**
+     * Bounded wait until injected key events can actually reach the field:
+     * the real field is stably focused AND the IME window surface is ready.
+     *
+     * Why this gate exists (diagnostic evidence on the CI-style emulator,
+     * recorded in the PR notes): after the password field gains focus, Gboard
+     * rebuilds its input view for the password keyboard mode and the IME
+     * window surface can take seconds to become ready on the software-rendered
+     * emulator (logcat: SurfaceSyncGroup "Failed to receive transaction ready
+     * in 1000ms" for VRI[InputMethod]). Key events injected before that are
+     * dropped, and UiAutomator then reports no focused window for 10+ s even
+     * though dumpsys shows the activity RESUMED and visible and no ON_STOP
+     * ever fires — the app never stops or clears the field, so this is a
+     * test-environment race, not an app bug; a real user cannot type before
+     * the keyboard is visible. mInputShown flips true when the IME window is
+     * requested, before the surface is ready, so it is not a sufficient gate.
+     * The wait ends as soon as both conditions hold — it is not a fixed
+     * sleep — and nothing is ever retyped.
+     */
+    private fun waitForTypingReady(device: UiDevice, timeoutMillis: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMillis
+        var firstStableLook = 0L
         while (System.currentTimeMillis() < deadline) {
-            if (shell("dumpsys input_method").contains("mInputShown=true")) return true
-            Thread.sleep(300L)
+            val fieldFocused = runCatching {
+                val node = device.findObject(By.focused(true))
+                node != null && node.className == "android.widget.EditText" && node.text != null
+            }.getOrDefault(false)
+            if (fieldFocused) {
+                val now = System.currentTimeMillis()
+                if (firstStableLook == 0L) {
+                    firstStableLook = now
+                } else if (now - firstStableLook >= 400L && imeSurfaceReady()) {
+                    return true
+                }
+            } else {
+                firstStableLook = 0L
+            }
+            Thread.sleep(200L)
         }
         return false
+    }
+
+    /** True when the IME window is visible with a ready surface (dumpsys). */
+    private fun imeSurfaceReady(): Boolean {
+        val block = shell("dumpsys window windows").lineSequence()
+            .dropWhile { !it.contains("u0 InputMethod}") }
+            .take(40)
+            .joinToString("\n")
+        if (block.isEmpty()) return false
+        return block.contains("mViewVisibility=0x0") &&
+            block.contains("mHasSurface=true") &&
+            block.contains("isReadyForDisplay()=true")
     }
 }
