@@ -64,9 +64,11 @@ class AutofillFlowsSmokeTest {
     private val context = instrumentation.targetContext
     private val device = UiDevice.getInstance(instrumentation)
 
-    /** Patterned, low-entropy test passwords — never real credentials. */
-    private fun testPassword(): String = List(4) { "pw" }.joinToString("-") + "-demo"
-    private fun testPassword2(): String = List(4) { "qw" }.joinToString("-") + "-demo"
+    /** Patterned, low-entropy test passwords — never real credentials.
+     *  Lengths deliberately differ from the 15-char "Master password"
+     *  label so a label-node lookup cannot masquerade as the field. */
+    private fun testPassword(): String = List(3) { "pw" }.joinToString("-") + "-demo"
+    private fun testPassword2(): String = List(3) { "qw" }.joinToString("-") + "-demo"
 
     /** The dataset row label: "title — username" (em-dash disambiguates
      *  from the vault list row titled just "Example" in a background window). */
@@ -210,94 +212,56 @@ class AutofillFlowsSmokeTest {
     }
 
     /**
-     * Tap the real clickable Unlock button once the layout is stable.
-     * Retries only when a tap had no effect at all; never retries after an
-     * error text appears. Every attempt is logged under the "AutofillE2E"
-     * tag so CI logcat shows how many runs needed a retry.
+     * Tap the real clickable Unlock button exactly once, after the button
+     * has recomposed to enabled with stable bounds.
      *
-     * The tap goes through the node's accessibility ACTION_CLICK
-     * (UiObject2.click), never raw coordinate injection (UiDevice.click):
-     * AutofillAuthActivity sets FLAG_SECURE, and injected input events are
-     * dropped on secure windows while accessibility actions are delivered.
-     * CI evidence 2026-12-23 (controlled, same window, same run): on the
-     * FLAG_SECURE auth activity, field.click() (a11y) opened the IME and
-     * accepted key input while every device.click(x, y) was a silent
-     * no-op (6 attempts over two runs); raw clicks still work on the
-     * non-secure TestBrowserActivity, and a11y clicks work on the
-     * FLAG_SECURE SaveConfirmActivity. A real user's finger is not
-     * affected by FLAG_SECURE; only injected input is.
+     * Root cause of the earlier failures (CI evidence 2026-12-23/24): this
+     * test class holds a Compose rule, which replaces the process
+     * recomposer with a virtual test clock that only advances when the rule
+     * is called. Waits that poll with Thread.sleep alone read a FROZEN
+     * accessibility tree — the button kept its first (disabled) state and
+     * setText read-backs stayed stale — so taps appeared to do nothing.
+     * FLAG_SECURE was not the cause: injected taps reach this window (the
+     * IME opened from one), and a real user's finger is never affected by
+     * FLAG_SECURE. Every wait below therefore pumps the clock with
+     * composeRule.waitForIdle() inside the bounded poll.
+     *
+     * One tap only: wait for a definite outcome (auth closed or error
+     * text). No blind retries, no fixed sleeps as the solution. Every step
+     * is logged under the "AutofillE2E" tag.
      */
     private fun tapUnlockWhenSettled(titleText: String) {
         val unlockText = text(R.string.unlock)
         val errorText = text(R.string.unlock_failed)
-        val maxAttempts = 3
-        for (attempt in 1..maxAttempts) {
-            // Bounded poll only: if an IME window were somehow still on
-            // screen, log it and continue — the a11y click below is
-            // delivered to the node directly and does not depend on what
-            // is visually on top. (The password is entered via a11y
-            // setText, which never opens the IME over this window.)
-            waitForImeHidden(20_000)
-            // The real clickable button (walk up from the label), with
-            // bounds stable across two fresh lookups.
-            val button = waitForStableClickableUnlock(titleText, unlockText, 15_000)
-                ?: throw AssertionError(
-                    "no stable clickable Unlock button (attempt $attempt; " +
-                        "password input may not have landed)",
-                )
-            val bounds = button.visibleBounds
-            Log.i("AutofillE2E", "unlock attempt $attempt: a11y-clicking $bounds")
-            button.click()
-            // Wait for a definite outcome: success (auth title gone) or an
-            // error text. An error means the tap reached the button — never
-            // retry then. No outcome means the tap had no effect — retry.
-            val deadline = System.currentTimeMillis() + 10_000
-            while (System.currentTimeMillis() < deadline) {
-                if (device.findObject(By.textContains(titleText)) == null) {
-                    Log.i("AutofillE2E", "unlock attempt $attempt: success (auth closed)")
-                    return
-                }
-                if (device.findObject(By.text(errorText)) != null) {
-                    Log.i("AutofillE2E", "unlock attempt $attempt: error text shown, no retry")
-                    throw AssertionError("unlock failed with error text (attempt $attempt)")
-                }
-                Thread.sleep(300L)
-            }
-            Log.i("AutofillE2E", "unlock attempt $attempt: no effect, retrying")
-        }
-        throw AssertionError("unlock tap had no effect after $maxAttempts attempts")
-    }
-
-    /**
-     * Wait until the IME window is truly gone from the screen.
-     * mInputShown flips to false as soon as the hide STARTS; on a loaded
-     * emulator the hide animation can stay on screen for seconds and
-     * swallow taps meant for the button underneath (CI evidence
-     * 2026-12-23: every click landed on the sliding-out IME window —
-     * FrameTracker logged IME_INSETS_ANIMATION timeouts right after each
-     * click). So poll the window list until the InputMethod window reports
-     * no surface and off-screen.
-     */
-    private fun waitForImeHidden(timeoutMillis: Long) {
-        val deadline = System.currentTimeMillis() + timeoutMillis
+        // Wait until the button has recomposed to enabled+clickable with
+        // stable bounds, pumping the virtual clock on every poll.
+        val button = waitForStableClickableUnlock(titleText, unlockText, 20_000)
+            ?: throw AssertionError("no stable enabled Unlock button (password input may not have landed)")
+        val bounds = button.visibleBounds
+        Log.i("AutofillE2E", "unlock: a11y-clicking $bounds once")
+        button.click()
+        // Wait for a definite outcome, pumping the clock so the outcome
+        // recomposes into the accessibility tree.
+        val deadline = System.currentTimeMillis() + 15_000
         while (System.currentTimeMillis() < deadline) {
-            if (imeWindowGone()) return
+            composeRule.waitForIdle()
+            if (device.findObject(By.textContains(titleText)) == null) {
+                Log.i("AutofillE2E", "unlock: success (auth closed)")
+                return
+            }
+            if (device.findObject(By.text(errorText)) != null) {
+                Log.i("AutofillE2E", "unlock: error text shown")
+                throw AssertionError("unlock failed with error text")
+            }
             Thread.sleep(300L)
         }
-        Log.i("AutofillE2E", "IME window still on screen after ${timeoutMillis}ms; continuing")
+        dumpHierarchy("unlock-no-outcome")
+        throw AssertionError("unlock tap had no definite outcome within 15s")
     }
 
-    /** True when dumpsys shows no visible InputMethod window surface. */
-    private fun imeWindowGone(): Boolean {
-        val windows = shell("dumpsys window windows")
-        val start = windows.indexOf("u0 InputMethod}:")
-        if (start < 0) return true // no IME window at all
-        val end = windows.indexOf("Window #", start + 1)
-        val block = windows.substring(start, if (end < 0) windows.length else end)
-        return block.contains("mDrawState=NO_SURFACE") && block.contains("isOnScreen=false")
-    }
-
-    /** Fresh lookup of the clickable Unlock button with stable bounds. */
+    /** Fresh lookup of the clickable Unlock button with stable bounds.
+     *  Pumps the virtual Compose clock on every poll so the button's
+     *  enabled state recomposes into the accessibility tree. */
     private fun waitForStableClickableUnlock(
         titleText: String,
         unlockText: String,
@@ -306,10 +270,11 @@ class AutofillFlowsSmokeTest {
         val deadline = System.currentTimeMillis() + timeoutMillis
         var lastBounds: android.graphics.Rect? = null
         while (System.currentTimeMillis() < deadline) {
+            composeRule.waitForIdle()
             val label = authRoot(titleText)?.findObject(By.text(unlockText))
             var node: UiObject2? = label
             while (node != null && !node.isClickable) node = node.parent
-            if (node != null && node.isClickable) {
+            if (node != null && node.isClickable && node.isEnabled) {
                 val bounds = node.visibleBounds
                 if (bounds == lastBounds) return node
                 lastBounds = bounds
@@ -455,16 +420,19 @@ class AutofillFlowsSmokeTest {
             bringBrowserToFront(pageUrl)
             waitForJs("document.readyState === 'complete'", 90_000, "page reload")
             tapWebElement("username")
-            // The web-field tap reopens the IME; a leftover IME makes the
-            // a11y bounds lag the real layout, so button clicks in the auth
-            // activity land on the IME window instead. Close it first.
+            // The web-field tap reopens the IME; hide it so it cannot cover
+            // the dataset row or shrink the window while we click. (A11y
+            // clicks are delivered to the node directly; the earlier theory
+            // that a sliding-out IME "swallowed" button taps was wrong — the
+            // real cause of the phase-5 failures was the frozen virtual
+            // Compose clock, fixed by pumping it in every wait.)
             hideIme()
-            Thread.sleep(800L)
             waitForObject(
                 By.textContains(context.getString(R.string.autofill_unlock_action)),
                 20_000, "auth dataset",
             ).click()
-            Thread.sleep(800L) // let the auth activity settle before input
+            // Anchor on the auth activity title; waiting for it lets the
+            // activity settle — no fixed sleeps.
             // AutofillAuthActivity (not exported) launches via the service's
             // PendingIntent. Anchor on its title first, then search for the
             // password field INSIDE that window's subtree: a bare
@@ -482,6 +450,19 @@ class AutofillFlowsSmokeTest {
             // can match the background MainActivity window instead, where
             // the action is silently rejected.
             field!!.text = testPassword()
+            // Pump the virtual clock so the setText lands in Compose state
+            // AND recomposes into the accessibility tree, then verify the
+            // real field received the full input: length check on a fresh
+            // window-scoped EditText lookup (never the label node, whose
+            // text is the 15-char label "Master password").
+            composeRule.waitForIdle()
+            val receipt = authRoot(titleText)?.findObject(By.clazz("android.widget.EditText"))
+            val receivedLen = receipt?.text?.length ?: -1
+            Log.i(
+                "AutofillE2E",
+                "phase 5: real field length after setText = $receivedLen (expected ${testPassword().length})",
+            )
+            assertEquals("password field did not receive the full input", testPassword().length, receivedLen)
             tapUnlockWhenSettled(titleText)
             // The auth activity returns the real FillResponse in
             // EXTRA_AUTHENTICATION_RESULT; the framework replaces the

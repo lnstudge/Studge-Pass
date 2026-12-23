@@ -1,5 +1,6 @@
 package com.studge.pass.autofill
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -9,6 +10,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -16,13 +19,19 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
 
@@ -40,14 +49,32 @@ fun UnlockForm(
     onUnlock: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
-    var password by rememberSaveable { mutableStateOf("") }
+    // Plain remember, NOT rememberSaveable: the master password must never
+    // be written into Android's saved instance state (the Bundle lives in
+    // the system task record). Honest limitation: a Kotlin String cannot be
+    // reliably wiped from memory once created — this change keeps the
+    // password out of saved state and clears the field on stop/dispose, but
+    // it does not guarantee erasure from the heap. See THREAT_MODEL.
+    var password by remember { mutableStateOf("") }
+    // Clear the field when the screen stops (background, close, lock) so a
+    // typed password never survives on screen longer than the flow needs.
+    // LocalActivity comes from activity-compose (already a dependency); the
+    // activity is a LifecycleOwner.
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
+        val owner = activity as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) password = ""
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose { owner?.lifecycle?.removeObserver(observer) }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
             // Keep the Unlock button reachable while the keyboard is open:
             // pad against the IME and let the form scroll on short screens
-            // (CI evidence 2026-12-23: the centered button sat under the
-            // IME and taps landed on the keyboard window instead).
+            // (guarded by unlockButtonReachableWithKeyboardOpen).
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(StudgeColors.space6),
@@ -69,6 +96,17 @@ fun UnlockForm(
             onValueChange = { password = it },
             label = { Text(stringResource(R.string.master_password)) },
             visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done,
+                autoCorrectEnabled = false,
+            ),
+            keyboardActions = KeyboardActions(
+                // Done submits only when the password is not empty and no
+                // unlock is already running.
+                onDone = { if (password.isNotEmpty() && !busy) onUnlock(password) },
+            ),
             modifier = Modifier.fillMaxWidth(),
         )
         if (error != null) {

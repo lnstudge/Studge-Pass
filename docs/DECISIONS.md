@@ -1473,6 +1473,34 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Status:** Approved by founder (13b planning, 2026-12-22); debug-only
   INTERNET permission flagged in the PR description.
 
+## D-1316 — Master passwords never enter Android saved screen state (13b)
+
+- **Decision:** the master password (and the onboarding password +
+  confirmation) are held in plain `remember`, never `rememberSaveable`,
+  in `UnlockScreen`, `UnlockForm` (autofill auth + save confirmation) and
+  `OnboardingScreen`. The field is additionally cleared on `ON_STOP`
+  (background, close, lock) via a `LifecycleEventObserver` on the host
+  activity, and the IME Done action submits only when the password is
+  non-empty and no unlock is running. Honest limitation, stated in
+  THREAT_MODEL R-1313/R-1316: a Kotlin `String` is GC-managed and
+  immutable — clearing the reference does not wipe the characters from
+  the heap; the fix keeps the password out of everything persisted
+  (saved-state Bundle, system task record, disk, logs), it does not
+  guarantee heap erasure. The Rust side zeroizes its own copies.
+- **Why:** `rememberSaveable` writes the value into the saved-state
+  Bundle, which lives in the system task record, survives process death
+  and is readable from recents/root — a plaintext master password
+  persisted outside the app's own encrypted store. Founder-approved fix
+  (13b review, 2026-12-24) after the saved-state sweep found
+  `OnboardingScreen` had the same pattern; the Secret Key reveal
+  screen's `rememberSaveable` holds only a non-secret confirmation
+  Boolean and stays unchanged.
+- **Affects:** `android/app/src/main/kotlin/com/studge/pass/ui/UnlockScreen.kt`,
+  `ui/OnboardingScreen.kt`, `autofill/UnlockForm.kt`;
+  tests `PasswordSavedStateTest`, `UnlockFormDoneActionTest`;
+  THREAT_MODEL R-1313/R-1316.
+- **Status:** Approved by founder (13b review, 2026-12-24).
+
 ## D-0605 — Studge Pass shares the Studge 2FA look
 
 - **Decision:** the palette, type, corners and flat surfaces follow Studge 2FA.

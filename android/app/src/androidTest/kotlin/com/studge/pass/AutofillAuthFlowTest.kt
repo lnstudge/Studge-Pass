@@ -3,6 +3,7 @@ package com.studge.pass
 import android.content.Context
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import android.view.autofill.AutofillId
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -28,7 +29,6 @@ import com.studge.pass.vault.StoreFile
 import com.studge.pass.vault.SecretsStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -59,9 +59,12 @@ class AutofillAuthFlowTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context = instrumentation.targetContext
 
-    /** Patterned, low-entropy test passwords — never real credentials. */
-    private fun testPassword(): String = List(4) { "pw" }.joinToString("-") + "-demo"
-    private fun wrongPassword(): String = List(4) { "xx" }.joinToString("-") + "-nope"
+    /** Patterned, low-entropy test passwords — never real credentials.
+     *  Lengths differ from the label "Master password" (15 chars) so a
+     *  label-node read can never masquerade as typed input:
+     *  correct = 13 chars, wrong = 10 chars. */
+    private fun testPassword(): String = List(3) { "pw" }.joinToString("-") + "-demo"
+    private fun wrongPassword(): String = List(2) { "xx" }.joinToString("-") + "-nope"
 
     private var gateActivity: FragmentActivity? = null
 
@@ -160,29 +163,43 @@ class AutofillAuthFlowTest {
     }
 
     /**
-     * App-fix regression (CI evidence 2026-12-23): with the keyboard open,
-     * the Unlock button must stay reachable — a real input-pipeline tap at
-     * its visible center must reach the button (wrong password -> error
-     * text), not land on the IME window. Guards UnlockForm's imePadding /
-     * scroll and the activities' adjustResize.
+     * App-fix regression (CI evidence 2026-12-23/24): with the keyboard open,
+     * the Unlock button must stay reachable — a real tap at its visible
+     * center must reach the button (wrong password -> error text), not land
+     * on the IME window. Guards UnlockForm's imePadding / scroll and the
+     * activities' adjustResize.
+     *
+     * Mechanics (corrected 2026-12-24): the password field is found as the
+     * FOCUSED node after tapping the label area — By.text(label) matches the
+     * label TextView itself, not the input. Every UiAutomator wait pumps the
+     * virtual Compose clock (composeRule.waitForIdle) because this class
+     * holds a Compose rule whose clock only advances on rule calls; without
+     * pumping, the button's enabled state stays frozen in the a11y tree.
      */
     @Test
     fun unlockButtonReachableWithKeyboardOpen() {
         createAccount()
         launchAuth().use { scenario ->
             val device = UiDevice.getInstance(instrumentation)
-            // Real tap on the password field: focuses it and opens the IME.
-            val field = device.wait(
+            // Tap the label area (inside the field bounds) to focus the real
+            // input, then take the focused node — never the label node.
+            val label = device.wait(
                 Until.findObject(By.text(context.getString(R.string.master_password))),
                 15_000,
-            ) ?: throw AssertionError("password field not found")
-            field.click()
+            ) ?: throw AssertionError("password label not found")
+            label.click()
+            val field = device.wait(Until.findObject(By.focused(true)), 10_000)
+                ?: throw AssertionError("no focused field after tapping the label area")
+            Log.i("AutofillAuthFlow", "field node class=${field.className} focused=${field.isFocused}")
             assertTrue("IME must be open for this test", waitForImeShown(10_000))
-            // Real key events into the focused field (wrong password).
+            // Real key events into the focused field (wrong password, 10
+            // chars — the label is 15, so a label read cannot hide here).
             instrumentation.sendStringSync(wrongPassword())
             instrumentation.waitForIdleSync()
-            // The button must be enabled and clickable with stable bounds.
-            val button = waitForClickableUnlock(device, 15_000)
+            composeRule.waitForIdle()
+            // The button must be enabled and clickable with stable bounds;
+            // the poll pumps the virtual clock so enabled recomposes.
+            val button = waitForClickableUnlock(device, 20_000)
                 ?: throw AssertionError("Unlock button not clickable with the IME open")
             val bounds = button.visibleBounds
             // Reachable means still visible, not clipped away under the
@@ -193,20 +210,19 @@ class AutofillAuthFlowTest {
                 "Unlock button must keep visible bounds with the IME open: $bounds",
                 bounds.width() > 0 && bounds.height() > 0,
             )
-            // Deliver the tap through the node's accessibility ACTION_CLICK:
-            // this window sets FLAG_SECURE, and raw coordinate injection
-            // (UiDevice.click) is dropped on secure windows while a11y
-            // actions are delivered (CI evidence 2026-12-23: field.click()
-            // on this same window opened the IME and accepted key input;
-            // every device.click(x, y) was a silent no-op). A real user's
-            // finger is not affected by FLAG_SECURE; only injected input is.
+            // One tap through the node's accessibility ACTION_CLICK. The
+            // earlier comment blamed FLAG_SECURE for dropped raw clicks —
+            // that theory was wrong (injected taps reach this window; the
+            // IME opened from one). The real cause of the old failures was
+            // the frozen virtual clock, now pumped in every wait above.
             button.click()
             // The tap must reach the button: wrong password -> error text.
-            val error = device.wait(
-                Until.findObject(By.text(context.getString(R.string.unlock_failed))),
-                15_000,
-            )
-            assertNotNull("tap with the IME open must reach the Unlock button", error)
+            // waitUntil pumps the clock so the error recomposes into view.
+            composeRule.waitUntil(15_000) {
+                runCatching {
+                    composeRule.onNodeWithText(context.getString(R.string.unlock_failed)).assertIsDisplayed()
+                }.isSuccess
+            }
             assertTrue(
                 "wrong password must not close the auth activity",
                 scenario.state == Lifecycle.State.RESUMED,
@@ -229,15 +245,18 @@ class AutofillAuthFlowTest {
         return false
     }
 
-    /** The clickable Unlock button (walk up from the label), stable bounds. */
+    /** The clickable, ENABLED Unlock button (walk up from the label), stable
+     *  bounds. Pumps the virtual Compose clock on every poll so the enabled
+     *  state recomposes into the accessibility tree. */
     private fun waitForClickableUnlock(device: UiDevice, timeoutMillis: Long): UiObject2? {
         val deadline = System.currentTimeMillis() + timeoutMillis
         var lastBounds: android.graphics.Rect? = null
         while (System.currentTimeMillis() < deadline) {
+            composeRule.waitForIdle()
             val label = device.findObject(By.text(context.getString(R.string.unlock)))
             var node: UiObject2? = label
             while (node != null && !node.isClickable) node = node.parent
-            if (node != null && node.isClickable) {
+            if (node != null && node.isClickable && node.isEnabled) {
                 val bounds = node.visibleBounds
                 if (bounds == lastBounds) return node
                 lastBounds = bounds

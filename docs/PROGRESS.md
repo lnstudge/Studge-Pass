@@ -1691,6 +1691,67 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
 - **How to try**: `docs/android-setup.md` §5; enable Studge Pass in
   Settings → Autofill service, open a browser login form, tap a field.
 
+### 13b round 2 — emulator test-clock root cause, saved-state sweep (2026-12-24)
+
+- **Phase-5 tap failures root-caused (test problem, not an app bug)**:
+  `createComposeRule`/`createAndroidComposeRule` replace the process
+  recomposer with a virtual test clock that only advances on rule calls;
+  UiAutomator-only waits (Thread.sleep polling) never recomposed, so the
+  Unlock button stayed `enabled=false` in the accessibility tree. Proven by
+  `AutofillAuthRealClockTest` — a class with NO Compose rule that drives
+  the real `AutofillAuthActivity` with UiAutomator + real key events on the
+  normal clock: wrong password (10 chars) → Unlock enabled → one tap →
+  error shown; field cleared with real DEL presses → Unlock disabled;
+  correct password (13 chars) → enabled → one tap → screen closes. Green on
+  CI (run 51428099525). FLAG_SECURE and the keyboard animation were ruled
+  out (injected taps reach the window; the IME opened from one).
+- **Second root cause — the tests read the label, not the field**:
+  UiAutomator `By.text("Master password")` matches the label TextView
+  (15 chars, non-focusable), not the input; every earlier "field length =
+  15" reading was the label. All lookups now take the FOCUSED node after
+  tapping the label area (verified `android.widget.EditText`), and all
+  UiAutomator test passwords have lengths (13/10) different from the label
+  (15) so the mistake cannot hide again. Compose-rule tests were never
+  affected (merged semantics match the field node).
+- **Fixes applied to the compose-rule tests**: every wait pumps the virtual
+  clock (`composeRule.waitForIdle()` inside each bounded poll, including
+  after the tap); one tap, no blind retries, no fixed sleeps; definite
+  outcome wait (unlocked or error) with a hierarchy dump on timeout;
+  phase 5 verifies the real field received the full input (length check on
+  a window-scoped EditText lookup) before tapping. Comments that blamed
+  FLAG_SECURE/IME animation corrected; emulator animation scales moved to
+  the `global` settings namespace (writing `system` is a silent no-op) with
+  readback in CI.
+- **UnlockForm.kt** (shared by autofill auth + save confirmation): password
+  keyboard type, autocorrect off, single line, ImeAction.Done gated on
+  non-empty password and no unlock running; `UnlockScreen.kt` got the same
+  Done gate. New `UnlockFormDoneActionTest` (emulator): Done with an empty
+  password or mid-unlock does not submit; Done declares ImeAction.Done and
+  submits the exact typed value once, never with a line break.
+- **Saved-state sweep (R-1316, D-1316)**: `UnlockScreen`, `UnlockForm` and
+  `OnboardingScreen` held the master password in `rememberSaveable` —
+  persisted into the saved-state Bundle (system task record, survives
+  process death). All three now use plain `remember` + an ON_STOP clear
+  (background/close/lock). New `PasswordSavedStateTest` (emulator) proves
+  `ActivityScenario.recreate()` leaves the field empty and Unlock disabled
+  on all three screens. Sweep of the whole app: the Secret Key reveal
+  screen's `rememberSaveable` holds only a non-secret confirmation Boolean
+  (left unchanged); no SavedStateHandle anywhere; autofill intents carry
+  only origin/AutofillId/inline-spec/save-id; `SecretsStore` persists only
+  the Keystore AES-GCM blob in backup-excluded prefs. Honest limitation
+  documented in THREAT_MODEL R-1313/R-1316: a Kotlin String cannot be
+  reliably wiped from the heap — the fix keeps the password out of
+  everything persisted, it does not guarantee heap erasure.
+- **Accessibility check (founder question)**: the a11y SetText action works
+  correctly on the real password field (clear + replace asserted in
+  `AutofillAuthRealClockTest.accessibilitySetTextWorksOnTheRealField`) —
+  no screen-reader/password-tool bug; the earlier failures were the
+  label-node mistake. No issue filed.
+- **Checks at commit time**: `compileDebugKotlin` +
+  `compileDebugAndroidTestKotlin` BUILD SUCCESSFUL (no warnings),
+  `testDebugUnitTest` 56/56 green; instrumented classes run in CI (the
+  android-emulator job now runs 6 classes incl. the two new ones).
+
 ## Relay deployability fix (branch fix/relay-deployment, PR #111)
 
 - **Problem**: the relay on main could not be deployed — every sign-up and

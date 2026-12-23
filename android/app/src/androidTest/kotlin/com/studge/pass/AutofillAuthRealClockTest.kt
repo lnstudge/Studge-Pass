@@ -1,0 +1,290 @@
+package com.studge.pass
+
+import android.content.Context
+import android.content.Intent
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import android.view.KeyEvent
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
+import com.studge.pass.autofill.AutofillAuthActivity
+import com.studge.pass.ui.BiometricGate
+import com.studge.pass.vault.AndroidVaultRepository
+import com.studge.pass.vault.AuthKind
+import com.studge.pass.vault.SecretsStore
+import com.studge.pass.vault.SharedVaultSession
+import com.studge.pass.vault.StoreFile
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Permanent regression tests for the autofill auth unlock flow (13b) on the
+ * app's NORMAL clock, plus the accessibility SetText check on the real
+ * password field.
+ *
+ * This class deliberately has NO Compose test rule. Compose rules replace
+ * the process recomposer with a virtual test clock that only advances when
+ * the rule is called, which freezes recomposition for UiAutomator-only
+ * waits (in compose-rule classes the Unlock button stayed enabled=false
+ * no matter how long the test slept). Here only UiAutomator and real key
+ * events are used, like a real phone.
+ *
+ * FIELD LOOKUP (corrected 2026-12-24): the password input is found as the
+ * FOCUSED node after tapping the label area — never via By.text(label),
+ * which matches the label TextView itself (class android.widget.TextView,
+ * focusable=false). The label text "Master password" is 15 characters,
+ * which is why every earlier "field length = 15" reading was the label,
+ * not typed text; those readings are NOT evidence of input landing. Test
+ * passwords below deliberately have lengths (13 and 10) different from the
+ * label (15) so this mistake cannot hide again.
+ *
+ * Never logs passwords, keys or vault data — lengths, class names and
+ * boolean states only. Passwords are patterned and built at run time.
+ */
+@RunWith(AndroidJUnit4::class)
+class AutofillAuthRealClockTest {
+
+    private companion object {
+        const val LOG_TAG = "AutofillRealClock"
+    }
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context: Context = instrumentation.targetContext
+
+    /** Patterned, low-entropy test passwords — never real credentials.
+     *  Lengths differ from the label "Master password" (15 chars):
+     *  correct = 13, wrong = 10. */
+    private fun testPassword(): String = List(3) { "pw" }.joinToString("-") + "-demo"
+    private fun wrongPassword(): String = List(2) { "xx" }.joinToString("-") + "-nope"
+
+    private var gateActivity: FragmentActivity? = null
+
+    @Before
+    fun freshState() {
+        StoreFile(context).delete()
+        SecretsStore(context).clear()
+        SharedVaultSession.drop()
+        ActivityScenario.launch(MainActivity::class.java).use { mainScenario ->
+            mainScenario.onActivity { gateActivity = it }
+        }
+        val gate = BiometricGate(gateActivity!!)
+        val repo = AndroidVaultRepository(context, gate)
+        Assume.assumeTrue(
+            "needs AuthKind.NONE (no biometric/device credential enrolled)",
+            repo.authKind() == AuthKind.NONE,
+        )
+    }
+
+    /** Create a real account with one login item so origin matching is meaningful. */
+    private fun createAccount() {
+        val gate = BiometricGate(gateActivity!!)
+        val repo = AndroidVaultRepository(context, gate)
+        runBlocking {
+            val secrets = repo.createAccount(testPassword())
+            repo.persistAccount(secrets)
+            repo.addItem(
+                com.studge.pass.vault.ItemInputData(
+                    kind = "login",
+                    fields = listOf(
+                        com.studge.pass.vault.FieldEntryData("title", "Demo Bank"),
+                        com.studge.pass.vault.FieldEntryData("username", "demo.user"),
+                        com.studge.pass.vault.FieldEntryData("password", testPassword()),
+                    ),
+                    urls = listOf("https://bank.example/login"),
+                    tags = emptyList(),
+                    favourite = false,
+                ),
+            )
+            repo.lock()
+        }
+    }
+
+    private fun launchAuth(): ActivityScenario<AutofillAuthActivity> =
+        ActivityScenario.launch(Intent(context, AutofillAuthActivity::class.java))
+
+    /**
+     * Finds the REAL editable password field: taps the label area (which
+     * sits inside the field bounds and focuses the input — proven by the
+     * IME opening), then returns the focused node. The label node itself is
+     * a non-focusable TextView and must never be used for text reads or
+     * setText. Logs the focused node's class name once per call site.
+     */
+    private fun findPasswordField(device: UiDevice, tag: String): UiObject2 {
+        val label = device.findObject(By.text(context.getString(R.string.master_password)))
+            ?: throw AssertionError("password label not found")
+        label.click()
+        val focused = device.wait(Until.findObject(By.focused(true)), 10_000)
+            ?: throw AssertionError("no focused node after tapping the field area")
+        Log.i(tag, "field node class=${focused.className} focused=${focused.isFocused}")
+        return focused
+    }
+
+    /** Current text length of the REAL field, or -1 when unreadable. Content never logged. */
+    private fun fieldLength(device: UiDevice): Int {
+        val field = device.findObject(By.focused(true)) ?: return -1
+        return runCatching { field.text?.length ?: -1 }.getOrDefault(-1)
+    }
+
+    @Test
+    fun unlockFlowRunsOnTheNormalClock() {
+        createAccount()
+        launchAuth().use { scenario ->
+            val device = UiDevice.getInstance(instrumentation)
+            val titleText = context.getString(R.string.unlock_to_fill_title)
+            device.wait(Until.findObject(By.textContains(titleText)), 25_000)
+                ?: throw AssertionError("auth activity title not found")
+
+            // Focus the real password field like a real user: the IME opens.
+            val field = findPasswordField(device, LOG_TAG)
+            assertTrue("IME should open on field focus", waitForImeShown(10_000))
+
+            // Real key events with the IME open (soft-keyboard user).
+            instrumentation.sendStringSync(wrongPassword())
+            instrumentation.waitForIdleSync()
+            val typedLen = pollUntil(10_000) { fieldLength(device) == wrongPassword().length }
+            Log.i(LOG_TAG, "real field length after typing = ${fieldLength(device)} (wrong password is ${wrongPassword().length} chars, label is 15)")
+            assertTrue("typed text did not reach the real field", typedLen)
+
+            // On the normal clock the button must recompose to enabled.
+            val enabled = pollUntil(15_000) { findUnlockButton(device)?.isEnabled == true }
+            Log.i(LOG_TAG, "Unlock enabled after typing = $enabled")
+            assertTrue("Unlock did not become enabled on the normal clock", enabled)
+
+            // Tap once; the wrong-password error must appear.
+            findUnlockButton(device)!!.click()
+            val errorShown = pollUntil(30_000) {
+                device.findObject(By.text(context.getString(R.string.unlock_failed))) != null
+            }
+            Log.i(LOG_TAG, "error shown after single tap = $errorShown")
+            assertTrue("error text did not appear after the tap", errorShown)
+            assertTrue(
+                "activity must stay open on a wrong password",
+                scenario.state == Lifecycle.State.RESUMED,
+            )
+
+            // Clear the REAL field with real key events until it is empty:
+            // re-focus, cursor to end, then backspace until the real field
+            // reads empty (bounded by the wrong password length + margin).
+            findPasswordField(device, LOG_TAG)
+            device.pressKeyCode(KeyEvent.KEYCODE_MOVE_END)
+            var cleared = false
+            var presses = 0
+            val maxPresses = wrongPassword().length + 12
+            while (presses < maxPresses && !cleared) {
+                device.pressKeyCode(KeyEvent.KEYCODE_DEL)
+                presses++
+                cleared = pollUntil(1_500) { fieldLength(device) == 0 }
+            }
+            Log.i(LOG_TAG, "real field cleared after $presses DEL presses = $cleared (len=${fieldLength(device)})")
+            assertTrue("real field did not clear with real key events", cleared)
+            // The button must be disabled while the real field is empty.
+            val disabledWhenEmpty = pollUntil(10_000) { findUnlockButton(device)?.isEnabled == false }
+            Log.i(LOG_TAG, "Unlock disabled while real field empty = $disabledWhenEmpty")
+            assertTrue("Unlock must be disabled while the password field is empty", disabledWhenEmpty)
+
+            // Type the correct password (13 chars, label is 15), wait for
+            // enabled, tap once, and the screen must close.
+            findPasswordField(device, LOG_TAG)
+            instrumentation.sendStringSync(testPassword())
+            instrumentation.waitForIdleSync()
+            val typedCorrect = pollUntil(10_000) { fieldLength(device) == testPassword().length }
+            Log.i(LOG_TAG, "real field length after correct password = ${fieldLength(device)} (expected ${testPassword().length})")
+            assertTrue("correct password did not reach the real field", typedCorrect)
+            val enabled2 = pollUntil(15_000) { findUnlockButton(device)?.isEnabled == true }
+            Log.i(LOG_TAG, "Unlock re-enabled for correct password = $enabled2")
+            assertTrue("Unlock did not re-enable for the correct password", enabled2)
+            findUnlockButton(device)!!.click()
+            val closed = pollUntil(30_000) { scenario.state == Lifecycle.State.DESTROYED }
+            Log.i(LOG_TAG, "screen closed after correct password = $closed")
+            assertTrue("screen did not close after the correct password", closed)
+        }
+    }
+
+    /**
+     * Accessibility SetText on the REAL password field (founder question,
+     * Part 2.4): earlier probes called setText on the label TextView by
+     * mistake (a no-op by design), so those results were not evidence.
+     * This test targets the real focused field and asserts the answer:
+     * setText("") clears it and setText replaces the text — the action a
+     * screen reader or password tool uses works on this field.
+     */
+    @Test
+    fun accessibilitySetTextWorksOnTheRealField() {
+        createAccount()
+        launchAuth().use { scenario ->
+            val device = UiDevice.getInstance(instrumentation)
+            val titleText = context.getString(R.string.unlock_to_fill_title)
+            device.wait(Until.findObject(By.textContains(titleText)), 25_000)
+                ?: throw AssertionError("auth activity title not found")
+            val field = findPasswordField(device, LOG_TAG)
+            Log.i(
+                LOG_TAG,
+                "A11Y: real field class=${field.className} focusable=${field.isFocusable} " +
+                    "enabled=${field.isEnabled} clickable=${field.isClickable}",
+            )
+            assertEquals("android.widget.EditText", field.className)
+            instrumentation.sendStringSync(wrongPassword())
+            instrumentation.waitForIdleSync()
+            val typed = pollUntil(15_000) { fieldLength(device) == wrongPassword().length }
+            assertTrue("typed text did not reach the real field", typed)
+
+            // setText("") on the REAL field must clear it.
+            val fresh = findPasswordField(device, LOG_TAG)
+            fresh.text = ""
+            val cleared = pollUntil(8_000) { fieldLength(device) == 0 }
+            Log.i(LOG_TAG, "A11Y: setText(\"\") on the real field cleared it = $cleared")
+            assertTrue("a11y setText(\"\") must clear the real field", cleared)
+
+            // setText with a replacement value must replace the text.
+            val fresh2 = findPasswordField(device, LOG_TAG)
+            fresh2.text = "zz"
+            val replaced = pollUntil(8_000) { fieldLength(device) == 2 }
+            Log.i(LOG_TAG, "A11Y: setText replacement on the real field = $replaced (len=${fieldLength(device)})")
+            assertTrue("a11y setText must replace the real field text", replaced)
+        }
+    }
+
+    /** Single lookup of the clickable Unlock button (walk up from the label). */
+    private fun findUnlockButton(device: UiDevice): UiObject2? {
+        val label = device.findObject(By.text(context.getString(R.string.unlock))) ?: return null
+        var node: UiObject2? = label
+        while (node != null && !node.isClickable) node = node.parent
+        return if (node?.isClickable == true) node else null
+    }
+
+    /** Bounded poll on the normal clock — no Compose rule anywhere in this class. */
+    private fun pollUntil(timeoutMillis: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            if (runCatching(condition).getOrDefault(false)) return true
+            Thread.sleep(300L)
+        }
+        return false
+    }
+
+    private fun shell(cmd: String): String = ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(cmd),
+    ).bufferedReader().readText()
+
+    /** Poll dumpsys until the system reports the IME shown. */
+    private fun waitForImeShown(timeoutMillis: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            if (shell("dumpsys input_method").contains("mInputShown=true")) return true
+            Thread.sleep(300L)
+        }
+        return false
+    }
+}

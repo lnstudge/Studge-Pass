@@ -260,20 +260,25 @@ jobs:
           adb wait-for-device
       - name: Steady the device (animations off, stay awake, unlocked)
         run: |
-          adb shell settings put system window_animation_scale 0
-          adb shell settings put system transition_animation_scale 0
+          # Window/transition/animator scales are read from the GLOBAL
+          # namespace; writing them to `system` is a silent no-op (proven by
+          # readback in the 13b diagnostics). Write all three to global and
+          # read back to confirm.
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
+          echo "readback: window=$(adb shell settings get global window_animation_scale | tr -d '\r') transition=$(adb shell settings get global transition_animation_scale | tr -d '\r') animator=$(adb shell settings get global animator_duration_scale | tr -d '\r')"
           adb shell svc power stayon true || true
           adb shell input keyevent 82
           adb shell wm dismiss-keyguard || true
       # One class per Gradle call, each from cleared app state, so one failure
       # neither stops the others nor hides behind a shared process. The step
       # fails at the end if any class failed.
-      - name: Instrumented tests (persistence, auth flow, autofill e2e)
+      - name: Instrumented tests (persistence, auth flow, autofill e2e, unlock form)
         run: |
           cd android
           status=0
-          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest; do
+          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest com.studge.pass.AutofillAuthRealClockTest com.studge.pass.UnlockFormDoneActionTest com.studge.pass.PasswordSavedStateTest; do
             echo "=== $cls ==="
             adb shell pm clear com.studge.pass || true
             ./gradlew --no-daemon connectedDebugAndroidTest \
