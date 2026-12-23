@@ -15,6 +15,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiObject2
+import androidx.test.uiautomator.Until
 import com.studge.pass.autofill.AutofillAuthActivity
 import com.studge.pass.ui.BiometricGate
 import com.studge.pass.vault.AndroidVaultRepository
@@ -24,6 +28,7 @@ import com.studge.pass.vault.StoreFile
 import com.studge.pass.vault.SecretsStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -152,6 +157,79 @@ class AutofillAuthFlowTest {
             composeRule.onNodeWithText(context.getString(R.string.unlock)).performClick()
             waitDestroyed(scenario)
         }
+    }
+
+    /**
+     * App-fix regression (CI evidence 2026-12-23): with the keyboard open,
+     * the Unlock button must stay reachable — a real input-pipeline tap at
+     * its visible center must reach the button (wrong password -> error
+     * text), not land on the IME window. Guards UnlockForm's imePadding /
+     * scroll and the activities' adjustResize.
+     */
+    @Test
+    fun unlockButtonReachableWithKeyboardOpen() {
+        createAccount()
+        launchAuth().use { scenario ->
+            val device = UiDevice.getInstance(instrumentation)
+            // Real tap on the password field: focuses it and opens the IME.
+            val field = device.wait(
+                Until.findObject(By.text(context.getString(R.string.master_password))),
+                15_000,
+            ) ?: throw AssertionError("password field not found")
+            field.click()
+            assertTrue("IME must be open for this test", waitForImeShown(10_000))
+            // Real key events into the focused field (wrong password).
+            instrumentation.sendStringSync(wrongPassword())
+            instrumentation.waitForIdleSync()
+            // The button must be enabled and clickable with stable bounds.
+            val button = waitForClickableUnlock(device, 15_000)
+                ?: throw AssertionError("Unlock button not clickable with the IME open")
+            val bounds = button.visibleBounds
+            device.click(bounds.centerX(), bounds.centerY())
+            // The tap must reach the button: wrong password -> error text.
+            val error = device.wait(
+                Until.findObject(By.text(context.getString(R.string.unlock_failed))),
+                15_000,
+            )
+            assertNotNull("tap with the IME open must reach the Unlock button", error)
+            assertTrue(
+                "wrong password must not close the auth activity",
+                scenario.state == Lifecycle.State.RESUMED,
+            )
+            // Leave a clean window stack for later tests.
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        }
+    }
+
+    /** Poll dumpsys until the system reports the IME shown. */
+    private fun waitForImeShown(timeoutMillis: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            val out = ParcelFileDescriptor.AutoCloseInputStream(
+                instrumentation.uiAutomation.executeShellCommand("dumpsys input_method"),
+            ).bufferedReader().readText()
+            if (out.contains("mInputShown=true")) return true
+            Thread.sleep(300L)
+        }
+        return false
+    }
+
+    /** The clickable Unlock button (walk up from the label), stable bounds. */
+    private fun waitForClickableUnlock(device: UiDevice, timeoutMillis: Long): UiObject2? {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        var lastBounds: android.graphics.Rect? = null
+        while (System.currentTimeMillis() < deadline) {
+            val label = device.findObject(By.text(context.getString(R.string.unlock)))
+            var node: UiObject2? = label
+            while (node != null && !node.isClickable) node = node.parent
+            if (node != null && node.isClickable) {
+                val bounds = node.visibleBounds
+                if (bounds == lastBounds) return node
+                lastBounds = bounds
+            }
+            Thread.sleep(400L)
+        }
+        return null
     }
 
     @Test

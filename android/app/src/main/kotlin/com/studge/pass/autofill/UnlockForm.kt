@@ -6,7 +6,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -41,6 +44,12 @@ fun UnlockForm(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            // Keep the Unlock button reachable while the keyboard is open:
+            // pad against the IME and let the form scroll on short screens
+            // (CI evidence 2026-12-23: the centered button sat under the
+            // IME and taps landed on the keyboard window instead).
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(StudgeColors.space6),
         verticalArrangement = Arrangement.Center,
     ) {

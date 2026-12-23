@@ -63,6 +63,7 @@
             android:name=".autofill.SaveConfirmActivity"
             android:exported="false"
             android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.StudgePass.SaveDialog" />
 
         <!--
@@ -77,6 +78,7 @@
             android:name=".autofill.AutofillAuthActivity"
             android:exported="false"
             android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.StudgePass" />
     </application>
 
