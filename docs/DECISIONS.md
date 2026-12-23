@@ -1402,6 +1402,37 @@ with the approved SPEC; the founder approves them by merging PR #47.
   rebuild-from-scratch semantics silently dropped data on every edit.
 - **Status:** Approved by founder (13a M2, during implementation).
 
+## D-1317 — Mockup gap-closure tokens: scrim replaces the hard-coded overlay; six missing brand colours added (design tokens PR)
+
+- **Decision:** (1) The dialog overlay scrim is the token `color.scrim`
+  (`brand.scrim` = `#0A0A0D` at 55% alpha, the value the approved mockup
+  uses in both themes) instead of the hard-coded `rgb(0 0 0 / 0.45)` that
+  `.sd-overlay` carried — components must not hold literal colours.
+  (2) Six brand colours that appear in the approved mockup export
+  (`D:\dev\studge-figma-export\TOKENS.md`, counted across the 109 ready
+  designs) but had no token are added to `tokens/base.json` with their
+  mockup use counts documented in the PR: `coal` `#111111` (light-theme
+  fill, 246 uses), `graphite` `#161614` (icon, 30), `olive` `#49640F`
+  (light-theme text, 17), `dusk` `#302C42` (stroke, 14), `lilac` `#C5B8FF`
+  (light fill, 11), `scrim` `#0A0A0D8C` (overlay fill, 7). They are
+  additive; no existing token value changed.
+- **Why:** the design bar forbids hard-coded colours in components and
+  requires proposing a token when a mockup value is missing; the mockup is
+  the approved design source (D-0605 line). Numbering note: D-1314..D-1316
+  are reserved for the unmerged autofill PR (#109), so this entry takes
+  D-1317 to avoid duplicate decision numbers at merge time.
+- **Open proposals for the founder (not applied here):** the mockup's type
+  scale is more granular than the repo's (it uses 11/13/15/17/18/21/22/24/
+  26/27/32/36/48 px steps the repo lacks) and its corner radii are likewise
+  finer (3/4/16/18/21/22/23/40/42 vs the repo's 8/14/20/26/pill). Retuning
+  those scales changes every screen, so they are proposed — not applied —
+  pending the founder's OK before the shared-components PR uses them.
+- **Affects:** `design/tokens/base.json`, `design/tokens/light.json`,
+  `design/tokens/dark.json`, `design/src/styles/components.css`
+  (`.sd-overlay`), generated `design/src/styles/tokens.css`,
+  `design/src/generated/tokens.ts`, `design/compose/Colors*.kt`.
+- **Status:** Proposed (design tokens PR; founder reviews before merge).
+
 ## D-0605 — Studge Pass shares the Studge 2FA look
 
 - **Decision:** the palette, type, corners and flat surfaces follow Studge 2FA.

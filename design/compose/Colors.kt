@@ -26,6 +26,12 @@ object StudgeColors {
     val brandMuted = Color(0xFFEAEAE6)
     val brandMint = Color(0xFFE5F3C9)
     val brandPure = Color(0xFFFFFFFF)
+    val brandCoal = Color(0xFF111111)
+    val brandGraphite = Color(0xFF161614)
+    val brandOlive = Color(0xFF49640F)
+    val brandDusk = Color(0xFF302C42)
+    val brandLilac = Color(0xFFC5B8FF)
+    val brandScrim = Color(0x8C0A0A0D)
     val fontFamilyUi = "Geist"
     val fontFamilyMono = "Geist Mono"
     val fontSizeXs = 12.sp
@@ -60,17 +66,17 @@ object StudgeColors {
     val radiusL = 20.dp
     val radiusXl = 26.dp
     val radiusPill = 999.dp
-    val elevationSmColor = Color(0xFF101112)
+    val elevationSmColor = Color(0x14101112)
     val elevationSmOffsetX = 0.dp
     val elevationSmOffsetY = 1.dp
     val elevationSmBlur = 2.dp
     val elevationSmSpread = 0.dp
-    val elevationMdColor = Color(0xFF101112)
+    val elevationMdColor = Color(0x1F101112)
     val elevationMdOffsetX = 0.dp
     val elevationMdOffsetY = 4.dp
     val elevationMdBlur = 12.dp
     val elevationMdSpread = 0.dp
-    val elevationLgColor = Color(0xFF101112)
+    val elevationLgColor = Color(0x29101112)
     val elevationLgOffsetX = 0.dp
     val elevationLgOffsetY = 12.dp
     val elevationLgBlur = 32.dp
@@ -109,4 +115,5 @@ object StudgeColors {
     val colorCritical = Color(0xFFB53327)
     val colorCriticalFg = Color(0xFFFFFFFF)
     val colorFocusRing = Color(0xFF5846A0)
+    val colorScrim = Color(0x8C0A0A0D)
 }

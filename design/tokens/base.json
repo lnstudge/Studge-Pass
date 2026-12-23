@@ -21,7 +21,13 @@
     "edge": { "$value": "#DEDFDB" },
     "muted": { "$value": "#EAEAE6" },
     "mint": { "$value": "#E5F3C9" },
-    "pure": { "$value": "#FFFFFF" }
+    "pure": { "$value": "#FFFFFF" },
+    "coal": { "$value": "#111111" },
+    "graphite": { "$value": "#161614" },
+    "olive": { "$value": "#49640F" },
+    "dusk": { "$value": "#302C42" },
+    "lilac": { "$value": "#C5B8FF" },
+    "scrim": { "$value": "#0A0A0D8C" }
   },
   "font": {
     "family": {

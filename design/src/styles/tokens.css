@@ -22,6 +22,12 @@
   --brand-muted: #eaeae6;
   --brand-mint: #e5f3c9;
   --brand-pure: #ffffff;
+  --brand-coal: #111111;
+  --brand-graphite: #161614;
+  --brand-olive: #49640f;
+  --brand-dusk: #302c42;
+  --brand-lilac: #c5b8ff;
+  --brand-scrim: rgba(10, 10, 13, 0.55);
   --font-family-ui: Geist;
   --font-family-mono: Geist Mono;
   --font-size-xs: 12px;
@@ -94,6 +100,7 @@
   --color-critical: #b53327;
   --color-critical-fg: #ffffff;
   --color-focus-ring: #5846a0;
+  --color-scrim: rgba(10, 10, 13, 0.55);
 }
 
 /* Dark theme: designed separately in tokens/dark.json, not an inversion. */
@@ -119,6 +126,7 @@
   --color-critical: #ff9888;
   --color-critical-fg: #101112;
   --color-focus-ring: #c2baff;
+  --color-scrim: rgba(10, 10, 13, 0.55);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -144,5 +152,6 @@
       --color-critical: #ff9888;
       --color-critical-fg: #101112;
       --color-focus-ring: #c2baff;
+      --color-scrim: rgba(10, 10, 13, 0.55);
   }
 }

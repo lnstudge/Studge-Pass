@@ -21,7 +21,13 @@ export const tokens = {
     "edge": "#DEDFDB",
     "muted": "#EAEAE6",
     "mint": "#E5F3C9",
-    "pure": "#FFFFFF"
+    "pure": "#FFFFFF",
+    "coal": "#111111",
+    "graphite": "#161614",
+    "olive": "#49640F",
+    "dusk": "#302C42",
+    "lilac": "#C5B8FF",
+    "scrim": "#0A0A0D8C"
   },
   "font": {
     "family": {
@@ -159,7 +165,8 @@ export const tokens = {
     "warningFg": "#FFFFFF",
     "critical": "#B53327",
     "criticalFg": "#FFFFFF",
-    "focusRing": "#5846A0"
+    "focusRing": "#5846A0",
+    "scrim": "#0A0A0D8C"
   }
 } as const;
 
@@ -185,5 +192,6 @@ export const darkColor = {
   "warningFg": "#101112",
   "critical": "#FF9888",
   "criticalFg": "#101112",
-  "focusRing": "#C2BAFF"
+  "focusRing": "#C2BAFF",
+  "scrim": "#0A0A0D8C"
 } as const;
