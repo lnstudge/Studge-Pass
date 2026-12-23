@@ -592,7 +592,11 @@ curl -s -X DELETE http://127.0.0.1:8787/v1/sessions/current \
 
 ## Caddy example
 
-Place this in `Caddyfile` (Caddy 2.9+). The relay handles auth; Caddy terminates TLS.
+The compose stack in [`deploy/compose.yml`](../deploy/compose.yml) ships
+[`deploy/Caddyfile`](../deploy/Caddyfile) (Caddy 2.11+): it terminates TLS and
+proxies to the relay over the internal Docker network. For a non-Docker run in
+front of a loopback listener, place this in a `Caddyfile` (Caddy 2.9+). The relay
+handles auth; Caddy terminates TLS.
 
 ```caddy
 relay.example.com {
@@ -607,23 +611,34 @@ relay.example.com {
 ```
 
 Run the relay with `STUDGE_RELAY_CONFIG=/etc/studge-relay/relay.toml studge-relay`.
+The log level is set with `RUST_LOG` (for example `RUST_LOG=info`); set
+`STUDGE_RELAY_LOG_JSON=true` for JSON logs.
 See the [relay configuration reference](../relay/README.md) for all TOML keys.
 
 ---
 
 ## Running in Docker
 
-See [`docker-compose.yml`](../docker-compose.yml) for the full stack (relay + Caddy).
+See [`deploy/compose.yml`](../deploy/compose.yml) for the full stack (relay + Caddy):
+copy `deploy/compose.yml` and `deploy/Caddyfile` to the server, set `RELAY_VERSION`
+and `RELAY_DOMAIN` in `.env`, and put the KT log key at `secrets/kt-log-key.bin`.
+`deploy/backup.sh` (with the included systemd service/timer) takes the encrypted
+backup.
 
 ```bash
 # Build the image
 docker build -t studge-relay .
 
-# Quick smoke test
-docker run --rm -p 8787:8787 studge-relay
+# Quick smoke test — the relay refuses to start without a KT log key (D-1105),
+# so generate a throwaway one for the test and delete it afterwards:
+head -c 32 /dev/urandom > kt-log-key.bin
+docker run --rm -p 8787:8787 \
+  -v "$PWD/kt-log-key.bin:/run/studge/kt-log-key.bin:ro" \
+  studge-relay
 curl http://localhost:8787/health
 ```
 
 For production: mount a persistent volume at `/data` for the SQLite database and the
-OPAQUE server-setup key file. The relay runs as a non-root user (`nobody`) inside the
+OPAQUE server-setup key file, and mount the KT log key read-only at
+`/run/studge/kt-log-key.bin`. The relay runs as a non-root user (`nobody`) inside the
 image.

@@ -4,6 +4,11 @@
 # Shell scripts must keep LF endings to run in WSL/Linux
 *.sh text eol=lf
 
+# Deployment files are consumed by Linux tools (Docker, Caddy, systemd,
+# bash); keep LF even though they are edited on Windows.
+Dockerfile text eol=lf
+deploy/** text eol=lf
+
 # Binary files
 *.png binary
 *.ico binary

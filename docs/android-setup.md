@@ -32,7 +32,9 @@ reached 87 GB). Everything bulky now lives on **D:** and must stay there:
   `npm config set cache D:\DevCache\npm-cache` (user `.npmrc`).
 - **Stays on C: by choice:** the MinGW gnu host toolchain
   (`C:\Users\<user>\mingw64`, ~1 GB) — required for
-  `stable-x86_64-pc-windows-gnu` host builds.
+  `stable-x86_64-pc-windows-gnu` host builds. Keep `C:\Users\<user>\mingw64\bin`
+  on the user PATH: without it cold host builds fail (no assembler or
+  linker — gcc/as/dlltool all live in that bin folder).
 - **Known small remainders on C::** `%USERPROFILE%\.android` emulator
   config (~300 MB; only `avd\` moved, via `ANDROID_AVD_HOME`), pnpm's
   `config\config.yaml`, and app caches unrelated to this project.

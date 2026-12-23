@@ -1545,6 +1545,37 @@ Two M2 repository bugs found by the Phase 13b e2e, fixed on main first so
   colliding with the in-flight 13b docs — next free R-number after 13b
   lands.
 
+## Relay deployability fix (branch fix/relay-deployment, PR #111)
+
+- **Problem**: the relay on main could not be deployed — every sign-up and
+  login answered HTTP 500 (`main.rs` served the router without
+  `into_make_service_with_connect_info` while handlers extract
+  `ConnectInfo`; the in-process suites attach it themselves, so they never
+  caught it), the Dockerfile missed newer workspace members so
+  `docker build` failed, the compose file never set
+  `STUDGE_RELAY_KT_LOG_KEY_PATH`, SIGTERM was ignored, and the docs pointed
+  at env vars the relay rejects.
+- **Fix**: `main.rs` attaches `ConnectInfo` and handles SIGTERM;
+  `relay/tests/deploy_smoke.rs` spawns the real binary and asserts a
+  malformed `/v1/register/start` answers 400 (fails with 500 on unpatched
+  main — proven locally and in CI on the proof commit); `config.rs`
+  accepts and ignores `STUDGE_RELAY_CONFIG`; new `Dockerfile` +
+  `.dockerignore`, `deploy/` (compose, Caddyfile, encrypted backup script
+  + systemd timer) and `.github/workflows/relay-image.yml` (PRs: build +
+  smoke only; `relay-v*` tags: a separate push job that pushes the exact
+  smoke-tested image). Root `docker-compose.yml` + `Caddyfile` removed;
+  `docs/relay-api.md` updated. Historical planning docs and old PROGRESS
+  rows left untouched.
+- **Checks**: cargo fmt --check, clippy -p studge-relay --all-targets
+  -D warnings, cargo test -p studge-relay --no-fail-fast (all suites
+  including the new deploy smoke), cargo deny, gitleaks on the branch
+  range — run locally; full workspace, image build and smoke test run in
+  CI (Docker is not installed on the dev PC).
+- **Environment note**: host Rust builds need `C:\Users\<user>\mingw64\bin`
+  on the user PATH (see docs/android-setup.md); the entry was missing on
+  this PC and was restored — without it cold host builds fail (no
+  assembler/linker).
+
 ## Pre-release checklist (founder, private keys — never in the repo)
 
 - [ ] Sites dataset signing key: generate with `node tools/build-sites.mjs

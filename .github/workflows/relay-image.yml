@@ -1,0 +1,129 @@
+name: Relay image
+
+on:
+  push:
+    tags: ["relay-v*"]
+  pull_request:
+    paths:
+      - "relay/**"
+      - "core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "deploy/**"
+      - ".github/workflows/relay-image.yml"
+
+# Read-only by default. Only the push job (relay-v* tags only) gets
+# packages: write; on pull requests nothing logs in or pushes.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build (fixed local tag, never the branch or ref name)
+        run: docker build -t studge-relay:ci .
+      - name: Save the image so later jobs test and push this exact build
+        run: docker save studge-relay:ci -o /tmp/studge-relay-ci.tar
+      - name: Hand the image to the smoke and push jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: studge-relay-ci-image
+          path: /tmp/studge-relay-ci.tar
+          retention-days: 1
+
+  smoke:
+    name: smoke test and deploy-file validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the built image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: studge-relay-ci-image
+          path: /tmp
+      - name: Load the exact image that was built
+        run: docker load -i /tmp/studge-relay-ci.tar
+      - name: Validate deploy files
+        run: |
+          set -euo pipefail
+          bash -n deploy/backup.sh
+          RELAY_VERSION=0.0.0 RELAY_DOMAIN=relay.example.com \
+            docker compose -f deploy/compose.yml config > /dev/null
+          docker run --rm -e RELAY_DOMAIN=relay.example.com \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.11-alpine caddy validate --config /etc/caddy/Caddyfile
+      - name: Smoke test (health, 400 not 500, clean SIGTERM stop)
+        run: |
+          set -euo pipefail
+          # Throwaway KT log key, generated at runtime — never committed.
+          head -c 32 /dev/urandom > /tmp/kt.bin && chmod 444 /tmp/kt.bin
+          cid=$(docker run -d --name smoke -p 8787:8787 \
+            -v /tmp/kt.bin:/run/studge/kt-log-key.bin:ro studge-relay:ci)
+          trap 'docker logs "$cid" 2>/dev/null || true' ERR
+          # Wait for /health, up to 30 s (no fixed sleep).
+          healthy=""
+          for _ in $(seq 1 30); do
+            if curl -fsS -m 2 http://127.0.0.1:8787/health > /dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$healthy" ]; then
+            echo "relay did not answer /health within 30 s"
+            docker logs "$cid" || true
+            exit 1
+          fi
+          # Sign-up must answer 400 (bad payload), not 500 (ConnectInfo missing).
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/v1/register/start \
+            -H 'content-type: application/json' \
+            -d '{"account_id":"aabbccddeeff00112233445566778899","registration_request":"AAAA"}')
+          if [ "$code" != "400" ]; then
+            echo "expected 400 from /v1/register/start, got $code"
+            docker logs "$cid" || true
+            exit 1
+          fi
+          # docker stop sends SIGTERM; the relay must exit 0, not hang until
+          # the SIGKILL timeout (which would exit 137).
+          docker stop -t 10 "$cid" > /dev/null
+          stop_code=$(docker wait "$cid")
+          if [ "$stop_code" != "0" ]; then
+            echo "docker stop exit code $stop_code — SIGTERM not handled cleanly"
+            docker logs "$cid" || true
+            exit 1
+          fi
+          echo "smoke test passed: /health ok, register/start answered 400, SIGTERM stop exit 0"
+
+  push:
+    name: push image to ghcr (relay-v* tags only)
+    if: startsWith(github.ref, 'refs/tags/relay-v')
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the image that passed the smoke test
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: studge-relay-ci-image
+          path: /tmp
+      - name: Load the exact tested image (no rebuild)
+        run: docker load -i /tmp/studge-relay-ci.tar
+      - name: Log in to ghcr
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push the tested image under the release version
+        run: |
+          docker tag studge-relay:ci "ghcr.io/lnstudge/studge-relay:${GITHUB_REF_NAME#relay-v}"
+          docker push "ghcr.io/lnstudge/studge-relay:${GITHUB_REF_NAME#relay-v}"
