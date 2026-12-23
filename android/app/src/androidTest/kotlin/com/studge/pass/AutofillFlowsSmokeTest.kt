@@ -230,7 +230,7 @@ class AutofillFlowsSmokeTest {
             )
             val tb = title.visibleBounds
             device.click(tb.centerX(), tb.centerY())
-            waitForImeHidden(10_000)
+            waitForImeHidden(20_000)
             // The real clickable button (walk up from the label), with
             // bounds stable across two fresh lookups.
             val button = waitForStableClickableUnlock(titleText, unlockText, 15_000)
@@ -261,14 +261,33 @@ class AutofillFlowsSmokeTest {
         throw AssertionError("unlock tap had no effect after $maxAttempts attempts")
     }
 
-    /** Poll dumpsys until the IME reports hidden (mInputShown=false). */
+    /**
+     * Wait until the IME window is truly gone from the screen.
+     * mInputShown flips to false as soon as the hide STARTS; on a loaded
+     * emulator the hide animation can stay on screen for seconds and
+     * swallow taps meant for the button underneath (CI evidence
+     * 2026-12-23: every click landed on the sliding-out IME window —
+     * FrameTracker logged IME_INSETS_ANIMATION timeouts right after each
+     * click). So poll the window list until the InputMethod window reports
+     * no surface and off-screen.
+     */
     private fun waitForImeHidden(timeoutMillis: Long) {
         val deadline = System.currentTimeMillis() + timeoutMillis
         while (System.currentTimeMillis() < deadline) {
-            if (shell("dumpsys input_method").contains("mInputShown=false")) return
+            if (imeWindowGone()) return
             Thread.sleep(300L)
         }
-        Log.i("AutofillE2E", "IME still shown after ${timeoutMillis}ms; continuing")
+        Log.i("AutofillE2E", "IME window still on screen after ${timeoutMillis}ms; continuing")
+    }
+
+    /** True when dumpsys shows no visible InputMethod window surface. */
+    private fun imeWindowGone(): Boolean {
+        val windows = shell("dumpsys window windows")
+        val start = windows.indexOf("u0 InputMethod}:")
+        if (start < 0) return true // no IME window at all
+        val end = windows.indexOf("Window #", start + 1)
+        val block = windows.substring(start, if (end < 0) windows.length else end)
+        return block.contains("mDrawState=NO_SURFACE") && block.contains("isOnScreen=false")
     }
 
     /** Fresh lookup of the clickable Unlock button with stable bounds. */
