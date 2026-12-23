@@ -243,8 +243,11 @@ jobs:
       - name: Start emulator and wait for boot (5 minute bound)
         run: |
           echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
+          # 13b diagnostics run 2: more RAM and cores than run 1's
+          # -memory 2048 / default 2 cores (runner has 4 vCPU, 16 GB).
+          # GPU stays swiftshader_indirect: runners have no host GPU.
           nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
-            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 2048 \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 -cores 3 \
             > /tmp/emulator.log 2>&1 &
           end=$((SECONDS+300))
           while true; do
@@ -260,9 +263,14 @@ jobs:
           adb wait-for-device
       - name: Steady the device (animations off, stay awake, unlocked)
         run: |
-          adb shell settings put system window_animation_scale 0
-          adb shell settings put system transition_animation_scale 0
+          # 13b diagnostics run 2: window/transition scales belong to the
+          # GLOBAL namespace (run 1 readback proved the system-namespace
+          # writes were no-ops: global/* stayed 1.0). Write all three to
+          # global and read back to confirm.
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
+          echo "readback: window=$(adb shell settings get global window_animation_scale | tr -d '\r') transition=$(adb shell settings get global transition_animation_scale | tr -d '\r') animator=$(adb shell settings get global animator_duration_scale | tr -d '\r')"
           adb shell svc power stayon true || true
           adb shell input keyevent 82
           adb shell wm dismiss-keyguard || true
