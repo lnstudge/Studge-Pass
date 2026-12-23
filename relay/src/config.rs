@@ -626,4 +626,127 @@ json = true
             ConfigError::OutOfRange
         );
     }
+
+    #[test]
+    fn toml_1_x_loads_existing_configs_with_identical_values() {
+        // Compatibility proof for the toml 0.9 -> 1.2 bump (PR #59).
+        // Documents that loaded under toml 0.9 must load with the same
+        // values under 1.x, and invalid or unknown settings must behave
+        // exactly as before. toml 1.0.0's only breaking change wraps
+        // Time::second/nanosecond in Option (datetime types), which this
+        // config never uses; 1.1.x/1.2.x are fixes and performance only
+        // (crates/toml/CHANGELOG.md).
+
+        // 1. Full-coverage example document: every settable key.
+        let mut config = RelayConfig::default();
+        config
+            .apply_toml(
+                r#"
+[server]
+listen = "127.0.0.1:9999"
+
+[database]
+path = "/var/lib/studge-relay/relay.db"
+
+[opaque]
+server_setup_path = "/etc/studge-relay/opaque.key"
+
+[limits]
+max_body_bytes = 4194304
+max_ops_per_push = 42
+storage_quota_bytes = 1048576
+request_timeout_seconds = 30
+
+[rates]
+login_per_account_hour = 5
+login_per_ip_hour = 20
+register_per_ip_hour = 3
+push_per_account_minute = 60
+read_per_account_minute = 120
+login_state_ttl_seconds = 600
+
+[cors]
+allowed_origins = ["https://app.example", "tauri://localhost"]
+trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+
+[log]
+json = true
+"#,
+            )
+            .expect("full example config loads");
+        assert_eq!(config.listen.to_string(), "127.0.0.1:9999");
+        assert_eq!(
+            config.database_path,
+            PathBuf::from("/var/lib/studge-relay/relay.db")
+        );
+        assert_eq!(
+            config.server_setup_path,
+            PathBuf::from("/etc/studge-relay/opaque.key")
+        );
+        assert_eq!(config.max_body_bytes, 4_194_304);
+        assert_eq!(config.max_ops_per_push, 42);
+        assert_eq!(config.storage_quota_bytes, 1_048_576);
+        assert_eq!(config.request_timeout_seconds, 30);
+        assert_eq!(config.login_per_account_hour, 5);
+        assert_eq!(config.login_per_ip_hour, 20);
+        assert_eq!(config.register_per_ip_hour, 3);
+        assert_eq!(config.push_per_account_minute, 60);
+        assert_eq!(config.read_per_account_minute, 120);
+        assert_eq!(config.login_state_ttl_seconds, 600);
+        assert_eq!(
+            config.cors_origins,
+            vec!["https://app.example", "tauri://localhost"]
+        );
+        assert_eq!(config.trusted_proxies.len(), 2);
+        assert!(config.log_json);
+        config.validate().expect("full example config is valid");
+
+        // 2. An existing minimal document: absent keys keep defaults.
+        let mut existing = RelayConfig::default();
+        existing
+            .apply_toml("[rates]\nlogin_per_ip_hour = 7\n")
+            .expect("existing config loads");
+        assert_eq!(existing.login_per_ip_hour, 7);
+        assert_eq!(
+            existing.login_per_account_hour,
+            RelayConfig::default().login_per_account_hour
+        );
+        assert_eq!(existing.listen, RelayConfig::default().listen);
+
+        // 3. Invalid settings behave exactly as before.
+        let mut c = RelayConfig::default();
+        assert_eq!(
+            c.apply_toml("[limits\nmax_ops_per_push = 1\n")
+                .expect_err("unclosed section header"),
+            ConfigError::Invalid
+        );
+        assert_eq!(
+            c.apply_toml("[rate_limits]\nmax = 1\n")
+                .expect_err("unknown section"),
+            ConfigError::UnknownSection
+        );
+        assert_eq!(
+            c.apply_toml("[limits]\nmax_ops_per_push = \"many\"\n")
+                .expect_err("wrong type"),
+            ConfigError::Invalid
+        );
+        assert_eq!(
+            c.apply_toml("[limits]\nmax_ops_per_push = -1\n")
+                .expect_err("negative"),
+            ConfigError::OutOfRange
+        );
+        assert_eq!(
+            c.apply_toml("[server]\nlisten = 42\n")
+                .expect_err("wrong type"),
+            ConfigError::Invalid
+        );
+
+        // 4. Unknown keys inside a known section are ignored today
+        //    (pre-existing behaviour, unchanged by the bump): absent keys
+        //    keep their current values. Documented, not changed here.
+        let mut c2 = RelayConfig::default();
+        c2.apply_toml("[limits]\nmax_ops_per_pushh = 42\n")
+            .expect("inner unknown key ignored as before");
+        assert_eq!(c2.max_ops_per_push, RelayConfig::default().max_ops_per_push);
+    }
 }
