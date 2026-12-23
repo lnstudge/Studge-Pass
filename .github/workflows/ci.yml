@@ -240,7 +240,7 @@ jobs:
       # The whole boot wait is bounded at 5 minutes; each adb call is bounded
       # at 10 s so a half-up emulator cannot hang the step. On expiry the
       # emulator log tail is printed before failing.
-      - name: Start emulator and wait for boot (bounded: 5 minutes)
+      - name: Start emulator and wait for boot (5 minute bound)
         run: |
           echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
           nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
