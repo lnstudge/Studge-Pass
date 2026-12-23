@@ -143,17 +143,36 @@ class VaultPersistenceRegressionTest {
 
         val rebuilt = AndroidVaultRepository(context, gate)
         rebuilt.unlock(testPassword())
+        // The read path must never load the leftover temp as the vault.
+        // listItems() order is NOT promised: core materialises items from a
+        // BTreeMap<ItemId, …>, i.e. random-ID order (issue #112), so compare
+        // as a set and verify every item's contents instead of list order.
         assertEquals(
             "the read path must never load the leftover temp as the vault",
-            listOf("Real Item"),
-            rebuilt.listItems().map { it.title },
+            setOf("Real Item"),
+            rebuilt.listItems().map { it.title }.toSet(),
         )
+        assertEquals(1, rebuilt.listItems().size)
 
         rebuilt.addItem(loginInput("Second Item"))
         assertFalse("the next write truncates and removes the stale temp", temp.exists())
-        assertEquals(
-            listOf("Real Item", "Second Item"),
-            rebuilt.listItems().map { it.title },
-        )
+        assertStoreFileParses()
+        val items = rebuilt.listItems()
+        assertEquals("no item may be lost", 2, items.size)
+        assertEquals("no item may be duplicated", 2, items.map { it.id }.toSet().size)
+        assertEquals(setOf("Real Item", "Second Item"), items.map { it.title }.toSet())
+        // Every item's contents must round-trip, independent of list order.
+        for (item in items) {
+            val view = rebuilt.itemView(item.id)
+            assertEquals("login", view.kind)
+            assertEquals(item.title, view.title)
+            assertEquals(listOf("https://bank.example/login"), view.urls)
+            val fields = view.fields.associate { it.name to it.value }
+            assertEquals("demo.user", fields["username"])
+            assertTrue(
+                "password field must be present and marked secret",
+                view.fields.any { it.name == "password" && it.secret },
+            )
+        }
     }
 }
