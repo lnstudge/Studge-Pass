@@ -77,12 +77,24 @@ class PasswordSavedStateTest {
     }
 
     /** The editable text of the field matched by [label] — the field node
-     *  itself, never the separate label TextView. */
+     *  itself, never the separate label TextView. Password fields report
+     *  the VISUALLY TRANSFORMED text (bullets) through semantics, so
+     *  callers compare LENGTHS, never content. */
     private fun editableText(label: String): String {
         val node = composeRule.onNodeWithText(label).fetchSemanticsNode()
         return node.config
             .getOrElse(SemanticsProperties.EditableText) { AnnotatedString("") }
             .text
+    }
+
+    /** Sanity check that typing landed: the field shows exactly as many
+     *  characters as were typed (13, deliberately not the 15-char label). */
+    private fun assertTypedLength(label: String) {
+        assertEquals(
+            "typed input did not land in the field (length check; content is masked)",
+            testPassword().length,
+            editableText(label).length,
+        )
     }
 
     private fun waitForEditableText(label: String, expected: String, timeoutMillis: Long = 10_000) {
@@ -99,7 +111,7 @@ class PasswordSavedStateTest {
             composeRule.onNodeWithText(passwordLabel).performTextInput(testPassword())
             composeRule.onNodeWithText(confirmLabel).performTextInput(testPassword())
             composeRule.waitForIdle()
-            assertEquals(testPassword(), editableText(passwordLabel))
+            assertTypedLength(passwordLabel)
             scenario.recreate()
             waitForEditableText(passwordLabel, "")
             waitForEditableText(confirmLabel, "")
@@ -113,7 +125,7 @@ class PasswordSavedStateTest {
             val label = context.getString(R.string.master_password)
             composeRule.onNodeWithText(label).performTextInput(testPassword())
             composeRule.waitForIdle()
-            assertEquals(testPassword(), editableText(label))
+            assertTypedLength(label)
             scenario.recreate()
             waitForEditableText(label, "")
             composeRule.onNodeWithText(context.getString(R.string.unlock)).assertIsNotEnabled()
@@ -126,7 +138,7 @@ class PasswordSavedStateTest {
             val label = context.getString(R.string.master_password)
             composeRule.onNodeWithText(label).performTextInput(testPassword())
             composeRule.waitForIdle()
-            assertEquals(testPassword(), editableText(label))
+            assertTypedLength(label)
             scenario.recreate()
             waitForEditableText(label, "")
             composeRule.onNodeWithText(context.getString(R.string.unlock)).assertIsNotEnabled()
