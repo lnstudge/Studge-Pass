@@ -42,15 +42,6 @@ export function Settings({
           onValueChange={(theme) => setDraft({ ...draft, theme })}
           options={["system", "light", "dark"].map((v) => ({ value: v, label: t(`settings.themes.${v}`) }))}
         />
-        <SelectField
-          label={t("settings.language")}
-          value={draft.language}
-          onValueChange={(language) => setDraft({ ...draft, language })}
-          options={[
-            { value: "en", label: "English" },
-            { value: "hi", label: "हिन्दी" },
-          ]}
-        />
         <Field label={t("settings.hibp")} hint={t("settings.hibpHint")}>
           <label className="sd-row" style={{ gap: 8, alignItems: "center", minHeight: 44 }}>
             <input

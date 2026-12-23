@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -24,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.vault.AuthKind
 
 /**
@@ -133,7 +133,7 @@ fun SettingsScreen(
         Spacer(Modifier.height(StudgeColors.space6))
 
         if (unlocked) {
-            Button(onClick = onLock, modifier = Modifier.fillMaxWidth()) {
+            PrimaryButton(onClick = onLock, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.settings_lock))
             }
             Spacer(Modifier.height(StudgeColors.space3))

@@ -1634,7 +1634,6 @@ changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
 - `core-ffi` is a UniFFI crate over `studge-core` (D-1301); the native
   libraries are built with cargo-ndk for arm64-v8a, armeabi-v7a and x86_64 and
   copied into `jniLibs` by a script (D-1305).
-- Targets: APK ≤ 20 MB, cold start < 1.5 s on a 3 GB RAM phone, Hindi strings
-  included.
+- Targets: APK ≤ 20 MB, cold start < 1.5 s on a 3 GB RAM phone.
 
 <!-- SPEC-END -->

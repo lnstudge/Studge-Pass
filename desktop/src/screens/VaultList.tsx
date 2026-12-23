@@ -30,6 +30,8 @@ export function VaultList({
 }) {
   const { t } = useTranslation();
   const visible = useMemo(() => filterItems(items, query), [items, query]);
+  // Only the first favourite gets the lime card: one feature per screen.
+  const featured = visible.findIndex((item) => item.favourite);
   return (
     <section aria-label={t("vault.title")} className="sd-stack">
       <Input
@@ -48,8 +50,8 @@ export function VaultList({
         >
           <ProgressBar
             segments={[
-              { value: clipboardSecondsLeft, color: "var(--color-accent)" },
-              { value: Math.max(0, clipboardTotal - clipboardSecondsLeft), color: "var(--color-border)" },
+              { value: clipboardSecondsLeft, color: "var(--color-info)" },
+              { value: Math.max(0, clipboardTotal - clipboardSecondsLeft), color: "var(--color-line)" },
             ]}
           />
         </Banner>
@@ -66,7 +68,7 @@ export function VaultList({
         )
       ) : (
         <div
-          className="sd-stack"
+          className="sd-list"
           role="listbox"
           aria-label={t("vault.title")}
           onMouseLeave={() => onActiveIndex(-1)}
@@ -82,6 +84,7 @@ export function VaultList({
                 title={item.title}
                 subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
                 selected={i === activeIndex}
+                feature={i === featured}
                 onClick={() => onSelect(item.id)}
                 trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />}
               />

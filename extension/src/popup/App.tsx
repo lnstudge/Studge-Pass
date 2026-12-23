@@ -71,24 +71,11 @@ interface RecoveryStatus {
   lockout_warn: boolean;
 }
 
-// Phase 12 banner strings (en/hi; the popup has no i18n framework, so the
-// pair lives here and follows navigator.language).
+// Phase 12 banner strings (the popup has no i18n framework).
 const RECOVERY_STRINGS = {
-  en: {
-    lockoutWarn: "Only one way to unlock remains. Save a recovery kit or arm guardians in the desktop app.",
-    armed: "Guardian recovery is armed (epoch {epoch}). {ways} way(s) to unlock.",
-  },
-  hi: {
-    lockoutWarn: "अनलॉक का केवल एक ही तरीका बचा है। डेस्कटॉप ऐप में रिकवरी किट सेव करें या गार्जियन सेट करें।",
-    armed: "गार्जियन रिकवरी चालू है (युग {epoch})। अनलॉक के {ways} तरीके।",
-  },
+  lockoutWarn: "Only one way to unlock remains. Save a recovery kit or arm guardians in the desktop app.",
+  armed: "Guardian recovery is armed (epoch {epoch}). {ways} way(s) to unlock.",
 } as const;
-
-function recoveryStrings(): { lockoutWarn: string; armed: string } {
-  return navigator.language.toLowerCase().startsWith("hi")
-    ? RECOVERY_STRINGS.hi
-    : RECOVERY_STRINGS.en;
-}
 
 function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -257,11 +244,11 @@ function MainApp() {
           {error && <Banner variant="critical" title={error} />}
 
           {recovery?.lockout_warn && (
-            <Banner variant="warning" title={recoveryStrings().lockoutWarn} />
+            <Banner variant="warning" title={RECOVERY_STRINGS.lockoutWarn} />
           )}
           {recovery && !recovery.lockout_warn && recovery.guardian_set_armed && (
             <Banner variant="info"
-              title={recoveryStrings().armed
+              title={RECOVERY_STRINGS.armed
                 .replace("{epoch}", String(recovery.recovery_epoch))
                 .replace("{ways}", String(recovery.lockout_ways))}
             />
@@ -298,7 +285,7 @@ function MainApp() {
               text="Add your first login from the desktop app or import an export."
             />
           ) : (
-            <div role="list" aria-label="Vault" className="sd-stack">
+            <div role="list" aria-label="Vault" className="sd-list">
               {visible.map((m) => (
                 <div key={m.id} role="listitem">
                   <VaultListRow
@@ -472,7 +459,7 @@ function ItemDetail({
           here (R-0804). Rendered as text, never as HTML. */}
       {totp && (
         <div className="sd-row" style={{ gap: 8 }} aria-live="polite">
-          <code style={{ fontSize: 20, letterSpacing: 4 }}>{totp.code}</code>
+          <code className="sd-totp-code">{totp.code}</code>
           <span className="sd-muted">{totp.remaining_seconds}s</span>
         </div>
       )}

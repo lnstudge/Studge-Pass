@@ -10,7 +10,7 @@ describe("ui state machine", () => {
   it("unlock moves to the vault screen with items", () => {
     const s = reducer(initialState, {
       type: "unlocked",
-      items: [{ id: "ab".repeat(16), kind: "login", title: "Example" }],
+      items: [{ id: "ab".repeat(16), kind: "login", title: "Example", favourite: false }],
     });
     expect(s.unlocked).toBe(true);
     expect(s.screen).toBe("vault");
@@ -49,8 +49,8 @@ describe("ui state machine", () => {
 describe("phase 7 flows", () => {
   it("filterItems matches title and kind, case-insensitively", () => {
     const items = [
-      { id: "ab".repeat(16), kind: "login", title: "Demo Bank" },
-      { id: "cd".repeat(16), kind: "note", title: "PAN card" },
+      { id: "ab".repeat(16), kind: "login", title: "Demo Bank", favourite: false },
+      { id: "cd".repeat(16), kind: "note", title: "PAN card", favourite: false },
     ];
     expect(filterItems(items, "demo")).toHaveLength(1);
     expect(filterItems(items, "NOTE")).toHaveLength(1);

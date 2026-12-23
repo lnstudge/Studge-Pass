@@ -1,0 +1,51 @@
+name: studge
+services:
+  relay:
+    image: ghcr.io/lnstudge/studge-relay:${RELAY_VERSION:?set RELAY_VERSION in .env}
+    restart: unless-stopped
+    environment:
+      STUDGE_RELAY_TRUSTED_PROXIES: "172.30.87.2/32"
+      STUDGE_RELAY_LOG_JSON: "true"
+    volumes:
+      - ./data:/data
+      - ./secrets/kt-log-key.bin:/run/studge/kt-log-key.bin:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3; grep -q '\"ok\"' <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: &logs
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+    networks:
+      internal:
+        ipv4_address: 172.30.87.3
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    depends_on: [relay]
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN in .env}
+    ports:
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-data:/data
+      - ./caddy-config:/config
+    logging: *logs
+    networks:
+      internal:
+        ipv4_address: 172.30.87.2
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.30.87.0/24

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -33,6 +32,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.util.SensitiveClipboard
 import com.studge.pass.vault.AccountSecrets
 
@@ -132,7 +132,7 @@ fun SecretRevealScreen(
             )
         }
         Spacer(Modifier.height(StudgeColors.space4))
-        Button(
+        PrimaryButton(
             onClick = onConfirmSaved,
             enabled = confirmed && !busy,
             modifier = Modifier.fillMaxWidth(),
