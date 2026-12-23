@@ -580,11 +580,8 @@ async fn ip_rate_limit_fires_before_account_buckets_are_created() {
     // all 100 requests in one bucket. No limit or production behaviour changes.
     let pinned = studge_core::crypto::signing::Timestamp::from_unix_seconds(1_800_000_000)
         .expect("pinned timestamp");
-    let (relay, _state) = Relay::start_with_state(
-        studge_relay::RelayConfig::default(),
-        Some(pinned),
-    )
-    .await;
+    let (relay, _state) =
+        Relay::start_with_state(studge_relay::RelayConfig::default(), Some(pinned)).await;
     let per_ip = studge_relay::RelayConfig::default().login_per_ip_hour;
 
     async fn start(relay: &Relay, account_id: [u8; 16]) -> u16 {
