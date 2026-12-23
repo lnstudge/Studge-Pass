@@ -141,7 +141,9 @@ async fn main() -> std::process::ExitCode {
     };
     tracing::info!(%address, "studge-relay listening");
 
-    if axum::serve(listener, router)
+    // The per-IP rate limits read the TCP peer, so it must be attached here.
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    if axum::serve(listener, service)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .is_err()
@@ -152,6 +154,19 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn shutdown_signal() {
+    // Docker and systemd stop a service with SIGTERM, not Ctrl+C.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            tracing::info!("shutting down");
+            return;
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
 }

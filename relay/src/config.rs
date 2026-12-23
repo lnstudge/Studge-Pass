@@ -374,6 +374,10 @@ impl RelayConfig {
                     self.recovery_request_per_account_hour =
                         value.parse().map_err(|_| ConfigError::Invalid)?
                 }
+                // main.rs reads STUDGE_RELAY_CONFIG itself as the TOML file
+                // path (config_path); accept it here so apply_env does not
+                // reject it as an unknown variable.
+                "CONFIG" => {}
                 _ => return Err(ConfigError::UnknownVariable),
             }
         }
@@ -576,6 +580,21 @@ json = true
                 .expect_err("typo"),
             ConfigError::UnknownVariable
         );
+    }
+
+    #[test]
+    fn config_variable_is_accepted_and_ignored() {
+        // main.rs reads STUDGE_RELAY_CONFIG as the TOML file path; apply_env
+        // must accept it without changing any setting.
+        let mut config = RelayConfig::default();
+        config
+            .apply_env([(
+                "STUDGE_RELAY_CONFIG".to_string(),
+                "/etc/studge-relay/relay.toml".to_string(),
+            )])
+            .expect("CONFIG is accepted");
+        assert_eq!(config.listen, RelayConfig::default().listen);
+        assert_eq!(config.database_path, RelayConfig::default().database_path);
     }
 
     #[test]
