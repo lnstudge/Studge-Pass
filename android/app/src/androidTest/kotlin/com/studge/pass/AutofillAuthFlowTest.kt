@@ -3,6 +3,7 @@ package com.studge.pass
 import android.content.Context
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import android.view.autofill.AutofillId
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -200,11 +201,21 @@ class AutofillAuthFlowTest {
             // on this same window opened the IME and accepted key input;
             // every device.click(x, y) was a silent no-op). A real user's
             // finger is not affected by FLAG_SECURE; only injected input is.
+            diagTap("before", button)
             button.click()
+            diagTap("after", button)
             // The tap must reach the button: wrong password -> error text.
+            // 13b diagnostics (diag branch only): wait up to 90 s so a slow
+            // unlock is distinguishable from one that never happened.
+            val waitStart = System.currentTimeMillis()
             val error = device.wait(
                 Until.findObject(By.text(context.getString(R.string.unlock_failed))),
-                15_000,
+                90_000,
+            )
+            Log.i(
+                "DiagTap",
+                "authflow error-wait elapsed=${System.currentTimeMillis() - waitStart}ms " +
+                    "found=${error != null}",
             )
             assertNotNull("tap with the IME open must reach the Unlock button", error)
             assertTrue(
@@ -214,6 +225,34 @@ class AutofillAuthFlowTest {
             // Leave a clean window stack for later tests.
             instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         }
+    }
+
+    /**
+     * 13b diagnostics (diag branch only): screen + hierarchy + button/IME
+     * state around an Unlock tap. Files land in /sdcard/diag and are pulled
+     * by the CI workflow. The auth window sets FLAG_SECURE, so its screencap
+     * is black by design — the hierarchy XML and logged state carry the
+     * evidence.
+     */
+    private fun diagTap(tag: String, button: UiObject2) {
+        fun shell(cmd: String): String = ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand(cmd),
+        ).bufferedReader().readText()
+        runCatching { shell("mkdir -p /sdcard/diag") }
+        runCatching { shell("screencap -p /sdcard/diag/authflow-$tag.png") }
+        runCatching { shell("uiautomator dump /sdcard/diag/authflow-$tag.xml") }
+        val state = runCatching {
+            "bounds=${button.visibleBounds} enabled=${button.isEnabled} " +
+                "clickable=${button.isClickable}"
+        }.getOrDefault("button=<stale>")
+        val imeShown = runCatching {
+            shell("dumpsys input_method").contains("mInputShown=true")
+        }.getOrDefault(false)
+        Log.i(
+            "DiagTap",
+            "authflow-$tag uptime=${android.os.SystemClock.uptimeMillis()} $state " +
+                "imeShown=$imeShown",
+        )
     }
 
     /** Poll dumpsys until the system reports the IME shown. */

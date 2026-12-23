@@ -266,6 +266,31 @@ jobs:
           adb shell svc power stayon true || true
           adb shell input keyevent 82
           adb shell wm dismiss-keyguard || true
+      # 13b diagnostics (diag branch only): report the emulator environment
+      # and read the animation scales back from BOTH namespaces. The steady
+      # step above writes window/transition scales to `system`, but Android
+      # reads them from `global` — the readback proves whether they took.
+      - name: Report emulator environment (13b diagnostics)
+        run: |
+          echo "--- KVM ---"
+          ls -l /dev/kvm || true
+          emulator -accel-check || true
+          echo "--- GPU mode ---"
+          grep -m2 -i "gpu" /tmp/emulator.log || true
+          echo "ro.kernel.qemu.gles = $(adb shell getprop ro.kernel.qemu.gles | tr -d '\r')"
+          echo "ro.hardware = $(adb shell getprop ro.hardware | tr -d '\r')"
+          echo "--- CPU / RAM ---"
+          echo "cores = $(adb shell cat /proc/cpuinfo | grep -c ^processor)"
+          adb shell cat /proc/meminfo | head -1 || true
+          grep -E "hw.ramSize|hw.cpu.ncore|image.sysdir.1|tag.id|abi.type" "$HOME/.android/avd/ci-test.avd/config.ini" || true
+          echo "--- API level / system image ---"
+          echo "sdk = $(adb shell getprop ro.build.version.sdk | tr -d '\r') release = $(adb shell getprop ro.build.version.release | tr -d '\r')"
+          echo "--- Animation scales readback (global vs system vs secure) ---"
+          for ns in global system secure; do
+            for k in window_animation_scale transition_animation_scale animator_duration_scale; do
+              echo "$ns/$k = $(adb shell settings get $ns $k 2>/dev/null | tr -d '\r')"
+            done
+          done
       # One class per Gradle call, each from cleared app state, so one failure
       # neither stops the others nor hides behind a shared process. The step
       # fails at the end if any class failed.
@@ -280,6 +305,16 @@ jobs:
               -Pandroid.testInstrumentationRunnerArguments.class="$cls" || status=1
           done
           exit $status
+      # 13b diagnostics: frame-time evidence, pulled whether the tests pass
+      # or fail, plus the per-tap captures the test writes to /sdcard/diag.
+      - name: Frame times and tap diagnostics (13b diagnostics)
+        if: always()
+        run: |
+          mkdir -p /tmp/evidence
+          adb shell dumpsys gfxinfo com.studge.pass > /tmp/evidence/gfxinfo.txt 2>&1 || true
+          adb logcat -d -s EGL_emulation > /tmp/evidence/egl.txt 2>&1 || true
+          adb pull /sdcard/diag /tmp/evidence/diag 2>/dev/null || true
+          ls -la /tmp/evidence /tmp/evidence/diag 2>/dev/null || true
       # Evidence holds only throwaway test data: patterned test passwords,
       # fake accounts and the test app's logcat on a wiped emulator.
       - name: Collect failure evidence
@@ -293,7 +328,7 @@ jobs:
           cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
           ls -la /tmp/evidence || true
       - name: Upload failure evidence
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-emulator-evidence

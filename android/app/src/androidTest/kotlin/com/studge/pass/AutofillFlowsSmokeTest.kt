@@ -247,23 +247,39 @@ class AutofillFlowsSmokeTest {
                 )
             val bounds = button.visibleBounds
             Log.i("AutofillE2E", "unlock attempt $attempt: a11y-clicking $bounds")
+            diagCapture("before-$attempt", button)
             button.click()
+            diagCapture("after-$attempt", button)
             // Wait for a definite outcome: success (auth title gone) or an
             // error text. An error means the tap reached the button — never
             // retry then. No outcome means the tap had no effect — retry.
-            val deadline = System.currentTimeMillis() + 10_000
+            // 13b diagnostics (diag branch only): wait up to 90 s so a slow
+            // unlock is distinguishable from one that never happened, and
+            // log the elapsed time when the result appears.
+            val waitStart = System.currentTimeMillis()
+            val deadline = waitStart + 90_000
             while (System.currentTimeMillis() < deadline) {
                 if (device.findObject(By.textContains(titleText)) == null) {
-                    Log.i("AutofillE2E", "unlock attempt $attempt: success (auth closed)")
+                    Log.i(
+                        "AutofillE2E",
+                        "unlock attempt $attempt: success (auth closed) after " +
+                            "${System.currentTimeMillis() - waitStart}ms",
+                    )
                     return
                 }
                 if (device.findObject(By.text(errorText)) != null) {
-                    Log.i("AutofillE2E", "unlock attempt $attempt: error text shown, no retry")
+                    Log.i(
+                        "AutofillE2E",
+                        "unlock attempt $attempt: error text shown after " +
+                            "${System.currentTimeMillis() - waitStart}ms, no retry",
+                    )
+                    diagCapture("waitend-$attempt", button)
                     throw AssertionError("unlock failed with error text (attempt $attempt)")
                 }
                 Thread.sleep(300L)
             }
-            Log.i("AutofillE2E", "unlock attempt $attempt: no effect, retrying")
+            diagCapture("waitend-$attempt", button)
+            Log.i("AutofillE2E", "unlock attempt $attempt: no effect after 90s, retrying")
         }
         throw AssertionError("unlock tap had no effect after $maxAttempts attempts")
     }
@@ -295,6 +311,31 @@ class AutofillFlowsSmokeTest {
         val end = windows.indexOf("Window #", start + 1)
         val block = windows.substring(start, if (end < 0) windows.length else end)
         return block.contains("mDrawState=NO_SURFACE") && block.contains("isOnScreen=false")
+    }
+
+    /**
+     * 13b diagnostics (diag branch only): capture the screen, the UI
+     * hierarchy and the button/IME state at a moment around an Unlock tap.
+     * Files land in /sdcard/diag and are pulled by the CI workflow. Note:
+     * the auth window sets FLAG_SECURE, so its screencap is black by
+     * design — the hierarchy XML and the logged state carry the evidence.
+     */
+    private fun diagCapture(tag: String, button: UiObject2?) {
+        runCatching { shell("mkdir -p /sdcard/diag") }
+        runCatching { shell("screencap -p /sdcard/diag/$tag.png") }
+        runCatching { shell("uiautomator dump /sdcard/diag/$tag.xml") }
+        val imeShown = runCatching {
+            shell("dumpsys input_method").contains("mInputShown=true")
+        }.getOrDefault(false)
+        val buttonState = runCatching {
+            "bounds=${button?.visibleBounds} enabled=${button?.isEnabled} " +
+                "clickable=${button?.isClickable}"
+        }.getOrDefault("button=<stale or null>")
+        Log.i(
+            "DiagTap",
+            "$tag uptime=${android.os.SystemClock.uptimeMillis()} $buttonState " +
+                "imeShown=$imeShown imeWindowGone=${imeWindowGone()}",
+        )
     }
 
     /** Fresh lookup of the clickable Unlock button with stable bounds. */

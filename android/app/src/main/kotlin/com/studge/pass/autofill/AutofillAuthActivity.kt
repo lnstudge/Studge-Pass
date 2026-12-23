@@ -5,6 +5,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
+import android.os.SystemClock
+import android.util.Log
 import android.view.WindowManager
 import android.service.autofill.FillResponse
 import android.view.autofill.AutofillId
@@ -103,6 +105,7 @@ class AutofillAuthActivity : FragmentActivity() {
         // never a crash in the filled app's session.
         LaunchedEffect(unlocked) {
             if (unlocked) {
+                diagUnlock("result shown success")
                 val response = try {
                     buildResponse()
                 } catch (_: Exception) {
@@ -121,14 +124,22 @@ class AutofillAuthActivity : FragmentActivity() {
                 busy = busy,
                 error = error,
                 onUnlock = { password ->
+                    // 13b diagnostics (diag branch only): timestamped
+                    // breadcrumbs for the unlock tap, debug builds only.
+                    // Never log the password, keys or vault data.
+                    diagUnlock("click received")
                     scope.launch {
                         busy = true
                         error = null
                         try {
+                            diagUnlock("unlock started")
                             repository.unlock(password)
+                            diagUnlock("unlock finished ok")
                             unlocked = SharedVaultSession.isUnlocked()
                         } catch (_: VaultError) {
+                            diagUnlock("unlock finished error")
                             error = getString(R.string.unlock_failed)
+                            diagUnlock("result shown error")
                         } finally {
                             busy = false
                         }
@@ -139,6 +150,17 @@ class AutofillAuthActivity : FragmentActivity() {
         } else {
             // Transient state while the result is being delivered.
             Box(Modifier.fillMaxSize())
+        }
+    }
+
+    /**
+     * 13b diagnostics (diag branch only): timestamped breadcrumbs for the
+     * unlock tap, emitted only in debug builds. Never logs the password,
+     * keys or vault data — event names and uptime only.
+     */
+    private fun diagUnlock(event: String) {
+        if (BuildConfig.DEBUG) {
+            Log.d("DiagUnlock", "$event uptime=${SystemClock.uptimeMillis()}")
         }
     }
 
