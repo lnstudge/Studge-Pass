@@ -185,7 +185,22 @@ class AutofillAuthFlowTest {
             val button = waitForClickableUnlock(device, 15_000)
                 ?: throw AssertionError("Unlock button not clickable with the IME open")
             val bounds = button.visibleBounds
-            device.click(bounds.centerX(), bounds.centerY())
+            // Reachable means still visible, not clipped away under the
+            // IME: with adjustResize + imePadding the window shrinks above
+            // the keyboard, so a button pushed under the IME would lose
+            // its visible bounds.
+            assertTrue(
+                "Unlock button must keep visible bounds with the IME open: $bounds",
+                bounds.width() > 0 && bounds.height() > 0,
+            )
+            // Deliver the tap through the node's accessibility ACTION_CLICK:
+            // this window sets FLAG_SECURE, and raw coordinate injection
+            // (UiDevice.click) is dropped on secure windows while a11y
+            // actions are delivered (CI evidence 2026-12-23: field.click()
+            // on this same window opened the IME and accepted key input;
+            // every device.click(x, y) was a silent no-op). A real user's
+            // finger is not affected by FLAG_SECURE; only injected input is.
+            button.click()
             // The tap must reach the button: wrong password -> error text.
             val error = device.wait(
                 Until.findObject(By.text(context.getString(R.string.unlock_failed))),

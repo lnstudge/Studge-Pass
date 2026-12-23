@@ -210,26 +210,33 @@ class AutofillFlowsSmokeTest {
     }
 
     /**
-     * Tap the real clickable Unlock button once the keyboard is dismissed
-     * and the layout is stable. Retries only when a tap had no effect at
-     * all; never retries after an error text appears. Every attempt is
-     * logged under the "AutofillE2E" tag so CI logcat shows how many runs
-     * needed a retry. (CI evidence 2026-12-23: the old fixed-coordinate
-     * click landed mid IME_INSETS_ANIMATION on a non-clickable node and
-     * never reached the button.)
+     * Tap the real clickable Unlock button once the layout is stable.
+     * Retries only when a tap had no effect at all; never retries after an
+     * error text appears. Every attempt is logged under the "AutofillE2E"
+     * tag so CI logcat shows how many runs needed a retry.
+     *
+     * The tap goes through the node's accessibility ACTION_CLICK
+     * (UiObject2.click), never raw coordinate injection (UiDevice.click):
+     * AutofillAuthActivity sets FLAG_SECURE, and injected input events are
+     * dropped on secure windows while accessibility actions are delivered.
+     * CI evidence 2026-12-23 (controlled, same window, same run): on the
+     * FLAG_SECURE auth activity, field.click() (a11y) opened the IME and
+     * accepted key input while every device.click(x, y) was a silent
+     * no-op (6 attempts over two runs); raw clicks still work on the
+     * non-secure TestBrowserActivity, and a11y clicks work on the
+     * FLAG_SECURE SaveConfirmActivity. A real user's finger is not
+     * affected by FLAG_SECURE; only injected input is.
      */
     private fun tapUnlockWhenSettled(titleText: String) {
         val unlockText = text(R.string.unlock)
         val errorText = text(R.string.unlock_failed)
         val maxAttempts = 3
         for (attempt in 1..maxAttempts) {
-            // Dismiss the IME the way a user would: tap the non-input
-            // title, then wait until the system reports the IME hidden.
-            val title = waitForObject(
-                By.textContains(titleText), 10_000, "auth title for IME dismiss",
-            )
-            val tb = title.visibleBounds
-            device.click(tb.centerX(), tb.centerY())
+            // Bounded poll only: if an IME window were somehow still on
+            // screen, log it and continue — the a11y click below is
+            // delivered to the node directly and does not depend on what
+            // is visually on top. (The password is entered via a11y
+            // setText, which never opens the IME over this window.)
             waitForImeHidden(20_000)
             // The real clickable button (walk up from the label), with
             // bounds stable across two fresh lookups.
@@ -239,8 +246,8 @@ class AutofillFlowsSmokeTest {
                         "password input may not have landed)",
                 )
             val bounds = button.visibleBounds
-            Log.i("AutofillE2E", "unlock attempt $attempt: clicking $bounds")
-            device.click(bounds.centerX(), bounds.centerY())
+            Log.i("AutofillE2E", "unlock attempt $attempt: a11y-clicking $bounds")
+            button.click()
             // Wait for a definite outcome: success (auth title gone) or an
             // error text. An error means the tap reached the button — never
             // retry then. No outcome means the tap had no effect — retry.
