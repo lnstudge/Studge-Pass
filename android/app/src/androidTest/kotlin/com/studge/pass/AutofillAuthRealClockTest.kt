@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import android.view.KeyEvent
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -150,14 +151,21 @@ class AutofillAuthRealClockTest {
                 scenario.state == Lifecycle.State.RESUMED,
             )
 
-            // Clear the field, type the correct password, tap once: with no
-            // origin extras the delivery fails closed and the screen closes.
+            // Clear with real key events, like a real user: focus, select all,
+            // delete (founder-approved probe, 2026-12-23). Run 4 saw the
+            // accessibility setText("") not register; this replaces it.
             val field2 = device.findObject(By.text(context.getString(R.string.master_password)))
                 ?: throw AssertionError("password field not found for clearing")
-            field2.text = ""
+            field2.click()
+            device.pressKeyCode(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)
+            device.pressKeyCode(KeyEvent.KEYCODE_DEL)
             val cleared = pollUntil(10_000) { fieldLength(device) == 0 }
-            Log.i("DiagClock", "B: field cleared = $cleared")
-            assertTrue("field did not clear", cleared)
+            Log.i("DiagClock", "B: field cleared via focus+selectAll+delete = $cleared")
+            assertTrue("field did not clear with real key events", cleared)
+            // The button must be disabled while the field is empty.
+            val disabledWhenEmpty = pollUntil(10_000) { findUnlockButton(device)?.isEnabled == false }
+            Log.i("DiagClock", "B: Unlock disabled while field empty = $disabledWhenEmpty")
+            assertTrue("Unlock must be disabled while the password field is empty", disabledWhenEmpty)
             instrumentation.sendStringSync(testPassword())
             instrumentation.waitForIdleSync()
             val enabled2 = pollUntil(15_000) { findUnlockButton(device)?.isEnabled == true }
@@ -167,6 +175,56 @@ class AutofillAuthRealClockTest {
             val closed = pollUntil(30_000) { scenario.state == Lifecycle.State.DESTROYED }
             Log.i("DiagClock", "B: screen closed after correct password = $closed")
             assertTrue("screen did not close after the correct password", closed)
+        }
+    }
+
+    /**
+     * Founder question (2026-12-23, Part 2.4): does the accessibility
+     * SetText action work on this password field on the normal clock?
+     * Run 4 saw UiObject2.setText("") not register within 10 s. This probe
+     * only LOGS the answer (tag DiagA11y) and asserts nothing, so it can
+     * never mask the flow test above. Evidence for a possible
+     * accessibility issue; does not block #109.
+     */
+    @Test
+    fun accessibilitySetTextProbe() {
+        createAccount()
+        launchAuth().use { scenario ->
+            val device = UiDevice.getInstance(instrumentation)
+            val titleText = context.getString(R.string.unlock_to_fill_title)
+            device.wait(Until.findObject(By.textContains(titleText)), 25_000)
+                ?: throw AssertionError("auth activity title not found")
+            val field = device.wait(
+                Until.findObject(By.text(context.getString(R.string.master_password))),
+                15_000,
+            ) ?: throw AssertionError("password field not found")
+            Log.i(
+                "DiagA11y",
+                "A11Y: node class=${field.className} focusable=${field.isFocusable} " +
+                    "enabled=${field.isEnabled} clickable=${field.isClickable}",
+            )
+            field.click()
+            instrumentation.sendStringSync(wrongPassword())
+            instrumentation.waitForIdleSync()
+            val typed = pollUntil(15_000) { fieldLength(device) > 0 }
+            Log.i("DiagA11y", "A11Y: typed via key events, text present = $typed")
+
+            // Probe 1: a11y setText("") — the exact call that failed in run 4.
+            val fresh = device.findObject(By.text(context.getString(R.string.master_password)))
+                ?: throw AssertionError("password field not found for a11y probe")
+            fresh.text = ""
+            val cleared = pollUntil(8_000) { fieldLength(device) == 0 }
+            Log.i("DiagA11y", "A11Y: setText(\"\") cleared the field = $cleared")
+
+            // Probe 2: a11y setText with a replacement value, on a fresh node.
+            val fresh2 = device.findObject(By.text(context.getString(R.string.master_password)))
+                ?: throw AssertionError("password field not found for a11y probe 2")
+            fresh2.text = "zz"
+            val replaced = pollUntil(8_000) { fieldLength(device) == 2 }
+            Log.i(
+                "DiagA11y",
+                "A11Y: setText(\"zz\") replaced the text = $replaced (len=${fieldLength(device)})",
+            )
         }
     }
 
