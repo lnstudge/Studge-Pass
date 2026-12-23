@@ -1,0 +1,128 @@
+package com.studge.pass.autofill
+
+/**
+ * Pure fill/save decision logic for the autofill service (Phase 13b,
+ * D-1314). Kept free of Android framework types so every branch is
+ * unit-testable on the JVM; the service maps framework objects to these
+ * primitives and renders the decision.
+ *
+ * Security rules encoded here (SPEC §12.3, R-1301, founder-approved 13b
+ * scope):
+ * - The origin comes only from framework structure data (web scheme +
+ *   web domain). No origin → no fill (fail closed, compat mode included).
+ * - No fill while locked: the decision is [FillDecision.AuthRequired] and
+ *   the service answers with an authentication intent, never a dataset.
+ * - Matching itself happens in Rust core (`matches_for_url`, PSL-aware,
+ *   scheme-bound); this engine only decides what to do with the result.
+ */
+
+/** A reconstructed page origin: `scheme://domain/`. */
+data class PageOrigin(val scheme: String, val domain: String) {
+    fun toUrl(): String = "$scheme://$domain/"
+}
+
+/** One vault item offered for filling (no secrets; secrets cross later). */
+data class FillMatch(
+    val itemId: String,
+    val kind: String,
+    val title: String,
+    val username: String,
+)
+
+/** What the service should answer a fill request with. */
+sealed class FillDecision {
+    /** No framework origin (no web domain/scheme): fail closed, offer nothing. */
+    data object NoOrigin : FillDecision()
+
+    /** Vault locked: answer with an authentication intent, no datasets. */
+    data object AuthRequired : FillDecision()
+
+    /** Unlocked but no item matches this origin. */
+    data object NoMatches : FillDecision()
+
+    /** Unlocked with matches: build one dataset per match. */
+    data class Fill(val origin: PageOrigin, val matches: List<FillMatch>) : FillDecision()
+}
+
+/** Maximum datasets offered per fill request (keeps the picker usable). */
+const val MAX_FILL_MATCHES = 5
+
+/**
+ * Decide a fill response from primitive inputs. `matches` must already be
+ * the Rust-core result for the reconstructed origin URL; only `login`-kind
+ * items are fillable into username/password fields.
+ */
+fun decideFill(
+    hasWebOrigin: Boolean,
+    scheme: String?,
+    domain: String?,
+    isUnlocked: Boolean,
+    matches: List<FillMatch>,
+): FillDecision {
+    if (!hasWebOrigin || scheme.isNullOrEmpty() || domain.isNullOrEmpty()) {
+        return FillDecision.NoOrigin
+    }
+    if (!isUnlocked) {
+        return FillDecision.AuthRequired
+    }
+    val origin = PageOrigin(scheme = scheme.lowercase(), domain = domain.lowercase())
+    val fillable = fillableMatches(matches)
+    if (fillable.isEmpty()) {
+        return FillDecision.NoMatches
+    }
+    return FillDecision.Fill(origin, fillable)
+}
+
+/** The only item kind with username/password fields fillable into forms. */
+const val LOGIN_KIND = "login"
+
+/** Schemes the autofill flow will ever fill into (SPEC §12.3, R-1301). */
+val ALLOWED_WEB_SCHEMES = setOf("http", "https")
+
+/**
+ * True when an origin URL is a well-formed http(s) origin. The auth
+ * activity re-validates the origin extra with this before matching
+ * (defence in depth: the extra arrives through our own immutable
+ * PendingIntent, but the activity still fails closed on anything else).
+ */
+fun isAllowedOriginUrl(url: String?): Boolean {
+    if (url == null) return false
+    val scheme = url.substringBefore("://", "")
+    val rest = url.substringAfter("://", "")
+    return scheme.lowercase() in ALLOWED_WEB_SCHEMES && rest.isNotEmpty()
+}
+
+/** The fillable subset of matches: login kind only, capped for the picker. */
+fun fillableMatches(matches: List<FillMatch>): List<FillMatch> =
+    matches.filter { it.kind == LOGIN_KIND }.take(MAX_FILL_MATCHES)
+
+/** Field names inside a login item (core templates, D-1302). */
+const val FIELD_USERNAME = "username"
+const val FIELD_PASSWORD = "password"
+
+/** Credentials captured from a save request (user-typed, not vault data). */
+data class SaveDraft(
+    val title: String,
+    val username: String,
+    val password: String,
+    val originUrl: String?,
+) {
+    /** A save needs both credential fields; anything less is not offered. */
+    fun isComplete(): Boolean = username.isNotEmpty() && password.isNotEmpty()
+}
+
+/** What the service should answer a save request with. */
+sealed class SaveDecision {
+    /** Nothing complete to save: answer success with no UI. */
+    data object NothingToSave : SaveDecision()
+
+    /** Offer the confirmation UI (which unlocks first if needed). */
+    data class Confirm(val draft: SaveDraft) : SaveDecision()
+}
+
+fun decideSave(draft: SaveDraft?): SaveDecision =
+    if (draft != null && draft.isComplete()) {
+        SaveDecision.Confirm(draft)
+    } else {
+        SaveDecision.NothingToSave
+    }

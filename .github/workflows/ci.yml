@@ -172,3 +172,135 @@ jobs:
         run: git diff --exit-code -- android/app/src/main/kotlin
       - name: Gradle build + unit tests
         run: cd android && ./gradlew --no-daemon assembleDebug testDebugUnitTest
+
+  android-emulator:
+    name: android emulator tests (ubuntu-latest, KVM required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      # Align with ANDROID_HOME like the android job: AGP refuses to build
+      # when the two variables point at different SDKs.
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Rust toolchain (3 Android targets, SPEC 12.6)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo-ndk (pinned, matches docs/android-setup.md)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      # cmdline-tools 24.0 linux, pinned by URL + SHA-1 (same as the android job).
+      - name: Android cmdline-tools 24.0
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -sSL -o /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+          echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  /tmp/cmdline-tools.zip" | sha1sum -c -
+          unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+      - name: Android SDK packages (+ emulator, API 34 x86_64 image — same as dev machine)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" \
+            "emulator" "system-images;android-34;google_apis;x86_64"
+      - name: Put Android tools on PATH
+        run: |
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+      # KVM is REQUIRED, not a slow fallback: without hardware acceleration
+      # the emulator is too slow to be a useful signal. Open /dev/kvm up and
+      # fail the job when it is not readable+writable.
+      - name: Require KVM hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-ci.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sleep 2
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is not readable+writable; KVM is required for this job"
+            ls -l /dev/kvm || true
+            exit 1
+          fi
+          ls -l /dev/kvm
+      - name: Native libraries + Kotlin bindings + design tokens
+        run: pwsh -NoProfile -File ./scripts/android-build.ps1 -Toolchain stable
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
+      # The whole boot wait is bounded at 5 minutes; each adb call is bounded
+      # at 10 s so a half-up emulator cannot hang the step. On expiry the
+      # emulator log tail is printed before failing.
+      - name: Start emulator and wait for boot (5 minute bound)
+        run: |
+          echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
+          nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 2048 \
+            > /tmp/emulator.log 2>&1 &
+          end=$((SECONDS+300))
+          while true; do
+            boot=$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$boot" = "1" ]; then break; fi
+            if [ "$SECONDS" -ge "$end" ]; then
+              echo "::error::Emulator did not boot within 5 minutes; last emulator log lines:"
+              tail -40 /tmp/emulator.log
+              exit 1
+            fi
+            sleep 5
+          done
+          adb wait-for-device
+      - name: Steady the device (animations off, stay awake, unlocked)
+        run: |
+          # Window/transition/animator scales are read from the GLOBAL
+          # namespace; writing them to `system` is a silent no-op (proven by
+          # readback in the 13b diagnostics). Write all three to global and
+          # read back to confirm.
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          echo "readback: window=$(adb shell settings get global window_animation_scale | tr -d '\r') transition=$(adb shell settings get global transition_animation_scale | tr -d '\r') animator=$(adb shell settings get global animator_duration_scale | tr -d '\r')"
+          adb shell svc power stayon true || true
+          adb shell input keyevent 82
+          adb shell wm dismiss-keyguard || true
+      # One class per Gradle call, each from cleared app state, so one failure
+      # neither stops the others nor hides behind a shared process. The step
+      # fails at the end if any class failed.
+      - name: Instrumented tests (persistence, auth flow, autofill e2e, unlock form)
+        run: |
+          cd android
+          status=0
+          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest com.studge.pass.AutofillAuthRealClockTest com.studge.pass.UnlockFormDoneActionTest com.studge.pass.PasswordSavedStateTest; do
+            echo "=== $cls ==="
+            adb shell pm clear com.studge.pass || true
+            ./gradlew --no-daemon connectedDebugAndroidTest \
+              -Pandroid.testInstrumentationRunnerArguments.class="$cls" || status=1
+          done
+          exit $status
+      # Evidence holds only throwaway test data: patterned test passwords,
+      # fake accounts and the test app's logcat on a wiped emulator.
+      - name: Collect failure evidence
+        if: failure()
+        run: |
+          mkdir -p /tmp/evidence
+          adb logcat -d > /tmp/evidence/logcat.txt 2>&1 || true
+          cp /tmp/emulator.log /tmp/evidence/emulator.log 2>/dev/null || true
+          adb exec-out screencap -p > /tmp/evidence/screenshot.png 2>/dev/null || true
+          cp -r android/app/build/outputs/androidTest-results /tmp/evidence/androidTest-results 2>/dev/null || true
+          cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
+          ls -la /tmp/evidence || true
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-emulator-evidence
+          path: /tmp/evidence
+          if-no-files-found: ignore

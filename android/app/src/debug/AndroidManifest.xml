@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug-only test overlay (never merged into release builds).
+
+  - TestBrowserActivity hosts a WebView for the Phase 13b autofill
+    instrumented smoke test. It is debug-source-set only, so release APKs
+    never contain it, and it is not exported: only this app (same UID,
+    which includes the instrumentation) can start it. SPEC §12.3's
+    "no exported components except the autofill/credential services"
+    rule is untouched in every build type.
+  - INTERNET is granted to debug builds only so the test WebView can
+    load the loopback (127.0.0.1) test page — a real web origin requires
+    an http(s) load, and Android gates all sockets behind this
+    permission. Release builds keep the permission-less manifest; the
+    app makes no network calls in any build type (repo rule 9, core makes
+    no network calls; the vault stays local-only until issue #100).
+  - usesCleartextTraffic is enabled for debug builds only so the test
+    WebView can load the local 127.0.0.1 test page. Release builds keep
+    the platform default (cleartext disabled).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application android:usesCleartextTraffic="true">
+        <activity
+            android:name=".TestBrowserActivity"
+            android:exported="false" />
+    </application>
+
+</manifest>

@@ -1402,6 +1402,105 @@ with the approved SPEC; the founder approves them by merging PR #47.
   rebuild-from-scratch semantics silently dropped data on every edit.
 - **Status:** Approved by founder (13a M2, during implementation).
 
+## D-1314 — Phase 13b scope: browser web-origin autofill only, fail closed (13b)
+
+- **Decision:** the 13b `AutofillService` fills browser/WebView forms by web
+  origin only. The origin is reconstructed from the framework-reported web
+  scheme + web domain (`scheme://domain/`) and matched in Rust core through
+  the existing `matches_for_url` (PSL-aware, scheme-bound, D-0801). When
+  either is missing or the scheme is not `http`/`https`, the service offers
+  nothing (fail closed) — compat-mode browsers get no fill rather than a
+  package-name fallback. Native-app package filling is deferred to issue
+  #104 (Digital Asset Links / app↔domain association design); TOTP fill to
+  issue #105.
+- **Why:** founder-approved scope decision (2026-12-22). SPEC §12.3 as
+  written specifies web-URL matching only; app-package matching would need
+  a new trust mechanism (DAL verification fetches `assetlinks.json` at
+  runtime, which conflicts with "core makes no network calls", or a
+  bundled signed app-links dataset that does not exist). Exact package-name
+  matching alone cannot catch pre-install squatting. Fail-closed compat
+  mode avoids weakening the origin guarantee for convenience.
+- **Affects:** `android/app/src/main/kotlin/com/studge/pass/autofill/`,
+  SPEC §12.3, THREAT_MODEL R-1301.
+- **Status:** Approved by founder (13b planning, 2026-12-22).
+
+## D-1315 — 13b architecture: one shared session, in-process save hand-off, debug-only test web view (13b)
+
+- **Decision:** (1) The unlocked vault session lives in a process-wide
+  `SharedVaultSession` singleton; the UI repository and the autofill
+  service share exactly one decrypted session, and every lock path (incl.
+  auto-lock) drops it for both. The service never unlocks on its own — a
+  locked vault answers fill requests with one dataset carrying an
+  authentication intent (`Dataset.Builder.setAuthentication`, API 26+)
+  plus a placeholder field value (AOSP requires at least one field per
+  dataset; the placeholder is never applied — on any auth result the
+  framework discards the original dataset). The auth UI is
+  `AutofillAuthActivity`, **not exported**: only the service's immutable
+  `PendingIntent` can launch it, so no other app can start it with forged
+  extras and harvest the returned response (MainActivity stays
+  launcher-only). On unlock the activity returns the real `FillResponse`
+  in `AutofillManager.EXTRA_AUTHENTICATION_RESULT`; the framework
+  replaces the original response and re-shows the picker — AOSP never
+  re-issues `onFillRequest` after an auth activity (verified against
+  `Session.setAuthenticationResultLocked` and
+  `AutofillManager.onAuthenticationResult`, 2026-12-22). On any failure
+  it returns `RESULT_CANCELED` and nothing is filled (fail closed). (2) Save requests hand the draft to
+  `SaveConfirmActivity` through an in-process, bounded (4 entries),
+  expiring (5 min), single-use registry keyed by an opaque id — never via
+  Intent extras, never persisted; the activity unlocks first when needed
+  and saves only on an explicit tap (`SaveCallback.onSuccess(IntentSender)`
+  contract: the activity performs the save and returns `RESULT_OK`).
+  (3) Inline suggestions (API 30+) use `androidx.autofill:autofill:1.1.0`
+  (pinned exact) `InlineSuggestionUi` v1 slices built against the IME's own
+  `InlinePresentationSpec`, verified to support UiVersions v1; the IME's
+  max suggestion count is respected; API 28–29 keep the classic picker.
+  (4) The instrumented e2e test uses a debug-source-set-only
+  `TestBrowserActivity` (non-exported, absent from release APKs) with a
+  debug-only `INTERNET` permission and cleartext opt-in so its WebView can
+  load a loopback test page — a real web origin requires an http(s) load,
+  and `ViewStructure` cannot fake a web scheme. Release builds keep the
+  permission-less, cleartext-disabled manifest; the app makes no network
+  calls in any build type.
+- **Why:** one session avoids divergent lock state between components and
+  double decryption; the registry keeps user-typed credentials out of
+  Intent extras (visible to the system and other apps) and out of storage;
+  the androidx library is the official inline-suggestions API (framework
+  slice building is not a supported path); the debug-only test hooks mirror
+  the existing debug-only screenshot mode (D-1309) — release is guarded by
+  source-set exclusion, not by a runtime flag.
+- **Affects:** `android/app/src/main/kotlin/com/studge/pass/vault/SharedVaultSession.kt`,
+  `autofill/`, `android/app/src/debug/`, `android/gradle/libs.versions.toml`.
+- **Status:** Approved by founder (13b planning, 2026-12-22); debug-only
+  INTERNET permission flagged in the PR description.
+
+## D-1316 — Master passwords never enter Android saved screen state (13b)
+
+- **Decision:** the master password (and the onboarding password +
+  confirmation) are held in plain `remember`, never `rememberSaveable`,
+  in `UnlockScreen`, `UnlockForm` (autofill auth + save confirmation) and
+  `OnboardingScreen`. The field is additionally cleared on `ON_STOP`
+  (background, close, lock) via a `LifecycleEventObserver` on the host
+  activity, and the IME Done action submits only when the password is
+  non-empty and no unlock is running. Honest limitation, stated in
+  THREAT_MODEL R-1313/R-1316: a Kotlin `String` is GC-managed and
+  immutable — clearing the reference does not wipe the characters from
+  the heap; the fix keeps the password out of everything persisted
+  (saved-state Bundle, system task record, disk, logs), it does not
+  guarantee heap erasure. The Rust side zeroizes its own copies.
+- **Why:** `rememberSaveable` writes the value into the saved-state
+  Bundle, which lives in the system task record, survives process death
+  and is readable from recents/root — a plaintext master password
+  persisted outside the app's own encrypted store. Founder-approved fix
+  (13b review, 2026-12-24) after the saved-state sweep found
+  `OnboardingScreen` had the same pattern; the Secret Key reveal
+  screen's `rememberSaveable` holds only a non-secret confirmation
+  Boolean and stays unchanged.
+- **Affects:** `android/app/src/main/kotlin/com/studge/pass/ui/UnlockScreen.kt`,
+  `ui/OnboardingScreen.kt`, `autofill/UnlockForm.kt`;
+  tests `PasswordSavedStateTest`, `UnlockFormDoneActionTest`;
+  THREAT_MODEL R-1313/R-1316.
+- **Status:** Approved by founder (13b review, 2026-12-24).
+
 ## D-0605 — Studge Pass shares the Studge 2FA look
 
 - **Decision:** the palette, type, corners and flat surfaces follow Studge 2FA.
