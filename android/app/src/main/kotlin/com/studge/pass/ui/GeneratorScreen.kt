@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -28,6 +27,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.util.SensitiveClipboard
 import com.studge.pass.vault.VaultUiState
 
@@ -81,7 +81,7 @@ fun GeneratorScreen(
         }
         Spacer(Modifier.height(StudgeColors.space4))
 
-        Button(
+        PrimaryButton(
             onClick = { onGenerate(length.toInt(), symbols) },
             modifier = Modifier.fillMaxWidth().testTag("generator_generate"),
         ) {

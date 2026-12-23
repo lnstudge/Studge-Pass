@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -31,6 +30,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.vault.EditorDraft
 import com.studge.pass.vault.UiError
 import com.studge.pass.vault.VaultUiState
@@ -141,7 +141,7 @@ fun ItemEditorScreen(
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(StudgeColors.space3)) {
-            Button(
+            PrimaryButton(
                 onClick = onSave,
                 enabled = !busy,
                 modifier = Modifier.weight(1f).testTag("editor_save"),

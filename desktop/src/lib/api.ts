@@ -13,6 +13,7 @@ export interface ItemSummary {
   id: string;
   kind: string;
   title: string;
+  favourite: boolean;
 }
 
 export interface InitInfo {

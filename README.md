@@ -23,8 +23,8 @@ forever: no paid tiers, no subscriptions, no feature counts.
 5. **Bring-your-own storage:** a hosted relay, a self-hosted relay, or a synced
    folder.
 
-First market: India — low-end Android, Indian languages, and item templates for
-Aadhaar, PAN, UPI and netbanking.
+Made for people everywhere, in English first. Item templates cover common needs
+and also include Aadhaar, PAN, UPI and netbanking.
 
 ## Licence
 

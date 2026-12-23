@@ -1499,6 +1499,64 @@ through core-ffi (nothing reimplemented in Kotlin), local-only until #100.
   `docs/screenshots/phase-13a-m2/` (light + dark, 6 screens) and refreshed
   M1 shots in `docs/screenshots/phase-13a/`.
 
+## Design refresh: the Studge 2FA look (2026-12-22, D-0605)
+
+- **What changed**: new tokens (ink, paper, lime, violet, coral, plus separate
+  green and amber status colours), Geist and Geist Mono instead of Figtree,
+  flat surfaces with larger corners, and the monochrome S logo from PR 95
+  (files unaltered). The desktop app has a section sidebar from 900 px up, and
+  the first favourite in the list gets the lime feature row. Android has the
+  same colours, corners, primary button and launcher icon.
+- **Small API addition**: the desktop `ItemSummary` now carries `favourite`
+  (a flag, no secret) so the list can choose the feature row.
+- **Bugs fixed on the way**: `--radius-md` and `--font-mono` were used but never
+  defined; shadow opacity in the tokens was ignored, so shadows were solid;
+  the `icons` script pointed to a missing file.
+- **How to try**: `pnpm --filter @studge/design storybook`, then
+  http://localhost:6006. Screenshots: `docs/screenshots/design-refresh/`
+  (desktop app) and refreshed `phase-06b`, `phase-07` and `phase-10`.
+- **Tests**: see the pull request for the results on this branch.
+- **Self-attack review (10)**:
+  1. Remote font request that leaks usage: fonts are local files.
+  2. Tampered font file: name table and licence checked; CI does not pin a hash
+     (low risk, reviewed in the diff).
+  3. Item title injecting markup into the new row: still React text
+     (`design/tests/xss.test.tsx`).
+  4. Script inside a logo SVG: loaded only through `<img>`, which runs none.
+  5. Favicon leak through the avatar: still a local monogram.
+  6. Favourite flag exposing a secret: it is a boolean, sent only when unlocked.
+  7. Low contrast hiding a warning: `design/tests/contrast.test.ts` checks every
+     token pair. The axe suites skip colour contrast, so it was also measured
+     once on the rendered desktop app and stories.
+  8. Lime read as "safe": good and caution keep their own colours and labels.
+  9. Weakened CSP: no CSP, permission or capability file changed.
+  10. New dependency: none, and the lockfile is unchanged.
+- **Follow-ups**: Geist on Android (the available files are WOFF2, which Android
+  cannot load, so it stays on the system font); the `tools/preview` dashboard
+  keeps its old palette; Android screenshots need an emulator run.
+
+## English only for now (2026-12-22, D-0606)
+
+- **What changed**: removed the Hindi strings (desktop, extension popup and
+  Android), the four bundled Noto fonts and their tokens. The language picker
+  is gone from desktop settings while English is the only language. README,
+  AGENTS, DESIGN and SPEC no longer promise Indian languages.
+- **Kept**: the i18n framework and every item type.
+- **How to try**: set `"language": "hi"` in a test `config.json` and start the
+  desktop app. It opens in English.
+- **Tests**: see the pull request for the results on this branch.
+- **Follow-ups**: none.
+
+## Proposal: sign-in, unlock and backup options (2026-12-22, D-0607)
+
+- **What changed:** a design proposal for the options the founder asked for,
+  with risks, tests to write, a build order and four choices to make. Documents
+  only. No app code, SPEC or threat model change.
+- **How to read it:** `docs/proposals/sign-in-and-backup-options.md`. The
+  matching screens are in the Figma file "Studge Pass mockup".
+- **Test results:** none needed, documents only.
+- **Open questions:** section 10 of the proposal.
+
 ## Android session + persistence fixes (branch fix/android-session-persistence)
 
 Two M2 repository bugs found by the Phase 13b e2e, fixed on main first so

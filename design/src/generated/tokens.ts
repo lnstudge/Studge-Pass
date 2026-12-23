@@ -1,52 +1,33 @@
 // Generated from tokens/*.json by tokens/build.mjs — do not edit by hand.
 export const tokens = {
   "brand": {
-    "teal": {
-      "50": "#E6F4F3",
-      "100": "#C2E5E2",
-      "200": "#96CBC7",
-      "300": "#63ABA5",
-      "400": "#3D8B84",
-      "500": "#25706A",
-      "600": "#1A5D58",
-      "700": "#144B47",
-      "800": "#123B38",
-      "900": "#0F2E2C",
-      "$type": "color"
-    },
-    "neutral": {
-      "0": "#FCFBFA",
-      "50": "#F6F5F3",
-      "100": "#EDEBE8",
-      "200": "#DCD9D4",
-      "300": "#C4BFB8",
-      "400": "#A39C93",
-      "500": "#857E76",
-      "600": "#6B655D",
-      "700": "#54504A",
-      "800": "#3A3733",
-      "900": "#26241F",
-      "950": "#1B1917",
-      "$type": "color"
-    }
-  },
-  "dataviz": {
     "$type": "color",
-    "teal": "#2F7B74",
-    "blue": "#4E7FB8",
-    "amber": "#D9A441",
-    "coral": "#D96C5F",
-    "green": "#5FA37A",
-    "slate": "#8A94A6"
+    "ink": "#101112",
+    "base": "#141517",
+    "panel": "#202124",
+    "lift": "#2B2C30",
+    "line": "#35363A",
+    "white": "#FAFAF8",
+    "ash": "#ACADB7",
+    "lime": "#D0FA68",
+    "green": "#465D0F",
+    "deep": "#293222",
+    "iris": "#C2BAFF",
+    "violet": "#5846A0",
+    "coral": "#FF9888",
+    "brick": "#B53327",
+    "paper": "#F5F5F1",
+    "slate": "#60616B",
+    "edge": "#DEDFDB",
+    "muted": "#EAEAE6",
+    "mint": "#E5F3C9",
+    "pure": "#FFFFFF"
   },
   "font": {
     "family": {
       "$type": "string",
-      "ui": "Figtree",
-      "devanagari": "Noto Sans Devanagari",
-      "bengali": "Noto Sans Bengali",
-      "tamil": "Noto Sans Tamil",
-      "telugu": "Noto Sans Telugu"
+      "ui": "Geist",
+      "mono": "Geist Mono"
     },
     "size": {
       "$type": "dimension",
@@ -71,6 +52,11 @@ export const tokens = {
       "tight": "1.2",
       "normal": "1.5",
       "relaxed": "1.6"
+    },
+    "letterSpacing": {
+      "$type": "string",
+      "text": "-0.018em",
+      "tight": "-0.045em"
     }
   },
   "space": {
@@ -88,36 +74,34 @@ export const tokens = {
   },
   "radius": {
     "$type": "dimension",
-    "s": "6px",
-    "m": "10px",
-    "l": "16px",
+    "s": "8px",
+    "m": "14px",
+    "l": "20px",
+    "xl": "26px",
     "pill": "999px"
   },
   "elevation": {
     "$type": "shadow",
     "sm": {
-      "color": "#1B1917",
+      "color": "#10111214",
       "offsetX": "0px",
       "offsetY": "1px",
       "blur": "2px",
-      "spread": "0px",
-      "alpha": 0.08
+      "spread": "0px"
     },
     "md": {
-      "color": "#1B1917",
+      "color": "#1011121F",
       "offsetX": "0px",
       "offsetY": "4px",
       "blur": "12px",
-      "spread": "0px",
-      "alpha": 0.12
+      "spread": "0px"
     },
     "lg": {
-      "color": "#1B1917",
+      "color": "#10111229",
       "offsetX": "0px",
       "offsetY": "12px",
       "blur": "32px",
-      "spread": "0px",
-      "alpha": 0.16
+      "spread": "0px"
     }
   },
   "motion": {
@@ -155,41 +139,51 @@ export const tokens = {
   },
   "color": {
     "$type": "color",
-    "bg": "#F6F5F3",
-    "bgRaised": "#FCFBFA",
-    "fg": "#1B1917",
-    "fgMuted": "#6B655D",
-    "border": "#857E76",
-    "accent": "#144B47",
-    "accentHover": "#1A5D58",
-    "accentSubtle": "#E6F4F3",
-    "accentFg": "#FFFFFF",
+    "bg": "#F5F5F1",
+    "bgRaised": "#FFFFFF",
+    "bgSunken": "#EAEAE6",
+    "fg": "#101112",
+    "fgMuted": "#60616B",
+    "border": "#85867F",
+    "line": "#DEDFDB",
+    "accent": "#D0FA68",
+    "accentHover": "#C2EF52",
+    "accentSubtle": "#E5F3C9",
+    "accentFg": "#101112",
+    "accentText": "#465D0F",
+    "info": "#5846A0",
+    "infoFg": "#FFFFFF",
     "good": "#1B6E40",
     "goodFg": "#FFFFFF",
-    "warning": "#9A6200",
+    "warning": "#8A5700",
     "warningFg": "#FFFFFF",
-    "critical": "#B3261E",
+    "critical": "#B53327",
     "criticalFg": "#FFFFFF",
-    "focusRing": "#25706A"
+    "focusRing": "#5846A0"
   }
 } as const;
 
 export const darkColor = {
   "$type": "color",
-  "bg": "#161412",
-  "bgRaised": "#211E1B",
-  "fg": "#F2EFEA",
-  "fgMuted": "#B3ABA0",
-  "border": "#6B655D",
-  "accent": "#63ABA5",
-  "accentHover": "#96CBC7",
-  "accentSubtle": "#1E2A29",
-  "accentFg": "#0F2E2C",
-  "good": "#6FCF97",
-  "goodFg": "#10241A",
-  "warning": "#E3AC45",
-  "warningFg": "#241A05",
-  "critical": "#F0857D",
-  "criticalFg": "#2E0B09",
-  "focusRing": "#63ABA5"
+  "bg": "#141517",
+  "bgRaised": "#202124",
+  "bgSunken": "#2B2C30",
+  "fg": "#FAFAF8",
+  "fgMuted": "#ACADB7",
+  "border": "#6E7079",
+  "line": "#35363A",
+  "accent": "#D0FA68",
+  "accentHover": "#DDFB8E",
+  "accentSubtle": "#293222",
+  "accentFg": "#101112",
+  "accentText": "#D0FA68",
+  "info": "#C2BAFF",
+  "infoFg": "#101112",
+  "good": "#7FD6A0",
+  "goodFg": "#101112",
+  "warning": "#F5CD86",
+  "warningFg": "#101112",
+  "critical": "#FF9888",
+  "criticalFg": "#101112",
+  "focusRing": "#C2BAFF"
 } as const;

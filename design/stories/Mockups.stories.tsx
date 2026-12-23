@@ -73,7 +73,7 @@ export const Onboarding: StoryObj = {
             <div className="sd-stack">
               <h1 className="sd-page-title">Your Secret Key</h1>
               <Banner variant="warning" title="Shown exactly once.">Store it with your recovery kit — anyone with it can unlock your account.</Banner>
-              <Card style={{ fontFamily: "monospace", wordBreak: "break-all" }}>studge-sk-demo-0000-0000-0000-000000000000</Card>
+              <Card className="sd-code sd-code--small">studge-sk-demo-0000-0000-0000-000000000000</Card>
               <Button variant="primary" onClick={() => setStep(2)}>I saved it</Button>
             </div>
           )}
@@ -113,9 +113,9 @@ export const VaultList: StoryObj = {
   render: () => (
     <Page>
       <Header title="Vault" />
-      <div className="sd-stack">
+      <div className="sd-list">
         {demoItems.map((item, i) => (
-          <VaultListRow key={item.id} title={item.title} subtitle={item.sub} selected={i === 0} trailing={<KeyRound size={16} className="sd-muted" />} />
+          <VaultListRow key={item.id} title={item.title} subtitle={item.sub} feature={i === 0} selected={i === 1} trailing={<KeyRound size={16} className="sd-muted" />} />
         ))}
       </div>
     </Page>
@@ -204,7 +204,7 @@ export const SecurityDashboard: StoryObj = {
             <div>
               <strong>Vault health: 72/100</strong>
               <p className="sd-muted" style={{ margin: "4px 0 8px" }}>Fix the items below to raise your score.</p>
-              <ProgressBar segments={[{ value: 72, color: "var(--color-warning)" }, { value: 28, color: "var(--color-border)" }]} />
+              <ProgressBar segments={[{ value: 72, color: "var(--color-warning)" }, { value: 28, color: "var(--color-line)" }]} />
             </div>
           </div>
         </Card>

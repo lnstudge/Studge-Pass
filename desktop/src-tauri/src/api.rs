@@ -132,6 +132,7 @@ pub struct ItemSummary {
     pub id: String,
     pub kind: String,
     pub title: String,
+    pub favourite: bool,
 }
 
 /// Serializable init result. The Secret Key is shown exactly once here (the
@@ -374,6 +375,7 @@ pub fn list(state: &AppState) -> Result<Vec<ItemSummary>, ApiError> {
             id: hex(item.id()),
             kind: item.kind().as_str().to_string(),
             title: item.field("title").unwrap_or("(untitled)").to_string(),
+            favourite: item.favourite(),
         })
         .collect())
 }
@@ -716,6 +718,7 @@ pub fn add_item(state: &AppState, input: ItemInput) -> Result<ItemSummary, ApiEr
         id: hex(&item_id),
         kind: item.kind().as_str().to_string(),
         title: item.field("title").unwrap_or("(untitled)").to_string(),
+        favourite: item.favourite(),
     })
 }
 
@@ -739,6 +742,7 @@ pub fn update_item(
         id: id_hex.to_string(),
         kind: item.kind().as_str().to_string(),
         title: item.field("title").unwrap_or("(untitled)").to_string(),
+        favourite: item.favourite(),
     })
 }
 

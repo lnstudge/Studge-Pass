@@ -29,6 +29,6 @@ test("dark theme attribute applies from the tokens CSS", async ({ page }) => {
   const bg = await page.evaluate(() =>
     getComputedStyle(document.body).backgroundColor,
   );
-  // Dark bg token is #161412 -> rgb(22, 20, 18).
-  expect(bg).toBe("rgb(22, 20, 18)");
+  // Dark bg token is #141517 -> rgb(20, 21, 23).
+  expect(bg).toBe("rgb(20, 21, 23)");
 });

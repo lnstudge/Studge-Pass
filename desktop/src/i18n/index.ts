@@ -1,21 +1,23 @@
-// i18n: English + Hindi string files, bundled locally (no network). The
-// language comes from settings (config.json) and is applied to <html lang>.
+// i18n: string files bundled locally (no network). English only for now; add a
+// language by adding its file here. The setting (config.json) picks the
+// language, and it is applied to <html lang>.
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import en from "./en.json";
-import hi from "./hi.json";
 
-export const SUPPORTED_LANGUAGES = ["en", "hi"] as const;
+export const SUPPORTED_LANGUAGES = ["en"] as const;
 export type Language = (typeof SUPPORTED_LANGUAGES)[number];
 
+/** A saved language that is no longer bundled falls back to English. */
+export function resolveLanguage(language: string): Language {
+  return SUPPORTED_LANGUAGES.find((l) => l === language) ?? "en";
+}
+
 export function initI18n(language: string) {
-  const lng: Language = (SUPPORTED_LANGUAGES as readonly string[]).includes(language)
-    ? (language as Language)
-    : "en";
+  const lng = resolveLanguage(language);
   void i18n.use(initReactI18next).init({
     resources: {
       en: { translation: en },
-      hi: { translation: hi },
     },
     lng,
     fallbackLng: "en",
