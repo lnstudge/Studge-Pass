@@ -10,6 +10,9 @@ pub mod keystore;
 /// library without a display.
 pub fn run() {
     let home = api::home_dir();
+    // Sweep legacy master-password keyring entries for every local account
+    // before the UI comes up. Best effort; retried on every start.
+    api::cleanup_legacy_password_entries(&home);
     let state = api::AppState::new(home);
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

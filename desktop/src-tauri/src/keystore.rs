@@ -1,4 +1,9 @@
-//! OS credential-store access for the master password and Secret Key.
+//! OS credential-store access for the Secret Key and the device signing seed.
+//!
+//! The master password is never stored: it lives only in memory while the
+//! vault is unlocked. Older versions wrote it to the keyring under
+//! `pw:<account_id>`; `delete_stored_password` removes such legacy entries
+//! on the next start.
 //!
 //! With the `test-keystore` feature (tests only, never in release builds) the
 //! "keystore" is a JSON file under `$STUDGE_HOME/test-keystore.json`, exactly
@@ -15,6 +20,34 @@ use zeroize::Zeroizing;
 
 #[cfg(not(feature = "test-keystore"))]
 const SERVICE: &str = "studge-pass-desktop";
+
+/// Selects the platform credential store as keyring-core's default, exactly
+/// like the CLI does. Without this every `Entry::new` fails with
+/// `NoDefaultStore`, so the real (non-test) app could never read or write the
+/// OS keyring at all. Called before every real store operation; setting the
+/// same store twice is harmless.
+#[cfg(not(feature = "test-keystore"))]
+fn ensure_store() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_native_keyring_store::Store;
+        let store = Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use apple_native_keyring_store::keychain;
+        let store = keychain::Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use linux_keyutils_keyring_store::Store;
+        let store = Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    Ok(())
+}
 
 #[cfg(feature = "test-keystore")]
 fn keystore_path() -> PathBuf {
@@ -53,6 +86,7 @@ fn store_get(key: &str) -> Result<Option<String>, String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_set(key: &str, value: &str) -> Result<(), String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     entry.set_password(value).map_err(|e: Error| e.to_string())
@@ -60,6 +94,7 @@ fn store_set(key: &str, value: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_get(key: &str) -> Result<Option<String>, String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     match entry.get_password() {
@@ -79,16 +114,13 @@ pub fn load_secret_key(account_id_hex: &str) -> Result<Option<Zeroizing<String>>
     Ok(store_get(&format!("sk:{account_id_hex}"))?.map(Zeroizing::new))
 }
 
-/// Stores the master password hash-equivalent verifier? No: the desktop app
-/// keeps the master password only in memory. The keyring stores the Secret
-/// Key; the password is re-derived per unlock.
-pub fn store_password(account_id_hex: &str, password: &str) -> Result<(), String> {
-    store_set(&format!("pw:{account_id_hex}"), password)
-}
-
-/// Loads the stored master password, if the OS keyring has one.
-pub fn load_password(account_id_hex: &str) -> Result<Option<Zeroizing<String>>, String> {
-    Ok(store_get(&format!("pw:{account_id_hex}"))?.map(Zeroizing::new))
+/// Deletes a legacy stored master password (`pw:<account_id>`), if present.
+/// Older versions wrote the master password itself to the OS keyring; the
+/// app never read it back and current versions never write it. Called on
+/// every unlock so existing entries are removed on the next start. The
+/// Secret Key (`sk:`) and device seed (`dev:`) entries are not touched.
+pub fn delete_stored_password(account_id_hex: &str) -> Result<(), String> {
+    store_delete(&format!("pw:{account_id_hex}"))
 }
 
 #[cfg(feature = "test-keystore")]
@@ -100,6 +132,7 @@ fn store_delete(key: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_delete(key: &str) -> Result<(), String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     match entry.delete_credential() {
