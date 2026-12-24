@@ -577,3 +577,96 @@ async fn empty_page_with_next_cursor_is_an_error() {
         other => panic!("expected a never-ending-cursor error, got {other:?}"),
     }
 }
+
+// ── Review fixes (2026-12-24, founder review of #136) ──────────────────────
+
+/// A raw HTTP/1.1 server that answers every request with a chunked body of
+/// `chunks` x `chunk` bytes and NO Content-Length, counting the bytes it
+/// managed to write before the peer went away. Used to prove the client
+/// refuses an oversized body while streaming instead of buffering it whole.
+fn spawn_raw_chunked_server(
+    chunks: usize,
+    chunk: usize,
+    sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else { return };
+        let mut buf = [0u8; 4096];
+        let mut req = Vec::new();
+        loop {
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        if sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .is_err()
+        {
+            return;
+        }
+        let data = vec![0xAB; chunk];
+        for _ in 0..chunks {
+            if sock.write_all(format!("{chunk:x}\r\n").as_bytes()).is_err()
+                || sock.write_all(&data).is_err()
+                || sock.write_all(b"\r\n").is_err()
+            {
+                return;
+            }
+            sent.fetch_add(chunk, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = sock.write_all(b"0\r\n\r\n");
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn loopback_host_matching_is_exact() {
+    // Suffix attacks must not pass: the host is matched as a parsed address,
+    // never by string prefix. (Review fix: starts_with("127.") accepted
+    // http://127.evil.com and refused the documented [::1].)
+    assert!(HttpRelayTransport::new_localhost_dev("http://127.evil.com", "t").is_err());
+    assert!(HttpRelayTransport::new_localhost_dev("http://127.0.0.1.evil.com", "t").is_err());
+    assert!(HttpRelayTransport::new_localhost_dev("http://127.0.0.1.example.org:8080", "t").is_err());
+    // The documented IPv6 loopback must be accepted (host_str() brackets it).
+    assert!(HttpRelayTransport::new_localhost_dev("http://[::1]:8080", "t").is_ok());
+    // The whole 127.0.0.0/8 range is loopback, not just 127.0.0.1.
+    assert!(HttpRelayTransport::new_localhost_dev("http://127.0.0.2:8080", "t").is_ok());
+    // The strict constructor still refuses every plain-HTTP URL.
+    assert!(HttpRelayTransport::new("http://[::1]:8080", "t").is_err());
+    assert!(HttpRelayTransport::new("http://127.evil.com", "t").is_err());
+    assert!(HttpRelayTransport::new("http://localhost:8080", "t").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_chunked_response_is_refused_while_streaming() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    // 100 MiB chunked, no Content-Length. The client must refuse after
+    // reading at most cap+1 bytes — not after buffering the whole body.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let base = spawn_raw_chunked_server(100, 1024 * 1024, sent.clone());
+    let transport = build_blocking(move || {
+        HttpRelayTransport::new_localhost_dev(base, "t").expect("transport")
+    })
+    .await;
+    let vault_id = random::array().expect("vault");
+    let result = pull_ops(transport, vault_id).await;
+    assert!(
+        matches!(&result, Err(SyncError::Io(m)) if m.contains("size limit")),
+        "expected a size-limit error, got {result:?}"
+    );
+    let written = sent.load(Ordering::SeqCst);
+    assert!(
+        written < 32 * 1024 * 1024,
+        "server wrote {written} bytes before the client refused; the read was not bounded"
+    );
+}

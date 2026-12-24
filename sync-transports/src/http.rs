@@ -21,6 +21,7 @@
 //!   cap are set.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::time::Duration;
 
 use studge_core::oplog::head::VaultHead;
@@ -110,9 +111,7 @@ impl HttpRelayTransport {
             .map_err(|_| SyncError::Io("relay URL is not a valid URL".into()))?;
         let scheme_ok = match parsed.scheme() {
             "https" => true,
-            "http" => {
-                allow_loopback_http && parsed.host_str().map(is_loopback_host).unwrap_or(false)
-            }
+            "http" => allow_loopback_http && host_is_loopback(&parsed),
             _ => false,
         };
         if !scheme_ok {
@@ -141,20 +140,26 @@ impl HttpRelayTransport {
         format!("Bearer {}", self.token.as_str())
     }
 
-    /// Reads a response body with the size cap enforced twice: the
-    /// `Content-Length` header up front when present, and the actual byte
-    /// count after reading.
-    fn read_body(resp: reqwest::blocking::Response) -> Result<Vec<u8>, SyncError> {
+    /// Reads a response body with the size cap enforced three ways: the
+    /// `Content-Length` header up front when present, a bounded read of at
+    /// most cap+1 bytes from the socket, and the final byte count. The
+    /// bounded read is what stops a chunked body with no Content-Length
+    /// from being buffered whole before being refused.
+    fn read_body(mut resp: reqwest::blocking::Response) -> Result<Vec<u8>, SyncError> {
         if let Some(len) = resp.content_length() {
             if len > MAX_RESPONSE_BYTES {
                 return Err(SyncError::Io("response exceeds the size limit".into()));
             }
         }
-        let bytes = resp.bytes().map_err(|e| SyncError::Io(e.to_string()))?;
-        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+        let mut buf = Vec::new();
+        (&mut resp)
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| SyncError::Io(e.to_string()))?;
+        if buf.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(SyncError::Io("response exceeds the size limit".into()));
         }
-        Ok(bytes.to_vec())
+        Ok(buf)
     }
 
     fn get_head(&mut self, vault_id: [u8; 16]) -> Result<Option<VaultHead>, SyncError> {
@@ -260,9 +265,17 @@ impl HttpRelayTransport {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.")
+/// Loopback test on the PARSED host, never on the host string: a string
+/// prefix match accepted `127.evil.com` and refused the bracketed `[::1]`.
+/// Ipv4/Ipv6 use the standard-library loopback ranges (127.0.0.0/8, ::1);
+/// a domain must be exactly `localhost` (case-insensitive).
+fn host_is_loopback(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 impl Transport for HttpRelayTransport {
