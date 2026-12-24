@@ -945,7 +945,10 @@ for abuse analysis.
 
 Closed set of codes: `invalid_request`, `unauthorized`, `forbidden`,
 `not_found`, `conflict`, `too_large`, `quota_exceeded`, `rate_limited`,
-`unavailable`. No field explains *why* authentication failed, no account
+`gone`, `unknown_cursor`, `unavailable`. `unknown_cursor` (400) means the
+`since` cursor names an op this relay does not have (e.g. after a restore
+from backup); clients retry once without a cursor and let the head checks
+report a rollback (S2, 2026-12-24). No field explains *why* authentication failed, no account
 identifiers are echoed, no stack traces, no internal ids. `401` for both “bad
 token” and “unknown account”; `404` for both “no such vault” and “not yours”.
 

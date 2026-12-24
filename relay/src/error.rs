@@ -35,6 +35,9 @@ pub enum ApiError {
     RateLimited,
     /// The resource is gone (expired or consumed invite, SPEC §9.6).
     Gone,
+    /// The pull cursor (`since`) names an op this relay does not have, e.g.
+    /// after a restore from backup (S2 review fix A.4).
+    UnknownCursor,
     /// Something failed on our side. Details go to the log, never the client.
     Unavailable,
 }
@@ -52,6 +55,7 @@ impl ApiError {
             Self::QuotaExceeded => "quota_exceeded",
             Self::RateLimited => "rate_limited",
             Self::Gone => "gone",
+            Self::UnknownCursor => "unknown_cursor",
             Self::Unavailable => "unavailable",
         }
     }
@@ -68,6 +72,7 @@ impl ApiError {
             Self::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Gone => StatusCode::GONE,
+            Self::UnknownCursor => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }

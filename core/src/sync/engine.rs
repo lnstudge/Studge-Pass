@@ -125,6 +125,12 @@ impl VaultSyncState {
         self.pending.len()
     }
 
+    /// The relay-side pull cursor (SPEC §7.4 position), if any pull has
+    /// returned ops yet. Persistent sync state must save this (S2-C.1).
+    pub fn last_pull_cursor(&self) -> Option<OpHash> {
+        self.last_pull_cursor
+    }
+
     /// Drains the pending queue (called by the engine after a successful push).
     fn drain_pending(&mut self) -> Vec<StoredOp> {
         std::mem::take(&mut self.pending)
@@ -217,10 +223,20 @@ impl SyncEngine {
         // a, leaving the vault stuck with HeadReferencesUnknownOp on every
         // future sync.
         //
-        // If a cursored pull fails with HeadReferencesUnknownOp or
-        // MissingParent we retry ONCE with cursor=None (full re-fetch) before
-        // propagating the error.  Correctness never depends on the cursor — the
-        // DAG deduplicates any ops the client already has.
+        // Retry policy (S2 review fixes A.1-A.4), all bounded:
+        // - HeadReferencesUnknownOp on a cursored pull first re-pulls once
+        //   from the SAME cursor: ops and head are read in two requests, so a
+        //   push landing in between looks like a missing op (A.2).
+        // - An unknown cursor (relay restored from a backup) retries once
+        //   without a cursor; the normal head checks then report a rollback
+        //   (A.4).
+        // - At most ONE full re-fetch (cursor=None) per sync() call, across
+        //   all rounds (A.1). A relay that serves a head naming an op it
+        //   withholds can otherwise keep the engine re-fetching a large vault
+        //   until the round cap. After the one re-fetch, a head that still
+        //   names an unknown op is returned as HeadReferencesUnknownOp.
+        // Correctness never depends on the cursor — the DAG deduplicates any
+        // ops the client already has.
         //
         // A transport may stop a pull early at its own per-call limits
         // (VaultOps::more). The engine then keeps pulling from the advanced
@@ -306,6 +322,7 @@ impl SyncEngine {
         let mut pulled = 0usize;
         let mut head_advanced = false;
         let mut rounds = 0usize;
+        let mut full_refetch_used = false;
         loop {
             rounds += 1;
             if rounds > MAX_PULL_ROUNDS_PER_SYNC {
@@ -314,16 +331,45 @@ impl SyncEngine {
                 ));
             }
             let cursor = state.last_pull_cursor;
-            let (remote, staged_dag, round_advanced, new_pin) =
-                match attempt(state, cursor, transport) {
-                    // Cursored pull returned incomplete data; retry with full fetch.
-                    Err(SyncError::MissingParent) | Err(SyncError::HeadReferencesUnknownOp)
-                        if cursor.is_some() =>
-                    {
-                        attempt(state, None, transport)?
-                    }
-                    other => other?,
-                };
+            let mut cursor_used = cursor;
+            let mut result = attempt(state, cursor_used, transport);
+
+            // A.2: re-pull once from the same cursor before any full re-fetch.
+            // With no cursor the re-pull IS a full re-fetch, so it spends the
+            // single A.1 budget instead of erroring or looping.
+            if matches!(result, Err(SyncError::HeadReferencesUnknownOp)) {
+                if cursor_used.is_some() {
+                    result = attempt(state, cursor_used, transport);
+                } else if !full_refetch_used {
+                    full_refetch_used = true;
+                    result = attempt(state, None, transport);
+                }
+            }
+
+            // A.4: unknown cursor — retry once without a cursor (counts as the
+            // one full re-fetch); head checks then report a rollback.
+            if matches!(result, Err(SyncError::UnknownCursor))
+                && cursor_used.is_some()
+                && !full_refetch_used
+            {
+                full_refetch_used = true;
+                cursor_used = None;
+                result = attempt(state, cursor_used, transport);
+            }
+
+            // A.1: at most one full re-fetch per sync() call, across rounds.
+            if matches!(
+                result,
+                Err(SyncError::HeadReferencesUnknownOp) | Err(SyncError::MissingParent)
+            ) && cursor_used.is_some()
+                && !full_refetch_used
+            {
+                full_refetch_used = true;
+                cursor_used = None;
+                result = attempt(state, cursor_used, transport);
+            }
+
+            let (remote, staged_dag, round_advanced, new_pin) = result?;
             pulled += remote.ops.len();
             head_advanced |= round_advanced;
 
@@ -343,9 +389,13 @@ impl SyncEngine {
             if !remote.more {
                 break;
             }
-            // A truncated pull must make progress, or the next round would
-            // fetch the same range forever.
-            if remote.ops.is_empty() || state.last_pull_cursor == cursor {
+            // A.3: compare with the cursor that was REALLY used for this
+            // attempt. A truncated full re-fetch may end on the same op as
+            // the old cursor — that is progress (the next round continues
+            // from there), not a no-progress loop.
+            if remote.ops.is_empty()
+                || (cursor_used.is_some() && state.last_pull_cursor == cursor_used)
+            {
                 return Err(SyncError::Io(
                     "pull reported more ops but made no progress".into(),
                 ));

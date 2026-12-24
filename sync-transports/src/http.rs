@@ -249,7 +249,17 @@ impl HttpRelayTransport {
             return Ok((Vec::new(), None, true, 0));
         }
         if !resp.status().is_success() {
-            return Err(SyncError::Io(format!("pull: HTTP {}", resp.status())));
+            // A.4: a cursor the relay does not know carries its own error
+            // code so the engine can retry once without a cursor.
+            let status = resp.status();
+            let body = Self::read_body(resp).unwrap_or_default();
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+            if code.as_deref() == Some("unknown_cursor") {
+                return Err(SyncError::UnknownCursor);
+            }
+            return Err(SyncError::Io(format!("pull: HTTP {status}")));
         }
         // A present `next-cursor` header that is not valid text or not a
         // 32-byte hex hash is an error, never a silent "end of list".

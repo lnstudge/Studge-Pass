@@ -82,6 +82,13 @@ pub enum SyncError {
     #[error("head references ops that were not returned")]
     HeadReferencesUnknownOp,
 
+    /// The backend does not know the pull cursor (e.g. it was restored from a
+    /// backup). The engine retries once without a cursor; the normal head
+    /// checks then report a rollback if the served history is older than the
+    /// pin (S2 review fix A.4).
+    #[error("backend does not know the pull cursor")]
+    UnknownCursor,
+
     /// An op arrived with the right bytes but the payload AEAD failed — a
     /// ciphertext swap or byte-flip attack.
     #[error("op payload authentication failed")]
