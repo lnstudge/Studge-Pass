@@ -341,9 +341,19 @@ protocol covers a digest (D-0207), matching the op hash in §6.3. **PROPOSED**
 (D-0107).
 
 A client MUST verify, before trusting any device-signed object: the certificate
-signature against the pinned identity key, that `account_id` matches, that the
-device is not revoked, and that `created_at` is not in the future beyond a small
-skew allowance (5 minutes).
+signature against the pinned identity key, that `account_id` matches, and that
+the device is not revoked. The future-date check (`created_at` not more than
+5 minutes ahead of the local clock) applies **only when a device approves a NEW
+certificate** (S2-B.3, 2026-12-24). Certificates read back from our own
+encrypted bundle are verified for signature, account and revocation but **not**
+against the local clock: opening the vault must never depend on it, because a
+computer whose clock is behind a certificate's date must still unlock.
+
+`created_at` on certificates, ops and heads is **advisory** (S2-B.1,
+2026-12-24): a client never rejects, delays or reorders an object because its
+date is in the future or the past. The revocation cut-off (§4.8) compares the
+object's own `created_at` with the revocation's `revoked_at` — two signed
+values — never with the local clock.
 
 ### 4.8 Device revocation
 
@@ -740,7 +750,13 @@ add a second way to reconstruct history and a second way to get it wrong
 | Parents per op | 16 |
 | Op payload (plaintext) | 1 MiB |
 | Head size | 16 KiB |
-| `created_at` skew accepted | ±5 minutes |
+| `created_at` skew accepted | 5 minutes, **NEW certificate approval only** (S2-B.1/B.3, 2026-12-24) |
+
+Received ops and heads are never rejected, delayed or reordered because of
+their `created_at` (advisory, S2-B.1). The relay keeps its own 24 h future
+sanity limit (§7.6); a client whose clock disagrees with the relay's `Date`
+header by more than 5 minutes reports a clock warning (S2-B.4) but never
+changes any date from the relay's value.
 
 ## 7. Relay API
 
@@ -908,8 +924,11 @@ and nothing else:
 - `parents` ≤ 16, sorted, no duplicates; `lamport` ≥ 1 and ≤ 2^63−1;
 - `created_at` parseable RFC 3339, **not more than 24 h in the future** of
   server time. The past limit was removed (2026-12-24, sync S1) so existing
-  vaults and long-offline devices can upload old ops; clients apply the
-  stricter ±5 min rule where it matters, §6.11;
+  vaults and long-offline devices can upload old ops. Clients treat
+  `created_at` as advisory and never reject ops or heads for their date
+  (S2-B.1, 2026-12-24); the old "clients apply the stricter ±5 min rule"
+  sentence is withdrawn — a device whose clock is fast must not make every
+  other device reject its ops (§6.11).
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.

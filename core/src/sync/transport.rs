@@ -147,6 +147,15 @@ pub trait Transport {
         head: &VaultHead,
         expected_hash: [u8; 32],
     ) -> Result<(), SyncError>;
+
+    /// The backend's own clock as of the last response, if the backend
+    /// reports one (the HTTP transport reads the relay's `Date` header,
+    /// S2-B.4). Used only to WARN the user that the local clock looks
+    /// wrong — never to change any date, because the relay may lie.
+    /// Backends that cannot report a time return `None`.
+    fn server_time(&self) -> Option<crate::crypto::signing::Timestamp> {
+        None
+    }
 }
 
 /// Helper: the all-zeros hash used as the "no previous head" sentinel for CAS.

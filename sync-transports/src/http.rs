@@ -108,6 +108,9 @@ pub struct HttpRelayTransport {
     /// Bearer token — never logged, never formatted into errors.
     token: Zeroizing<String>,
     client: reqwest::blocking::Client,
+    /// The relay's `Date` header from the last response (S2-B.4). Used only
+    /// for the clock-skew warning; never to change any date.
+    last_server_time: Option<studge_core::crypto::signing::Timestamp>,
 }
 
 impl HttpRelayTransport {
@@ -163,11 +166,32 @@ impl HttpRelayTransport {
             base_url,
             token: Zeroizing::new(token),
             client,
+            last_server_time: None,
         })
     }
 
     fn auth_header(&self) -> String {
         format!("Bearer {}", self.token.as_str())
+    }
+
+    /// Records the relay's `Date` header (S2-B.4). A missing or unparseable
+    /// header simply leaves the previous value — the warning is advisory and
+    /// a relay that omits Date must not break sync.
+    fn note_server_time(&mut self, resp: &reqwest::blocking::Response) {
+        let Some(value) = resp.headers().get(reqwest::header::DATE) else {
+            return;
+        };
+        let Ok(text) = value.to_str() else { return };
+        let Ok(system_time) = httpdate::parse_http_date(text) else {
+            return;
+        };
+        let Ok(since_epoch) = system_time.duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        self.last_server_time = studge_core::crypto::signing::Timestamp::from_unix_seconds(
+            since_epoch.as_secs() as i64,
+        )
+        .ok();
     }
 
     /// Reads a response body with the size cap enforced three ways: the
@@ -201,6 +225,7 @@ impl HttpRelayTransport {
             .header("Accept", "application/cbor")
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -243,6 +268,7 @@ impl HttpRelayTransport {
             .header("Accept", "application/cbor")
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
 
         let not_found = resp.status().as_u16() == 404;
         if not_found {
@@ -370,6 +396,7 @@ impl Transport for HttpRelayTransport {
                 .body(payload)
                 .send()
                 .map_err(|e| SyncError::Io(e.to_string()))?;
+            self.note_server_time(&resp);
 
             if !resp.status().is_success() {
                 return Err(SyncError::Io(format!("push: HTTP {}", resp.status())));
@@ -514,12 +541,17 @@ impl Transport for HttpRelayTransport {
             .body(head_bytes)
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
 
         match resp.status().as_u16() {
             200 => Ok(()),
             409 => Err(SyncError::ForkDetected),
             s => Err(SyncError::Io(format!("put_head: HTTP {s}"))),
         }
+    }
+
+    fn server_time(&self) -> Option<studge_core::crypto::signing::Timestamp> {
+        self.last_server_time.clone()
     }
 }
 

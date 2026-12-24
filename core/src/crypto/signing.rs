@@ -434,6 +434,11 @@ impl DeviceCertificate {
     /// Checks the signature against the pinned identity key, the account id,
     /// that the device was not revoked before `created_at`, and that
     /// `created_at` is not in the future beyond the skew allowance.
+    ///
+    /// The future-date check applies when a device approves a NEW
+    /// certificate (S2-B.3). Certificates read back from our own encrypted
+    /// bundle use [`DeviceCertificate::verify_stored`], which skips it:
+    /// opening the vault must not depend on the local clock.
     pub fn verify(
         &self,
         identity_public: &[u8; PUBLIC_KEY_BYTES],
@@ -441,13 +446,41 @@ impl DeviceCertificate {
         now: &Timestamp,
         revoked_at: Option<&Timestamp>,
     ) -> CryptoResult<()> {
+        self.verify_inner(identity_public, expected_account, Some(now), revoked_at)
+    }
+
+    /// Verifies a certificate read from our own encrypted bundle (S2-B.3):
+    /// signature, account and revocation are checked exactly as in
+    /// [`DeviceCertificate::verify`], but the future-date check is skipped —
+    /// a computer whose clock is behind a certificate's date must still be
+    /// able to unlock. `created_at` is advisory (S2-B.1); the revocation
+    /// cut-off compares the certificate's own date with the revocation's,
+    /// never with the local clock.
+    pub fn verify_stored(
+        &self,
+        identity_public: &[u8; PUBLIC_KEY_BYTES],
+        expected_account: &[u8; 16],
+        revoked_at: Option<&Timestamp>,
+    ) -> CryptoResult<()> {
+        self.verify_inner(identity_public, expected_account, None, revoked_at)
+    }
+
+    fn verify_inner(
+        &self,
+        identity_public: &[u8; PUBLIC_KEY_BYTES],
+        expected_account: &[u8; 16],
+        now: Option<&Timestamp>,
+        revoked_at: Option<&Timestamp>,
+    ) -> CryptoResult<()> {
         if &self.account_id != expected_account {
             return Err(CryptoError::VerificationFailed);
         }
         let body = self.body_bytes()?;
         verify(identity_public, &signing_digest(&body), &self.signature)?;
-        if self.created_at.is_later_than(now, MAX_CLOCK_SKEW_SECONDS) {
-            return Err(CryptoError::ClockSkew);
+        if let Some(now) = now {
+            if self.created_at.is_later_than(now, MAX_CLOCK_SKEW_SECONDS) {
+                return Err(CryptoError::ClockSkew);
+            }
         }
         if let Some(revoked) = revoked_at {
             // Compare numerically (SPEC §4.7 wants calendar semantics, not a
@@ -950,6 +983,28 @@ mod tests {
             cert.verify(&identity().public_bytes(), &ACCOUNT, &earlier, None)
                 .expect_err("future"),
             CryptoError::ClockSkew
+        );
+        // S2-B.3: the same certificate read back from our own encrypted
+        // bundle is accepted whatever the local clock says — only the
+        // NEW-certificate approval path (verify) checks the future date.
+        cert.verify_stored(&identity().public_bytes(), &ACCOUNT, None)
+            .expect("stored certificates skip the clock check");
+        // ...but signature, account and revocation are still enforced.
+        assert_eq!(
+            cert.verify_stored(&wrong_key, &ACCOUNT, None)
+                .expect_err("wrong key"),
+            CryptoError::VerificationFailed
+        );
+        assert_eq!(
+            cert.verify_stored(&identity().public_bytes(), &[0x77; 16], None)
+                .expect_err("wrong account"),
+            CryptoError::VerificationFailed
+        );
+        let revoked = Timestamp::parse("2026-11-05T10:00:00Z").expect("valid");
+        assert_eq!(
+            cert.verify_stored(&identity().public_bytes(), &ACCOUNT, Some(&revoked))
+                .expect_err("revoked"),
+            CryptoError::Revoked
         );
     }
 

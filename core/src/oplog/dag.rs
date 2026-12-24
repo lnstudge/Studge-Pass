@@ -464,4 +464,37 @@ mod tests {
             CoreError::InvalidOp
         );
     }
+
+    #[test]
+    fn created_at_is_advisory_ops_dated_far_future_or_past_still_verify() {
+        // S2-B.1: a client never rejects an op because its created_at is in
+        // the future or the past. The date is signed metadata; the revocation
+        // cut-off compares it with the revocation's own date, never with the
+        // local clock.
+        let mut fixture = Fixture::new();
+        let genesis = fixture.genesis();
+        for (op_id, date) in [(2u8, "2099-01-01T00:00:00Z"), (3u8, "2020-01-01T00:00:00Z")] {
+            let payload =
+                Op::seal_payload(&fixture.vk, &VAULT, &ITEM, OpKind::Update, b"x").expect("seal");
+            let op = Op::new(
+                VAULT,
+                [op_id; 16],
+                vec![genesis],
+                2,
+                DEVICE,
+                at(date),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+            )
+            .expect("op")
+            .sign(&fixture.device)
+            .expect("sign");
+            fixture
+                .dag
+                .add(op, &fixture.registry)
+                .unwrap_or_else(|e| panic!("op dated {date} must verify: {e:?}"));
+        }
+        assert_eq!(fixture.dag.len(), 3);
+    }
 }

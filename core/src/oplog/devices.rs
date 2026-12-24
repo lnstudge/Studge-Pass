@@ -40,6 +40,9 @@ impl DeviceRegistry {
     }
 
     /// Adds a certified device after verifying the certificate.
+    ///
+    /// Used when a device approves a NEW certificate: the future-date check
+    /// against `now` applies (S2-B.3).
     pub fn certify(&mut self, cert: &DeviceCertificate, now: &Timestamp) -> CoreResult<()> {
         let revoked_at = self
             .revocations
@@ -47,6 +50,23 @@ impl DeviceRegistry {
             .map(|rev| rev.revoked_at());
         cert.verify(&self.identity_public, &self.account_id, now, revoked_at)
             .map_err(CoreError::Crypto)?;
+        self.insert_cert(cert)
+    }
+
+    /// Adds a certificate read back from our own encrypted bundle (S2-B.3):
+    /// signature, account and revocation are verified, but the future-date
+    /// check is skipped so unlocking never depends on the local clock.
+    pub fn certify_stored(&mut self, cert: &DeviceCertificate) -> CoreResult<()> {
+        let revoked_at = self
+            .revocations
+            .get(cert.device_id())
+            .map(|rev| rev.revoked_at());
+        cert.verify_stored(&self.identity_public, &self.account_id, revoked_at)
+            .map_err(CoreError::Crypto)?;
+        self.insert_cert(cert)
+    }
+
+    fn insert_cert(&mut self, cert: &DeviceCertificate) -> CoreResult<()> {
         if let Some(existing) = self.certs.get(cert.device_id()) {
             // Re-certifying the same key is harmless; a second certificate
             // with a different key would be a silent key swap.

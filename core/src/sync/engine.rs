@@ -148,6 +148,12 @@ pub struct SyncResult {
     pub head_advanced: bool,
     /// Whether the vault is still in TOFU mode.
     pub is_tofu: bool,
+    /// S2-B.4: the local clock differs from the backend's reported time
+    /// (the relay's `Date` header) by more than 5 minutes — "this device's
+    /// clock looks wrong". Advisory only: no date is ever changed from the
+    /// backend's value, because the backend may lie. Backends that report
+    /// no time never set this.
+    pub clock_skew_warning: bool,
 }
 
 /// The sync engine.
@@ -214,6 +220,8 @@ impl SyncEngine {
         device_id: [u8; 16],
         now: Timestamp,
     ) -> Result<SyncResult, SyncError> {
+        // Captured up front: `now` is moved into the head signature later.
+        let local_unix = now.unix_seconds();
         // ── Steps 1–3: pull + stage + verify head (with one cursor-retry) ────
         //
         // SPEC §7.4: the cursor is "the last returned op_hash" in the relay's
@@ -461,6 +469,10 @@ impl SyncEngine {
                             pushed: n,
                             head_advanced,
                             is_tofu: state.is_tofu,
+                            clock_skew_warning: clock_skew_warning(
+                                transport.server_time(),
+                                local_unix,
+                            ),
                         });
                     }
                     Err(e) => {
@@ -479,7 +491,21 @@ impl SyncEngine {
             pushed,
             head_advanced,
             is_tofu: state.is_tofu,
+            clock_skew_warning: clock_skew_warning(transport.server_time(), local_unix),
         })
+    }
+}
+
+/// S2-B.4: the local clock differs from the backend's reported time by more
+/// than 5 minutes. Advisory only — the warning never changes any date, and a
+/// backend that reports no time never triggers it.
+fn clock_skew_warning(
+    server_time: Option<crate::crypto::signing::Timestamp>,
+    local_unix: i64,
+) -> bool {
+    match server_time {
+        Some(server) => (local_unix - server.unix_seconds()).unsigned_abs() > 300,
+        None => false,
     }
 }
 
@@ -1750,5 +1776,74 @@ mod tests {
             transport.calls, 1_000,
             "exactly the capped number of rounds"
         );
+    }
+
+    /// Wraps a transport and reports a chosen server time (S2-B.4 tests).
+    struct ClockedTransport {
+        inner: MemoryTransport,
+        server_time: Option<Timestamp>,
+    }
+
+    impl Transport for ClockedTransport {
+        fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+            self.inner.push(vault_id, ops)
+        }
+        fn pull(
+            &mut self,
+            vault_id: [u8; 16],
+            cursor: Option<[u8; 32]>,
+        ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+            self.inner.pull(vault_id, cursor)
+        }
+        fn put_head(
+            &mut self,
+            vault_id: [u8; 16],
+            head: &VaultHead,
+            expected_hash: [u8; 32],
+        ) -> Result<(), SyncError> {
+            self.inner.put_head(vault_id, head, expected_hash)
+        }
+        fn server_time(&self) -> Option<Timestamp> {
+            self.server_time.clone()
+        }
+    }
+
+    #[test]
+    fn clock_skew_warning_fires_only_beyond_five_minutes() {
+        // S2-B.4: the local clock vs the backend's reported time. Advisory
+        // only — the sync itself succeeds either way and no date changes.
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        for (server, expected) in [
+            (None, false),
+            (Some(at("2026-11-15T10:04:59Z")), false),
+            (Some(at("2026-11-15T10:05:00Z")), false),
+            (Some(at("2026-11-15T10:05:01Z")), true),
+            (Some(at("2026-11-15T09:54:59Z")), true),
+            (Some(at("2026-11-15T09:55:00Z")), false),
+        ] {
+            let mut transport = ClockedTransport {
+                inner: MemoryTransport::new(),
+                server_time: server.clone(),
+            };
+            let mut state = VaultSyncState::new(VAULT);
+            let op = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+            state.enqueue(op);
+            let result = sync(
+                &engine,
+                VAULT,
+                &mut state,
+                &mut transport,
+                &fix.dev1_key,
+                DEV1,
+            )
+            .expect("sync succeeds regardless of the clock warning");
+            assert_eq!(
+                result.clock_skew_warning,
+                expected,
+                "server_time {server:?} vs local {:?}",
+                now()
+            );
+        }
     }
 }

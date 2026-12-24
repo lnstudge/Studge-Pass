@@ -14,6 +14,9 @@ serde_json = "1.0.154"
 zeroize = { version = "1.9.1", features = ["derive"] }
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "rustls-tls", "json"] }
 url = "2.5.9"
+# IMF-fixdate parsing for the relay's Date header (S2-B.4 clock warning).
+# Already in the tree via hyper; MIT/Apache-2.0 (D-0401 supply-chain rules).
+httpdate = "1.0.3"
 
 [dev-dependencies]
 tempfile = "3.23.0"

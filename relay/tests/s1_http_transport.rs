@@ -3199,3 +3199,110 @@ async fn chunked_cap_plus_two_held_open_returns_size_limit_not_timeout() {
         "expected the size-limit error, not a timeout: {result:?}"
     );
 }
+
+/// Wraps the HTTP transport and shifts the reported server time (S2-B.4).
+struct SkewedClockTransport {
+    inner: HttpRelayTransport,
+    skew_seconds: i64,
+}
+
+impl Transport for SkewedClockTransport {
+    fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+        self.inner.push(vault_id, ops)
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        self.inner.pull(vault_id, cursor)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+    fn server_time(&self) -> Option<Timestamp> {
+        self.inner.server_time().map(|t| {
+            Timestamp::from_unix_seconds(t.unix_seconds() + self.skew_seconds).expect("shifted")
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_date_header_reaches_the_clock_warning() {
+    // S2-B.4 end to end: the in-process relay sends a Date header, the
+    // transport parses it, and the engine warns only when the clocks
+    // disagree by more than 5 minutes. The warning is advisory: the sync
+    // itself succeeds either way.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+
+    // The transport records the relay's Date header from the first response.
+    // The blocking transport is used and dropped inside spawn_blocking.
+    let vault_id = fix.vault_id;
+    let server_time = {
+        let mut transport = fix.transport(&relay, token.clone()).await;
+        tokio::task::spawn_blocking(move || {
+            assert!(transport.server_time().is_none(), "no request yet");
+            let empty = transport.pull(vault_id, None).expect("empty pull");
+            assert!(empty.ops.is_empty());
+            transport.server_time()
+        })
+        .await
+        .expect("join")
+    }
+    .expect("Date header parsed");
+    let skew = (now().unix_seconds() - server_time.unix_seconds()).unsigned_abs();
+    assert!(
+        skew < 60,
+        "relay clock should agree with ours, skew {skew}s"
+    );
+
+    // A sync through the real transport reports no warning when clocks agree.
+    let op = make_op(&dev_a, vec![], 1, &now(), random::array().expect("item"));
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(op);
+    let transport = fix.transport(&relay, token.clone()).await;
+    let (_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    let result = result.expect("sync");
+    assert!(!result.clock_skew_warning, "clocks agree: no warning");
+
+    // A transport reporting a skewed clock produces the warning, and the
+    // sync still succeeds (advisory only, no date is changed).
+    let mut skewed = SkewedClockTransport {
+        inner: fix.transport(&relay, token).await,
+        skew_seconds: 3600,
+    };
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let result = tokio::task::spawn_blocking(move || {
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        engine.sync(vault_id, &mut state_b, &mut skewed, &key, dev_a_id, now())
+    })
+    .await
+    .expect("join")
+    .expect("sync succeeds despite the warning");
+    assert!(result.clock_skew_warning, "one hour of skew must warn");
+}
