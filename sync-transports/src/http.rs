@@ -11,7 +11,12 @@
 //! S1 (2026-12-24) — the transport now matches the relay exactly:
 //! * `pull` reads the relay's CBOR map `{"ops": [...]}`, follows the
 //!   `next-cursor` response header until it stops appearing, and refuses a
-//!   cursor that repeats or makes no progress (error, never a loop).
+//!   cursor that repeats, makes no progress, does not match the last op of
+//!   its page, or is not valid text (error, never a loop or a silent end).
+//!   An op that appears twice within one pull is refused. Per-pull limits
+//!   on pages, ops and bytes stop a pull early with `more = true` so a
+//!   dishonest server cannot keep a client busy forever; the caller
+//!   continues from the advanced cursor on the next sync.
 //! * `push` sends ops in batches of at most [`MAX_OPS_PER_PUSH`], the relay's
 //!   `max_ops_per_push` default.
 //! * `get_head` reads the head as base64 text, the encoding the relay sends.
@@ -57,6 +62,20 @@ pub const MAX_OPS_PER_PUSH: usize = 100;
 /// Page size requested from the relay (`fetch_ops` clamps to 1..=1000).
 const PULL_PAGE_LIMIT: usize = 100;
 
+/// Per-pull safety limits (S1 hardening). A pull that reaches any of these
+/// stops early and returns `VaultOps { more: true, head: None }`: the ops
+/// pulled so far are committed, the cursor advances to the last op, and the
+/// engine's pull loop continues from there. The limits are checked before
+/// fetching another page and never before the first, so a truncated pull
+/// always contains at least one op and always makes progress. They bound
+/// the work — and the memory — of one round: a round holds the decoded ops
+/// plus a staged DAG clone, so 8 MiB of CBOR keeps peak round memory in the
+/// tens of MB, which matters on Android. An honest vault of any size syncs
+/// over as many rounds as it needs.
+const MAX_PAGES_PER_PULL: usize = 100;
+const MAX_OPS_PER_PULL: usize = 10_000;
+const MAX_PULL_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Largest response body accepted, per request. Ops pages and heads are far
 /// below this; anything larger is refused instead of being read into memory.
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -64,9 +83,9 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One pull page: the ops, the relay's `next-cursor` header if any, and
-/// whether the page was full (a full page means more may follow).
-type PullPage = (Vec<StoredOp>, Option<[u8; 32]>, bool);
+/// One pull page: the ops, the relay's `next-cursor` header if any, whether
+/// the vault was not found, and the response body size in bytes.
+type PullPage = (Vec<StoredOp>, Option<[u8; 32]>, bool, u64);
 
 /// HTTP relay transport.
 ///
@@ -215,18 +234,23 @@ impl HttpRelayTransport {
             .map_err(|e| SyncError::Io(e.to_string()))?;
 
         let not_found = resp.status().as_u16() == 404;
-        if !not_found && !resp.status().is_success() {
+        if not_found {
+            return Ok((Vec::new(), None, true, 0));
+        }
+        if !resp.status().is_success() {
             return Err(SyncError::Io(format!("pull: HTTP {}", resp.status())));
         }
-        let next_cursor = resp
-            .headers()
-            .get("next-cursor")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        if not_found {
-            return Ok((Vec::new(), None, true));
-        }
+        // A present `next-cursor` header that is not valid text or not a
+        // 32-byte hex hash is an error, never a silent "end of list".
+        let next = match resp.headers().get("next-cursor") {
+            None => None,
+            Some(v) => {
+                let text = v.to_str().map_err(|_| SyncError::MalformedPayload)?;
+                Some(hex_decode_32(text)?)
+            }
+        };
         let bytes = Self::read_body(resp)?;
+        let page_bytes = bytes.len() as u64;
         let mut cursor_r = std::io::Cursor::new(&bytes[..]);
         let value: ciborium::value::Value =
             ciborium::de::from_reader(&mut cursor_r).map_err(|_| SyncError::MalformedPayload)?;
@@ -257,11 +281,7 @@ impl HttpRelayTransport {
             let op = StoredOp::from_cbor(&raw).map_err(|_| SyncError::MalformedPayload)?;
             ops.push(op);
         }
-        let next = match next_cursor {
-            Some(hex) => Some(hex_decode_32(&hex)?),
-            None => None,
-        };
-        Ok((ops, next, false))
+        Ok((ops, next, false, page_bytes))
     }
 }
 
@@ -338,19 +358,43 @@ impl Transport for HttpRelayTransport {
         cursor: Option<[u8; 32]>,
     ) -> Result<VaultOps, SyncError> {
         // Follow the relay's next-cursor header until it stops appearing (S1).
-        // A cursor that repeats, or a page that claims a next cursor but
-        // returns no ops, is an error — never a loop.
+        // A cursor that repeats, a page that claims a next cursor but returns
+        // no ops, an op that appears twice, or a next-cursor that does not
+        // point at the last op of its page are all errors — never a loop.
+        // Per-pull limits stop the pull early with more=true instead; the
+        // caller continues from the advanced cursor on the next sync.
         let mut ops: Vec<StoredOp> = Vec::new();
-        let mut seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut seen_ops: HashSet<[u8; 32]> = HashSet::new();
+        let mut seen_cursors: HashSet<[u8; 32]> = HashSet::new();
+        if let Some(c) = cursor {
+            seen_cursors.insert(c);
+        }
         let mut page_cursor = cursor;
         let mut first = true;
+        let mut pages = 0usize;
+        let mut total_bytes = 0u64;
         loop {
-            let (page_ops, next, not_found) = self.pull_page(vault_id, page_cursor)?;
+            // Checked before fetching another page, never before the first:
+            // a truncated pull always holds at least one op, so the engine's
+            // cursor advances and the next sync makes progress.
+            if !first
+                && (pages >= MAX_PAGES_PER_PULL
+                    || ops.len() >= MAX_OPS_PER_PULL
+                    || total_bytes >= MAX_PULL_BYTES)
+            {
+                return Ok(VaultOps {
+                    ops,
+                    head: None,
+                    more: true,
+                });
+            }
+            let (page_ops, next, not_found, page_bytes) = self.pull_page(vault_id, page_cursor)?;
             if not_found {
                 if first {
                     return Ok(VaultOps {
                         ops: Vec::new(),
                         head: None,
+                        more: false,
                     });
                 }
                 return Err(SyncError::Io(
@@ -358,17 +402,39 @@ impl Transport for HttpRelayTransport {
                 ));
             }
             first = false;
-            let page_len = page_ops.len();
+            pages += 1;
+            total_bytes += page_bytes;
+            if page_ops.is_empty() && next.is_some() {
+                return Err(SyncError::Io(
+                    "pull: next-cursor with an empty page (cursor never ends)".into(),
+                ));
+            }
+            for op in &page_ops {
+                let hash = op.hash().map_err(|_| SyncError::MalformedPayload)?;
+                if !seen_ops.insert(hash) {
+                    return Err(SyncError::Io(
+                        "pull: the same op appeared twice within one pull".into(),
+                    ));
+                }
+            }
             ops.extend(page_ops);
             match next {
                 None => break,
                 Some(hash) => {
-                    if page_len == 0 {
+                    // The relay's cursor is the (lamport, op_hash) position
+                    // of the last row it sent, so next-cursor must equal the
+                    // hash of the last op on this page. Anything else means
+                    // the server is not making honest progress.
+                    let last_hash = ops
+                        .last()
+                        .and_then(|op| op.hash().ok())
+                        .ok_or(SyncError::MalformedPayload)?;
+                    if last_hash != hash {
                         return Err(SyncError::Io(
-                            "pull: next-cursor with an empty page (cursor never ends)".into(),
+                            "pull: next-cursor does not match the last op on the page".into(),
                         ));
                     }
-                    if !seen.insert(hash) {
+                    if !seen_cursors.insert(hash) {
                         return Err(SyncError::Io(
                             "pull: next-cursor repeated (cursor loop)".into(),
                         ));
@@ -378,7 +444,11 @@ impl Transport for HttpRelayTransport {
             }
         }
         let head = self.get_head(vault_id)?;
-        Ok(VaultOps { ops, head })
+        Ok(VaultOps {
+            ops,
+            head,
+            more: false,
+        })
     }
 
     fn put_head(

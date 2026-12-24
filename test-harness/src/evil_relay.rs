@@ -154,6 +154,7 @@ impl Transport for EvilRelay {
             Attack::DropOps => Ok(VaultOps {
                 ops: vec![],
                 head: honest.head,
+                more: false,
             }),
 
             Attack::ReorderOps => {
@@ -162,6 +163,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -175,6 +177,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -190,6 +193,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops: honest.ops,
                     head: Some(old_head),
+                    more: false,
                 })
             }
 
@@ -227,6 +231,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops: honest.ops,
                     head: ghost_head,
+                    more: false,
                 })
             }
 
@@ -250,6 +255,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -273,6 +279,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -291,6 +298,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -317,6 +325,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops: honest.ops,
                     head: tampered_head,
+                    more: false,
                 })
             }
 
@@ -336,6 +345,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: honest.more,
                 })
             }
 
@@ -359,6 +369,7 @@ impl Transport for EvilRelay {
                     Ok(h) => Ok(VaultOps {
                         ops: honest.ops,
                         head: Some(h),
+                        more: false,
                     }),
                     Err(_) => Err(SyncError::MalformedPayload),
                 }
@@ -370,6 +381,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops,
                     head: honest.head,
+                    more: false,
                 })
             }
 
@@ -388,6 +400,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops: honest.ops,
                     head: ghost_head,
+                    more: false,
                 })
             }
 
@@ -397,6 +410,7 @@ impl Transport for EvilRelay {
                 Ok(VaultOps {
                     ops: honest.ops,
                     head: None,
+                    more: false,
                 })
             }
         }

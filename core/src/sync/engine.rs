@@ -197,20 +197,32 @@ impl SyncEngine {
         // ── Steps 1–3: pull + stage + verify head (with one cursor-retry) ────
         //
         // SPEC §7.4: the cursor is "the last returned op_hash" in the relay's
-        // order, NOT a DAG tip.  Using a DAG tip as the cursor causes a race:
-        // device B pushes op b, then device A pushes op a into an earlier slot;
-        // B's cursor b causes the relay to skip a, leaving the vault stuck with
-        // HeadReferencesUnknownOp on every future sync.
+        // (lamport, op_hash) order, NOT a DAG tip.  Using a DAG tip as the
+        // cursor causes a race: device B pushes op b, then device A pushes
+        // op a into an earlier slot; B's cursor b causes the relay to skip
+        // a, leaving the vault stuck with HeadReferencesUnknownOp on every
+        // future sync.
         //
-        // If the cursored pull fails with HeadReferencesUnknownOp or
+        // If a cursored pull fails with HeadReferencesUnknownOp or
         // MissingParent we retry ONCE with cursor=None (full re-fetch) before
         // propagating the error.  Correctness never depends on the cursor — the
         // DAG deduplicates any ops the client already has.
-        let initial_cursor = state.last_pull_cursor;
+        //
+        // A transport may stop a pull early at its own per-call limits
+        // (VaultOps::more). The engine then keeps pulling from the advanced
+        // cursor until a pull completes, so sync() returns only when the
+        // local state has converged — callers never have to remember to
+        // loop. A transport that claims "more" without advancing the cursor,
+        // or that never lets a pull complete, is stopped with an error
+        // instead of being allowed to loop forever.
+        const MAX_PULL_ROUNDS_PER_SYNC: usize = 1_000;
 
         // Run one pull+stage+head-check attempt.  Returns Ok with
         // (remote, staged_dag, head_advanced, new_pin) or a SyncError.
-        let attempt = |cursor: Option<OpHash>,
+        // `state` is a parameter, not a capture, so the pull loop can
+        // commit between rounds.
+        let attempt = |state: &VaultSyncState,
+                       cursor: Option<OpHash>,
                        transport: &mut dyn Transport|
          -> Result<
             (
@@ -224,6 +236,14 @@ impl SyncEngine {
             let remote = transport.pull(vault_id, cursor)?;
             let mut staged = state.dag.clone();
             Self::stage_ops(&remote.ops, &mut staged, &self.devices)?;
+
+            // A truncated pull carries no remote head; head checks cannot run
+            // yet. The ops are staged and the engine's pull loop commits them
+            // and continues from the advanced cursor. Nothing is pushed and
+            // no head is published until a pull completes.
+            if remote.more {
+                return Ok((remote, staged, false, None));
+            }
 
             let mut head_advanced: bool = false;
             let new_pin: Option<VaultHead> = match remote.head {
@@ -269,32 +289,52 @@ impl SyncEngine {
             Ok((remote, staged, head_advanced, new_pin))
         };
 
-        let (remote, staged_dag, mut head_advanced, new_pin) =
-            match attempt(initial_cursor, transport) {
-                // Cursored pull returned incomplete data; retry with full fetch.
-                Err(SyncError::MissingParent) | Err(SyncError::HeadReferencesUnknownOp)
-                    if initial_cursor.is_some() =>
-                {
-                    attempt(None, transport)?
-                }
-                other => other?,
-            };
+        let mut pulled = 0usize;
+        let mut head_advanced = false;
+        let mut rounds = 0usize;
+        loop {
+            rounds += 1;
+            if rounds > MAX_PULL_ROUNDS_PER_SYNC {
+                return Err(SyncError::Io(
+                    "pull did not converge within the round limit".into(),
+                ));
+            }
+            let cursor = state.last_pull_cursor;
+            let (remote, staged_dag, round_advanced, new_pin) =
+                match attempt(state, cursor, transport) {
+                    // Cursored pull returned incomplete data; retry with full fetch.
+                    Err(SyncError::MissingParent) | Err(SyncError::HeadReferencesUnknownOp)
+                        if cursor.is_some() =>
+                    {
+                        attempt(state, None, transport)?
+                    }
+                    other => other?,
+                };
+            pulled += remote.ops.len();
+            head_advanced |= round_advanced;
 
-        let pulled = remote.ops.len();
-
-        // ── Step 4: commit — only reached when head checks passed ─────────────
-        state.dag = staged_dag;
-        if let Some(h) = new_pin {
-            state.pinned_head = Some(h);
-        }
-        // Advance the pull cursor to the last op hash in this pull response
-        // (relay insertion-order position, per SPEC §7.4).  Only update when
-        // ops were returned; preserve the previous cursor if nothing new came.
-        if !remote.ops.is_empty() {
+            // Commit the staged ops and advance the cursor — also on a
+            // truncated pull: the ops are verified and the cursor moves to
+            // the last op returned, so the next round continues from there.
+            state.dag = staged_dag;
+            if let Some(h) = new_pin {
+                state.pinned_head = Some(h);
+            }
             if let Some(last_op) = remote.ops.last() {
                 if let Ok(h) = last_op.hash() {
                     state.last_pull_cursor = Some(h);
                 }
+            }
+
+            if !remote.more {
+                break;
+            }
+            // A truncated pull must make progress, or the next round would
+            // fetch the same range forever.
+            if remote.ops.is_empty() || state.last_pull_cursor == cursor {
+                return Err(SyncError::Io(
+                    "pull reported more ops but made no progress".into(),
+                ));
             }
         }
 
@@ -1340,7 +1380,11 @@ mod tests {
                         // Return empty ops but the real head.
                         let head_bytes = self.inner.raw_head(&vault_id);
                         let head = head_bytes.and_then(|b| VaultHead::from_cbor(&b).ok());
-                        return Ok(crate::sync::transport::VaultOps { ops: vec![], head });
+                        return Ok(crate::sync::transport::VaultOps {
+                            ops: vec![],
+                            head,
+                            more: false,
+                        });
                     }
                 }
                 self.inner.pull(vault_id, cursor)
@@ -1374,6 +1418,273 @@ mod tests {
             state2.dag().len(),
             3,
             "device2 must have all 3 ops after cursor retry"
+        );
+    }
+
+    // ── Truncated-pull loop guards (S1 review fix, 2026-12-24) ──────────────
+    //
+    // A transport may stop a pull early at its per-call limits
+    // (VaultOps::more). The engine loops until a pull completes; these tests
+    // prove the loop converges when progress is made and is stopped with an
+    // error when a transport claims "more" without advancing.
+
+    /// Builds `count` chained ops with random op ids (the fixture's make_op
+    /// uses [op_idx; 16], which wraps at 256 distinct ids).
+    fn make_random_chain(fix: &Fixture, count: usize) -> Vec<StoredOp> {
+        use crate::crypto::random;
+        let mut ops = Vec::with_capacity(count);
+        let mut parent: Option<[u8; 32]> = None;
+        for index in 0..count {
+            let item: [u8; 16] = random::array().unwrap();
+            let payload =
+                Op::seal_payload(&fix.vk, &VAULT, &item, OpKind::Create, b"loop").unwrap();
+            let op = Op::new(
+                VAULT,
+                random::array().unwrap(),
+                parent.into_iter().collect(),
+                index as u64 + 1,
+                DEV1,
+                at("2026-11-05T10:00:00Z"),
+                OpKind::Create,
+                Some(item),
+                payload,
+            )
+            .unwrap()
+            .sign(&fix.dev1_key)
+            .unwrap();
+            parent = Some(op.hash().unwrap());
+            ops.push(op);
+        }
+        ops
+    }
+
+    #[test]
+    fn truncated_pulls_converge_when_progress_is_made() {
+        // Four pulls: the first three stop early with more=true (one op
+        // each), the fourth completes with the remaining op and a valid
+        // head. The engine must loop internally and return one converged
+        // result — the caller never sees the truncation.
+        struct TruncatingTransport {
+            ops: Vec<StoredOp>,
+            head: VaultHead,
+            calls: usize,
+        }
+        impl Transport for TruncatingTransport {
+            fn push(&mut self, _vault_id: [u8; 16], _ops: &[StoredOp]) -> Result<usize, SyncError> {
+                Ok(0)
+            }
+            fn pull(
+                &mut self,
+                _vault_id: [u8; 16],
+                _cursor: Option<[u8; 32]>,
+            ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+                let op = self.ops[self.calls].clone();
+                self.calls += 1;
+                let last = self.calls == self.ops.len();
+                Ok(crate::sync::transport::VaultOps {
+                    ops: vec![op],
+                    head: if last { Some(self.head.clone()) } else { None },
+                    more: !last,
+                })
+            }
+            fn put_head(
+                &mut self,
+                _vault_id: [u8; 16],
+                _head: &VaultHead,
+                _expected_hash: [u8; 32],
+            ) -> Result<(), SyncError> {
+                Ok(())
+            }
+        }
+
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let ops = make_random_chain(&fix, 4);
+        let tip = ops.last().unwrap().hash().unwrap();
+        let head = VaultHead::create(&fix.dev1_key, VAULT, DEV1, vec![tip], 4, 4, now()).unwrap();
+        let mut transport = TruncatingTransport {
+            ops,
+            head,
+            calls: 0,
+        };
+        let mut state = VaultSyncState::new(VAULT);
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_or_else(|e| panic!("truncated pulls must converge, got: {e:?}"));
+        assert_eq!(result.pulled, 4, "all four ops pulled across rounds");
+        assert_eq!(result.pushed, 0);
+        assert_eq!(state.dag().len(), 4);
+        assert_eq!(transport.calls, 4, "one transport pull per round");
+        assert!(
+            state.pinned_head().is_some(),
+            "the completing head is pinned"
+        );
+    }
+
+    #[test]
+    fn truncated_pull_without_progress_is_an_error() {
+        // A transport that returns the same op forever while claiming
+        // "more" must be stopped: the cursor can never advance past it.
+        struct LyingTransport {
+            op: StoredOp,
+        }
+        impl Transport for LyingTransport {
+            fn push(&mut self, _vault_id: [u8; 16], _ops: &[StoredOp]) -> Result<usize, SyncError> {
+                Ok(0)
+            }
+            fn pull(
+                &mut self,
+                _vault_id: [u8; 16],
+                _cursor: Option<[u8; 32]>,
+            ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+                Ok(crate::sync::transport::VaultOps {
+                    ops: vec![self.op.clone()],
+                    head: None,
+                    more: true,
+                })
+            }
+            fn put_head(
+                &mut self,
+                _vault_id: [u8; 16],
+                _head: &VaultHead,
+                _expected_hash: [u8; 32],
+            ) -> Result<(), SyncError> {
+                Ok(())
+            }
+        }
+
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let op = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let mut transport = LyingTransport { op };
+        let mut state = VaultSyncState::new(VAULT);
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        );
+        match result {
+            Err(SyncError::Io(msg)) => assert!(msg.contains("no progress"), "unexpected: {msg}"),
+            other => panic!("expected a no-progress error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_pull_with_no_ops_is_an_error() {
+        // Claiming "more" while returning nothing makes no progress at all.
+        struct EmptyMoreTransport;
+        impl Transport for EmptyMoreTransport {
+            fn push(&mut self, _vault_id: [u8; 16], _ops: &[StoredOp]) -> Result<usize, SyncError> {
+                Ok(0)
+            }
+            fn pull(
+                &mut self,
+                _vault_id: [u8; 16],
+                _cursor: Option<[u8; 32]>,
+            ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+                Ok(crate::sync::transport::VaultOps {
+                    ops: vec![],
+                    head: None,
+                    more: true,
+                })
+            }
+            fn put_head(
+                &mut self,
+                _vault_id: [u8; 16],
+                _head: &VaultHead,
+                _expected_hash: [u8; 32],
+            ) -> Result<(), SyncError> {
+                Ok(())
+            }
+        }
+
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let mut transport = EmptyMoreTransport;
+        let mut state = VaultSyncState::new(VAULT);
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        );
+        match result {
+            Err(SyncError::Io(msg)) => assert!(msg.contains("no progress"), "unexpected: {msg}"),
+            other => panic!("expected a no-progress error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_pulls_hit_the_round_cap() {
+        // A transport that makes progress every round but never lets a pull
+        // complete is stopped by the round cap (1_000 rounds), not allowed
+        // to loop forever.
+        struct EndlessTransport {
+            ops: Vec<StoredOp>,
+            calls: usize,
+        }
+        impl Transport for EndlessTransport {
+            fn push(&mut self, _vault_id: [u8; 16], _ops: &[StoredOp]) -> Result<usize, SyncError> {
+                Ok(0)
+            }
+            fn pull(
+                &mut self,
+                _vault_id: [u8; 16],
+                _cursor: Option<[u8; 32]>,
+            ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+                let op = self.ops[self.calls % self.ops.len()].clone();
+                self.calls += 1;
+                Ok(crate::sync::transport::VaultOps {
+                    ops: vec![op],
+                    head: None,
+                    more: true,
+                })
+            }
+            fn put_head(
+                &mut self,
+                _vault_id: [u8; 16],
+                _head: &VaultHead,
+                _expected_hash: [u8; 32],
+            ) -> Result<(), SyncError> {
+                Ok(())
+            }
+        }
+
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        // 1_000 distinct ops: every round advances the cursor, so only the
+        // round cap can stop the loop.
+        let ops = make_random_chain(&fix, 1_000);
+        let mut transport = EndlessTransport { ops, calls: 0 };
+        let mut state = VaultSyncState::new(VAULT);
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        );
+        match result {
+            Err(SyncError::Io(msg)) => {
+                assert!(msg.contains("round limit"), "unexpected: {msg}")
+            }
+            other => panic!("expected a round-limit error, got {other:?}"),
+        }
+        assert_eq!(
+            transport.calls, 1_000,
+            "exactly the capped number of rounds"
         );
     }
 }

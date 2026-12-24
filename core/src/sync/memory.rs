@@ -125,6 +125,7 @@ impl Transport for MemoryTransport {
                 return Ok(VaultOps {
                     ops: vec![],
                     head: None,
+                    more: false,
                 })
             }
         };
@@ -158,7 +159,11 @@ impl Transport for MemoryTransport {
             None => None,
         };
 
-        Ok(VaultOps { ops, head })
+        Ok(VaultOps {
+            ops,
+            head,
+            more: false,
+        })
     }
 
     fn put_head(
