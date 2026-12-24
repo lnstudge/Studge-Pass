@@ -928,7 +928,12 @@ and nothing else:
   `created_at` as advisory and never reject ops or heads for their date
   (S2-B.1, 2026-12-24); the old "clients apply the stricter ±5 min rule"
   sentence is withdrawn — a device whose clock is fast must not make every
-  other device reject its ops (§6.11).
+  other device reject its ops (§6.11). A batch containing ops dated more
+  than 24 h ahead is refused whole with `op_too_far_in_future` naming the
+  refused op hashes (S2-B.5, §7.8); the client keeps every op queued, sends
+  the healthy ops that do not depend on the refused ones, and reports them
+  as saved locally but not synced until the clock is corrected and the ops
+  are rebuilt.
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.
@@ -964,10 +969,22 @@ for abuse analysis.
 
 Closed set of codes: `invalid_request`, `unauthorized`, `forbidden`,
 `not_found`, `conflict`, `too_large`, `quota_exceeded`, `rate_limited`,
-`gone`, `unknown_cursor`, `unavailable`. `unknown_cursor` (400) means the
+`gone`, `unknown_cursor`, `op_too_far_in_future`, `unavailable`.
+`unknown_cursor` (400) means the
 `since` cursor names an op this relay does not have (e.g. after a restore
 from backup); clients retry once without a cursor and let the head checks
-report a rollback (S2, 2026-12-24). No field explains *why* authentication failed, no account
+report a rollback (S2, 2026-12-24). `op_too_far_in_future` (400, S2-B.5,
+2026-12-24) means the push batch contained ops dated more than 24 h ahead
+of server time; the whole batch is refused and the body carries an `ops`
+array naming the refused op hashes so the client can hold back exactly
+those ops and their dependents while syncing the healthy ones:
+
+```json
+{ "error": "op_too_far_in_future", "ops": ["<op hash hex>", ...] }
+```
+
+Op hashes are not secret (the relay stores them; they appear in cursors).
+No other code carries extra fields. No field explains *why* authentication failed, no account
 identifiers are echoed, no stack traces, no internal ids. `401` for both “bad
 token” and “unknown account”; `404` for both “no such vault” and “not yours”.
 

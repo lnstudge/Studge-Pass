@@ -399,7 +399,30 @@ impl Transport for HttpRelayTransport {
             self.note_server_time(&resp);
 
             if !resp.status().is_success() {
-                return Err(SyncError::Io(format!("push: HTTP {}", resp.status())));
+                // S2-B.5: a batch containing ops dated too far in the future
+                // is refused whole, with the refused op hashes named in the
+                // error body so the engine can hold back exactly those ops
+                // and their dependents. Any other failure stays a plain
+                // status error.
+                let status = resp.status();
+                let body = Self::read_body(resp).unwrap_or_default();
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if json.get("error").and_then(|e| e.as_str()) == Some("op_too_far_in_future") {
+                        let hashes = json
+                            .get("ops")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(hex_decode_32)
+                                    .collect::<Result<Vec<_>, _>>()
+                            })
+                            .transpose()?
+                            .unwrap_or_default();
+                        return Err(SyncError::OpsTooFarInFuture(hashes));
+                    }
+                }
+                return Err(SyncError::Io(format!("push: HTTP {status}")));
             }
             let body = Self::read_body(resp)?;
             let body: serde_json::Value =

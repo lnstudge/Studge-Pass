@@ -3306,3 +3306,470 @@ async fn relay_date_header_reaches_the_clock_warning() {
     .expect("sync succeeds despite the warning");
     assert!(result.clock_skew_warning, "one hour of skew must warn");
 }
+
+// ── S2 step B.5/B.6: clock behaviour ────────────────────────────────────────
+
+fn at_unix(seconds: i64) -> Timestamp {
+    Timestamp::from_unix_seconds(seconds).expect("timestamp")
+}
+
+/// Sync with a caller-chosen `now` (the device's clock), unlike run_sync
+/// which always uses the real clock.
+async fn run_sync_at(
+    engine: SyncEngine,
+    mut state: VaultSyncState,
+    mut transport: HttpRelayTransport,
+    signing_key: SigningKeyPair,
+    device_id: [u8; 16],
+    vault_id: [u8; 16],
+    at: Timestamp,
+) -> (VaultSyncState, Result<SyncResult, SyncError>) {
+    tokio::task::spawn_blocking(move || {
+        let result = engine.sync(
+            vault_id,
+            &mut state,
+            &mut transport,
+            &signing_key,
+            device_id,
+            at,
+        );
+        (state, result)
+    })
+    .await
+    .expect("join")
+}
+
+/// Raw push of pre-encoded ops; returns (status, JSON body).
+async fn raw_push(
+    relay: &Relay,
+    token: &str,
+    vault_id: [u8; 16],
+    ops: &[StoredOp],
+) -> (u16, serde_json::Value) {
+    let value = ciborium::value::Value::Array(
+        ops.iter()
+            .map(|op| ciborium::value::Value::Bytes(op.to_cbor().expect("cbor")))
+            .collect(),
+    );
+    let mut body = Vec::new();
+    ciborium::ser::into_writer(&value, &mut body).expect("encode");
+    let resp = relay
+        .client()
+        .post(relay.url(&format!("/v1/vaults/{}/ops", helpers::hex_id(&vault_id))))
+        .bearer_auth(token)
+        .header("content-type", "application/cbor")
+        .body(body)
+        .send()
+        .await
+        .expect("push");
+    let status = resp.status().as_u16();
+    let json = resp.json().await.expect("json");
+    (status, json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn future_dated_push_is_refused_with_code_and_hashes() {
+    // S2-B.5 relay side: a batch containing ops dated more than 24 h ahead
+    // is refused whole (400) with the specific code and exactly the refused
+    // op hashes named — so the client can hold back those ops and their
+    // dependents while syncing the healthy ones.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let real = now();
+    let fast = at_unix(real.unix_seconds() + 25 * 3600);
+    let op_ok = make_op(&dev_a, vec![], 1, &real, random::array().expect("item"));
+    let op_ok_hash = op_ok.hash().expect("h");
+    let op_fast = make_op(
+        &dev_a,
+        vec![op_ok_hash],
+        2,
+        &fast,
+        random::array().expect("item"),
+    );
+    let op_fast_hash = op_fast.hash().expect("h");
+    let op_fast2 = make_op(
+        &dev_a,
+        vec![op_ok_hash],
+        2,
+        &fast,
+        random::array().expect("item"),
+    );
+    let op_fast2_hash = op_fast2.hash().expect("h");
+
+    // A healthy batch is still accepted.
+    let (status, body) = raw_push(&relay, &token, fix.vault_id, &[op_ok]).await;
+    assert_eq!(status, 200, "healthy push accepted: {body}");
+    assert_eq!(body["accepted"], 1);
+
+    // A batch of only future-dated ops: refused, both hashes named.
+    let (status, body) = raw_push(&relay, &token, fix.vault_id, &[op_fast, op_fast2]).await;
+    assert_eq!(status, 400, "future-dated batch refused: {body}");
+    assert_eq!(body["error"], "op_too_far_in_future");
+    let named: Vec<&str> = body["ops"]
+        .as_array()
+        .expect("ops array")
+        .iter()
+        .map(|v| v.as_str().expect("hex"))
+        .collect();
+    assert_eq!(named.len(), 2, "both refused ops named: {named:?}");
+    assert!(named.contains(&helpers::hex(&op_fast_hash).as_str()));
+    assert!(named.contains(&helpers::hex(&op_fast2_hash).as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_clock_holds_ops_then_rebuild_resyncs() {
+    // S2-B.5 + B.6 (25 h fast): a device whose clock jumps 25 h ahead must
+    // not lose edits and must not block healthy ops; dependents of held ops
+    // are blocked too; after the clock is corrected the held ops are
+    // rebuilt (same contents, new ids/dates/signatures) and everything
+    // converges on identical history.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let real = now();
+    let fast = at_unix(real.unix_seconds() + 25 * 3600);
+
+    // A creates op1 with a CORRECT date but does not sync yet; the clock
+    // then jumps and A creates op2 (child of op1) with the wrong date.
+    let op1 = make_op(&dev_a, vec![], 1, &real, random::array().expect("item"));
+    let op1_hash = op1.hash().expect("h");
+    let op2 = make_op(
+        &dev_a,
+        vec![op1_hash],
+        2,
+        &fast,
+        random::array().expect("item"),
+    );
+    let op2_hash = op2.hash().expect("h");
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(op1);
+    state_a.enqueue(op2);
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+        fast.clone(),
+    )
+    .await;
+    state_a = new_state_a;
+    let result = result.expect("sync succeeds with held ops");
+    assert_eq!(result.pushed, 1, "the healthy op syncs despite the refusal");
+    assert_eq!(result.clock_held, 1, "the future-dated op is held");
+    assert!(result.clock_skew_warning, "25 h of skew warns");
+    assert_eq!(state_a.clock_held().len(), 1);
+    assert_eq!(state_a.clock_held()[0].hash().expect("h"), op2_hash);
+    // Both ops remain readable locally.
+    assert!(state_a.dag().has(&op1_hash));
+    assert!(state_a.dag().has(&op2_hash));
+
+    // B sees the healthy op but not the held one.
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+        now(),
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("B syncs");
+    assert!(state_b.dag().has(&op1_hash), "B got the healthy op");
+    assert!(!state_b.dag().has(&op2_hash), "B must not see the held op");
+
+    // A creates op3 (child of the held op2) while the clock is still wrong:
+    // it must be blocked from push — its parent is not on the relay.
+    let op3 = make_op(
+        &dev_a,
+        vec![op2_hash],
+        3,
+        &fast,
+        random::array().expect("item"),
+    );
+    let op3_hash = op3.hash().expect("h");
+    state_a.enqueue(op3);
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+        fast.clone(),
+    )
+    .await;
+    state_a = new_state_a;
+    let result = result.expect("sync with blocked dependent");
+    assert_eq!(
+        result.pushed, 0,
+        "nothing pushable while the parent is held"
+    );
+    assert_eq!(result.clock_held, 2, "op2 and op3 are both held");
+    assert!(state_a.dag().has(&op3_hash), "op3 stays readable locally");
+
+    // Clock corrected: rebuild the held ops — same contents, new ids,
+    // corrected dates, new signatures, parents remapped.
+    let corrected = now();
+    let engine = SyncEngine::new(fix.registry.clone());
+    let key_a = SigningKeyPair::from_seed(DEV_A_SEED);
+    let rebuilt = engine
+        .rebuild_clock_held(&mut state_a, &key_a, fix.dev_a_id, corrected.clone())
+        .expect("rebuild");
+    assert_eq!(rebuilt, 2, "op2 and op3 rebuilt");
+    assert!(state_a.clock_held().is_empty());
+    assert_eq!(state_a.pending_len(), 2);
+    assert!(!state_a.dag().has(&op2_hash), "old op2 replaced");
+    assert!(!state_a.dag().has(&op3_hash), "old op3 replaced");
+    let pending = state_a.pending();
+    assert_eq!(pending.len(), 2);
+    let op2r_hash = pending[0].hash().expect("h");
+    let op3r_hash = pending[1].hash().expect("h");
+    assert_ne!(op2r_hash, op2_hash, "new op id and hash");
+    assert_eq!(pending[0].op().lamport(), 2, "lamport preserved");
+    assert_eq!(
+        pending[0].op().parents(),
+        &[op1_hash],
+        "clean parent unchanged"
+    );
+    assert_eq!(
+        pending[0].op().created_at().unix_seconds(),
+        corrected.unix_seconds(),
+        "corrected date"
+    );
+    assert_eq!(
+        pending[1].op().parents(),
+        &[op2r_hash],
+        "parent remapped to the rebuilt hash"
+    );
+    assert_eq!(pending[1].op().lamport(), 3);
+    assert!(state_a.dag().has(&op2r_hash) && state_a.dag().has(&op3r_hash));
+
+    // The rebuilt ops sync, and B converges on identical history.
+    let transport = fix.transport(&relay, token_a).await;
+    let (new_state_a, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+        corrected.clone(),
+    )
+    .await;
+    state_a = new_state_a;
+    let result = result.expect("rebuilt ops sync");
+    assert_eq!(result.pushed, 2);
+    assert_eq!(result.clock_held, 0);
+    assert!(!result.clock_skew_warning, "clocks agree again");
+
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+        now(),
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("B converges");
+    let set_a = state_a
+        .dag()
+        .reachable_from(&state_a.dag().heads())
+        .expect("reach A");
+    let set_b = state_b
+        .dag()
+        .reachable_from(&state_b.dag().heads())
+        .expect("reach B");
+    assert_eq!(set_a, set_b, "identical history after the rebuild");
+    assert_eq!(set_a.len(), 3, "op1 + rebuilt op2 + rebuilt op3");
+    assert!(
+        !set_b.contains(&op2_hash) && !set_b.contains(&op3_hash),
+        "the old future-dated hashes never reached B"
+    );
+}
+
+/// A transport whose push always refuses with an UNKNOWN hash (a lying
+/// backend), delegating everything else.
+struct LyingRefusalTransport {
+    inner: HttpRelayTransport,
+}
+
+impl Transport for LyingRefusalTransport {
+    fn push(&mut self, _vault_id: [u8; 16], _ops: &[StoredOp]) -> Result<usize, SyncError> {
+        Err(SyncError::OpsTooFarInFuture(vec![[0xEEu8; 32]]))
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        self.inner.pull(vault_id, cursor)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusal_naming_unknown_hashes_keeps_ops_queued_and_errors() {
+    // S2-B.5 robustness: a backend that names hashes it was never sent must
+    // produce a loud error, not a hold-back loop — and no op may be lost.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let op = make_op(&dev_a, vec![], 1, &now(), random::array().expect("item"));
+    let mut state = VaultSyncState::new(fix.vault_id);
+    state.enqueue(op);
+    let mut lying = LyingRefusalTransport {
+        inner: fix.transport(&relay, token).await,
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state, result) = tokio::task::spawn_blocking(move || {
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state, &mut lying, &key, dev_a_id, now());
+        (state, result)
+    })
+    .await
+    .expect("join");
+    match result {
+        Err(SyncError::MalformedPayload) => {}
+        other => panic!("expected MalformedPayload, got {other:?}"),
+    }
+    assert_eq!(new_state.pending_len(), 1, "the op stays queued, not lost");
+    assert!(new_state.clock_held().is_empty(), "nothing held on a lie");
+}
+
+/// S2-B.6 scenario helper: one device with a shifted clock must still sync
+/// with zero edits lost, and a second device on the real clock must accept
+/// its ops and heads.
+async fn check_shifted_clock_sync(shift_seconds: i64) {
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let real = now();
+    let shifted = at_unix(real.unix_seconds() + shift_seconds);
+    let op = make_op(&dev_a, vec![], 1, &shifted, random::array().expect("item"));
+    let op_hash = op.hash().expect("h");
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(op);
+    let transport = fix.transport(&relay, token_a).await;
+    let (new_state_a, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+        shifted,
+    )
+    .await;
+    state_a = new_state_a;
+    let result = result.expect("A syncs with a shifted clock");
+    assert_eq!(result.pushed, 1, "the op is accepted by the relay");
+    assert_eq!(
+        result.clock_held, 0,
+        "within the relay's 24 h future limit nothing is held"
+    );
+    assert_eq!(
+        result.clock_skew_warning,
+        shift_seconds.unsigned_abs() > 300,
+        "the warning tracks the 5-minute rule"
+    );
+
+    // B, on the real clock, must accept the shifted op and head (B.1:
+    // created_at is advisory — a fast device must not make others reject
+    // its ops).
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result) = run_sync_at(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+        now(),
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("B accepts the shifted op and head");
+    assert!(state_b.dag().has(&op_hash), "no edit is lost");
+    let set_a = state_a
+        .dag()
+        .reachable_from(&state_a.dag().heads())
+        .expect("reach A");
+    let set_b = state_b
+        .dag()
+        .reachable_from(&state_b.dag().heads())
+        .expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_ten_minutes_fast_still_syncs() {
+    check_shifted_clock_sync(10 * 60).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_two_hours_fast_still_syncs() {
+    check_shifted_clock_sync(2 * 3600).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_one_year_behind_still_syncs() {
+    check_shifted_clock_sync(-365 * 24 * 3600).await;
+}

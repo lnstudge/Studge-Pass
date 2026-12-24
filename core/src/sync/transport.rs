@@ -89,6 +89,14 @@ pub enum SyncError {
     #[error("backend does not know the pull cursor")]
     UnknownCursor,
 
+    /// The backend refused one or more ops because their `created_at` is more
+    /// than 24 h in the future of the backend's clock (S2-B.5) — the local
+    /// clock is wrong. Carries the refused op hashes so the engine can hold
+    /// back exactly those ops and their dependents while syncing the healthy
+    /// ones, and rebuild them once the clock is corrected.
+    #[error("backend refused ops dated too far in the future (local clock wrong)")]
+    OpsTooFarInFuture(Vec<[u8; 32]>),
+
     /// An op arrived with the right bytes but the payload AEAD failed — a
     /// ciphertext swap or byte-flip attack.
     #[error("op payload authentication failed")]

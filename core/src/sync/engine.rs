@@ -38,6 +38,12 @@ pub struct VaultSyncState {
     pinned_head: Option<VaultHead>,
     /// Ops produced locally that have not been pushed yet.
     pending: Vec<StoredOp>,
+    /// Ops the backend refused as dated too far in the future (S2-B.5) —
+    /// the local clock is wrong — together with their dependents. Held ops
+    /// stay in the DAG (locally verified and readable) but are never pushed
+    /// until [`SyncEngine::rebuild_clock_held`] re-creates them with
+    /// corrected dates after the clock is fixed.
+    clock_held: Vec<StoredOp>,
     /// Whether the vault was first-seen on this device (TOFU, §4.5).
     /// Cleared only by [`confirm_head`], not by the first sync alone.
     is_tofu: bool,
@@ -63,6 +69,7 @@ impl VaultSyncState {
             dag: Dag::new(vault_id),
             pinned_head: None,
             pending: Vec::new(),
+            clock_held: Vec::new(),
             is_tofu: true,
             last_pull_cursor: None,
         }
@@ -79,6 +86,7 @@ impl VaultSyncState {
             dag,
             pinned_head: Some(pinned_head),
             pending: Vec::new(),
+            clock_held: Vec::new(),
             is_tofu: false,
             last_pull_cursor: None,
         }
@@ -131,6 +139,20 @@ impl VaultSyncState {
         self.last_pull_cursor
     }
 
+    /// Ops held back because the backend refused them as dated too far in
+    /// the future (S2-B.5) — "saved on this device, not synced". They stay
+    /// in the DAG and return to the pending queue after
+    /// [`SyncEngine::rebuild_clock_held`].
+    pub fn clock_held(&self) -> &[StoredOp] {
+        &self.clock_held
+    }
+
+    /// The pending queue, in creation order. Persistent sync state must save
+    /// this (S2-C.1).
+    pub fn pending(&self) -> &[StoredOp] {
+        &self.pending
+    }
+
     /// Drains the pending queue (called by the engine after a successful push).
     fn drain_pending(&mut self) -> Vec<StoredOp> {
         std::mem::take(&mut self.pending)
@@ -154,6 +176,11 @@ pub struct SyncResult {
     /// backend's value, because the backend may lie. Backends that report
     /// no time never set this.
     pub clock_skew_warning: bool,
+    /// S2-B.5: ops saved on this device but NOT synced because the backend
+    /// refused them as dated too far in the future (the local clock is
+    /// wrong). They stay readable locally and sync after
+    /// [`SyncEngine::rebuild_clock_held`] once the clock is corrected.
+    pub clock_held: usize,
 }
 
 /// The sync engine.
@@ -411,10 +438,18 @@ impl SyncEngine {
         }
 
         // ── Steps 5 & 6: push pending ops + update head ─────────────────────
+        //
+        // S2-B.5: ops the backend refused as dated too far in the future
+        // (the local clock is wrong) are held back together with their
+        // dependents instead of blocking the healthy ops, and reported as
+        // "saved on this device, not synced". Ops descending from held ops
+        // are never pushed either — their parents are not on the backend.
         let pending = state.drain_pending();
-        let pushed = if !pending.is_empty() {
+        let mut pushed = 0usize;
+        if !pending.is_empty() {
             // Add locally-produced ops to the committed DAG before signing the
-            // new head.
+            // new head. Held ops stay in the DAG: they are locally verified
+            // and must remain readable until they are rebuilt.
             for op in &pending {
                 match state.dag.add(op.clone(), &self.devices) {
                     Ok(_) | Err(CoreError::DuplicateOp) => {}
@@ -426,25 +461,81 @@ impl SyncEngine {
                 }
             }
 
-            // Push to transport.  On any error, restore pending and bail.
-            let n = match transport.push(vault_id, &pending) {
-                Ok(n) => n,
-                Err(e) => {
-                    state.pending = pending; // restore on network/IO error
-                    return Err(e);
-                }
-            };
+            // Ops descending from clock-held ops are blocked: their parents
+            // are not on the backend, so pushing them would orphan them there.
+            let (mut to_push, blocked) = partition_blocked(pending, &state.clock_held);
+            state.clock_held.extend(blocked);
 
-            // Build and publish a new head from the current DAG.
-            let tips = state.dag.heads();
-            if !tips.is_empty() {
+            // Push, holding back refused ops and their dependents. Bounded:
+            // every refusal holds back at least one op, so the loop runs at
+            // most as many times as there are ops.
+            while !to_push.is_empty() {
+                match transport.push(vault_id, &to_push) {
+                    Ok(n) => {
+                        pushed += n;
+                        break;
+                    }
+                    Err(SyncError::OpsTooFarInFuture(hashes)) => {
+                        // Validate BEFORE consuming the queue: a backend
+                        // that names hashes it was never sent is lying or
+                        // buggy — keep every op queued and fail loudly
+                        // rather than loop or drop anything.
+                        let sent: std::collections::BTreeSet<OpHash> =
+                            to_push.iter().filter_map(|op| op.hash().ok()).collect();
+                        if hashes.is_empty() || hashes.iter().any(|h| !sent.contains(h)) {
+                            state.pending = to_push;
+                            return Err(SyncError::MalformedPayload);
+                        }
+                        let (held, rest) = partition_refused(to_push, &hashes);
+                        state.clock_held.extend(held);
+                        to_push = rest;
+                    }
+                    Err(e) => {
+                        // Network/IO error: re-queue what has not been held.
+                        // Ops the backend already accepted are deduplicated
+                        // on the retry.
+                        state.pending = to_push;
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Build and publish a new head from the current DAG — but only
+            // over tips that do not descend from clock-held ops: a head
+            // naming an op the backend never accepted would leave every other
+            // device with an unreachable tip (S2-B.5). With nothing held this
+            // is exactly the whole DAG, as before.
+            let held_hashes: Vec<OpHash> = state
+                .clock_held
+                .iter()
+                .filter_map(|op| op.hash().ok())
+                .collect();
+            let clean_tips: Vec<OpHash> = state
+                .dag
+                .heads()
+                .into_iter()
+                .filter(|tip| !held_hashes.iter().any(|h| state.dag.is_ancestor(h, tip)))
+                .collect();
+            if !clean_tips.is_empty() {
+                // The counters describe exactly the history the head names.
+                let reachable = state
+                    .dag
+                    .reachable_from(&clean_tips)
+                    .map_err(SyncError::from)?;
+                let op_count = reachable.len() as u64;
+                let lamport_max = reachable
+                    .iter()
+                    .filter_map(|h| state.dag.get(h))
+                    .map(|op| op.op().lamport())
+                    .max()
+                    .unwrap_or(0);
                 let new_head = VaultHead::create(
                     signing_key,
                     vault_id,
                     device_id,
-                    tips,
-                    state.dag.len() as u64,
-                    state.dag.lamport_max(),
+                    clean_tips,
+                    op_count,
+                    lamport_max,
                     now,
                 )
                 .map_err(|_| SyncError::MalformedPayload)?;
@@ -463,28 +554,26 @@ impl SyncEngine {
                     Err(SyncError::ForkDetected) => {
                         // Another device raced us; re-queue and let the next
                         // sync cycle resolve.
-                        state.pending = pending;
+                        state.pending = to_push;
                         return Ok(SyncResult {
                             pulled,
-                            pushed: n,
+                            pushed,
                             head_advanced,
                             is_tofu: state.is_tofu,
                             clock_skew_warning: clock_skew_warning(
                                 transport.server_time(),
                                 local_unix,
                             ),
+                            clock_held: state.clock_held.len(),
                         });
                     }
                     Err(e) => {
-                        state.pending = pending; // re-queue on I/O error
+                        state.pending = to_push; // re-queue on I/O error
                         return Err(e);
                     }
                 }
             }
-            n
-        } else {
-            0
-        };
+        }
 
         Ok(SyncResult {
             pulled,
@@ -492,7 +581,165 @@ impl SyncEngine {
             head_advanced,
             is_tofu: state.is_tofu,
             clock_skew_warning: clock_skew_warning(transport.server_time(), local_unix),
+            clock_held: state.clock_held.len(),
         })
+    }
+
+    /// S2-B.5: rebuild the ops the backend never accepted — the clock-held
+    /// ops and everything descending from them, plus any pending op still
+    /// dated more than 24 h ahead of `now` — with the same contents, new op
+    /// ids, corrected dates and new signatures. Call this after the local
+    /// clock is corrected; the rebuilt ops return to the pending queue and
+    /// sync on the next cycle.
+    ///
+    /// The old ops are kept until the new subgraph is fully built and
+    /// verified against the device registry, then swapped in one step — a
+    /// failure leaves the old state untouched. Returns the number of
+    /// rebuilt ops (0 when nothing is held).
+    pub fn rebuild_clock_held(
+        &self,
+        state: &mut VaultSyncState,
+        signing_key: &crate::crypto::signing::SigningKeyPair,
+        device_id: [u8; 16],
+        now: Timestamp,
+    ) -> Result<usize, SyncError> {
+        const FUTURE_LIMIT_SECONDS: i64 = 24 * 3600;
+        let vault_id = *state.dag.vault_id();
+
+        // Roots: clock-held ops plus pending ops still dated too far ahead.
+        let mut roots: std::collections::BTreeSet<OpHash> = state
+            .clock_held
+            .iter()
+            .filter_map(|op| op.hash().ok())
+            .collect();
+        for op in &state.pending {
+            if op.op().created_at().unix_seconds() > now.unix_seconds() + FUTURE_LIMIT_SECONDS {
+                if let Ok(h) = op.hash() {
+                    roots.insert(h);
+                }
+            }
+        }
+        if roots.is_empty() {
+            return Ok(0);
+        }
+
+        // Every known op by hash: the DAG (all ops are reachable from the
+        // tips) plus the pending queue.
+        let mut by_hash: std::collections::BTreeMap<OpHash, StoredOp> =
+            std::collections::BTreeMap::new();
+        let heads = state.dag.heads();
+        for hash in state.dag.reachable_from(&heads).map_err(SyncError::from)? {
+            if let Some(op) = state.dag.get(&hash) {
+                by_hash.insert(hash, op.clone());
+            }
+        }
+        for op in &state.pending {
+            if let Ok(h) = op.hash() {
+                by_hash.insert(h, op.clone());
+            }
+        }
+
+        // Descendant closure from the roots, breadth-first over the
+        // children map (iterative — a deep chain must not recurse).
+        let mut children: std::collections::BTreeMap<OpHash, Vec<OpHash>> =
+            std::collections::BTreeMap::new();
+        for (hash, op) in &by_hash {
+            for parent in op.op().parents() {
+                children.entry(*parent).or_default().push(*hash);
+            }
+        }
+        let mut in_set: std::collections::BTreeSet<OpHash> = roots.clone();
+        let mut queue: std::collections::VecDeque<OpHash> = roots.iter().copied().collect();
+        while let Some(hash) = queue.pop_front() {
+            if let Some(kids) = children.get(&hash) {
+                for kid in kids {
+                    if in_set.insert(*kid) {
+                        queue.push_back(*kid);
+                    }
+                }
+            }
+        }
+
+        // Every op in the set must be ours — we cannot re-sign another
+        // device's ops.
+        for hash in &in_set {
+            if let Some(op) = by_hash.get(hash) {
+                if op.op().device_id() != &device_id {
+                    return Err(SyncError::OpVerificationFailed);
+                }
+            }
+        }
+
+        // Rebuild in Lamport order (parents always sort before children):
+        // same contents and Lamport values, new op ids, corrected dates,
+        // new signatures, parents remapped to the new hashes.
+        let mut set_ops: Vec<StoredOp> = in_set
+            .iter()
+            .filter_map(|h| by_hash.get(h).cloned())
+            .collect();
+        set_ops.sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
+        let mut old_to_new: std::collections::BTreeMap<OpHash, OpHash> =
+            std::collections::BTreeMap::new();
+        let mut rebuilt: Vec<StoredOp> = Vec::with_capacity(set_ops.len());
+        for op in &set_ops {
+            let old_hash = op.hash().map_err(|_| SyncError::MalformedPayload)?;
+            let new_parents: Vec<OpHash> = op
+                .op()
+                .parents()
+                .iter()
+                .map(|p| old_to_new.get(p).copied().unwrap_or(*p))
+                .collect();
+            let new_id: [u8; 16] =
+                crate::crypto::random::array().map_err(|_| SyncError::MalformedPayload)?;
+            let new_op = crate::oplog::op::Op::new(
+                *op.op().vault_id(),
+                new_id,
+                new_parents,
+                op.op().lamport(),
+                device_id,
+                now.clone(),
+                op.op().kind(),
+                op.op().item_id().copied(),
+                op.op().payload().clone(),
+            )
+            .map_err(SyncError::from)?
+            .sign(signing_key)
+            .map_err(SyncError::from)?;
+            let new_hash = new_op.hash().map_err(|_| SyncError::MalformedPayload)?;
+            old_to_new.insert(old_hash, new_hash);
+            rebuilt.push(new_op);
+        }
+
+        // Build the replacement DAG completely before touching the old
+        // state: every clean op plus every rebuilt op, in Lamport order so
+        // parents are present when their children are added.
+        let mut combined: Vec<StoredOp> = by_hash
+            .iter()
+            .filter(|(h, _)| !in_set.contains(*h))
+            .map(|(_, op)| op.clone())
+            .collect();
+        combined.extend(rebuilt.iter().cloned());
+        combined.sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
+        let mut new_dag = Dag::new(vault_id);
+        for op in combined {
+            new_dag.add(op, &self.devices).map_err(SyncError::from)?;
+        }
+
+        // One-step swap: the old DAG and queues are replaced only now that
+        // the new subgraph is fully verified.
+        let rebuilt_count = rebuilt.len();
+        let mut new_pending: Vec<StoredOp> = rebuilt;
+        new_pending.extend(
+            state
+                .pending
+                .iter()
+                .filter(|op| op.hash().map(|h| !in_set.contains(&h)).unwrap_or(true))
+                .cloned(),
+        );
+        state.dag = new_dag;
+        state.pending = new_pending;
+        state.clock_held.clear();
+        Ok(rebuilt_count)
     }
 }
 
@@ -507,6 +754,57 @@ fn clock_skew_warning(
         Some(server) => (local_unix - server.unix_seconds()).unsigned_abs() > 300,
         None => false,
     }
+}
+
+/// S2-B.5: split pending ops into pushable ones and ones descending from
+/// clock-held ops (their parents are not on the backend, so pushing them
+/// would orphan them there). Pending is creation-ordered — parents before
+/// children — so a single pass suffices.
+fn partition_blocked(
+    pending: Vec<StoredOp>,
+    clock_held: &[StoredOp],
+) -> (Vec<StoredOp>, Vec<StoredOp>) {
+    let mut blocked_hashes: std::collections::BTreeSet<OpHash> =
+        clock_held.iter().filter_map(|op| op.hash().ok()).collect();
+    let mut pushable = Vec::new();
+    let mut blocked = Vec::new();
+    for op in pending {
+        let hash = op.hash().ok();
+        let descends = hash.map(|h| blocked_hashes.contains(&h)).unwrap_or(false)
+            || op.op().parents().iter().any(|p| blocked_hashes.contains(p));
+        if descends {
+            if let Some(h) = hash {
+                blocked_hashes.insert(h);
+            }
+            blocked.push(op);
+        } else {
+            pushable.push(op);
+        }
+    }
+    (pushable, blocked)
+}
+
+/// S2-B.5: split a push list into the ops a refusal names (plus their
+/// dependents) and the healthy remainder. The caller validates beforehand
+/// that every named hash was actually sent.
+fn partition_refused(ops: Vec<StoredOp>, refused: &[OpHash]) -> (Vec<StoredOp>, Vec<StoredOp>) {
+    let mut held_hashes: std::collections::BTreeSet<OpHash> = refused.iter().copied().collect();
+    let mut held = Vec::new();
+    let mut rest = Vec::new();
+    for op in ops {
+        let hash = op.hash().ok();
+        let is_held = hash.map(|h| held_hashes.contains(&h)).unwrap_or(false)
+            || op.op().parents().iter().any(|p| held_hashes.contains(p));
+        if is_held {
+            if let Some(h) = hash {
+                held_hashes.insert(h);
+            }
+            held.push(op);
+        } else {
+            rest.push(op);
+        }
+    }
+    (held, rest)
 }
 
 #[cfg(test)]
