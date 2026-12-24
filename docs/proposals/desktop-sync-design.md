@@ -108,59 +108,6 @@ Missing:
   encrypted vault **stays** on the computer. "Remove vault from this
   computer" is a separate, explicit action, blocked while unsent changes or
   unresolved conflicts exist.
-- Correction 6 — new-device sign-in (PROPOSED, needs founder approval before
-  S5 is coded). Two flows:
-
-  **(a) An existing device is available (approval flow).**
-  1. On the new device the user enters Account ID, Secret Key and master
-     password. The client asks the relay for the login start (Account ID is a
-     public identifier; the salt it returns is not secret).
-  2. OPAQUE login with the master password proves password knowledge; the
-     relay issues a **pending** session that cannot read vault data yet.
-  3. The new device generates a device keypair and uploads an enrolment
-     request: its public device key plus a proof of Secret Key possession
-     (a signature under a key derived from the Secret Key and Account ID —
-     the Secret Key itself never leaves the device).
-  4. The relay stores the request and notifies nothing; the existing device,
-     on its next sync, pulls pending enrolment requests.
-  5. The existing device verifies the proof of Secret Key possession, shows
-     the user "a new device is asking to join — approve?" with the requesting
-     device's public-key fingerprint to compare out of band, and on approval
-     signs the new device's certificate with the Account Key and uploads it.
-  6. The new device pulls the account bundle and its certificate, unwraps the
-     Account Key locally with Secret Key + master password, verifies its own
-     certificate and the KT log, and only then syncs.
-
-  What is sent: Account ID, OPAQUE envelopes, the account bundle (ciphertext),
-  device public keys, certificates (signatures), session tokens (hashed on the
-  relay). What the relay can see: all of the above — never the master
-  password, Secret Key, Account Key, vault keys or plaintext. What a dishonest
-  relay could do: withhold the approval or the bundle (denial — visible to the
-  user as "approval pending"); serve an old account bundle (detected by KT/head
-  verification, correction 8); substitute a device public key (detected — the
-  certificate signature and KT log are verified client-side); enrol a device of
-  its own (impossible — it cannot produce the Account Key signature or the
-  Secret Key proof).
-
-  **(b) No other device is left (recovery flow).**
-  1. The user enters Account ID, Secret Key and master password from the
-     recovery kit.
-  2. OPAQUE login proves the master password; the client additionally signs an
-     enrolment request with the recovery key derived from the Secret Key.
-  3. The relay verifies the recovery signature against the commitment stored
-     at registration (new relay check, S5) and only then releases the account
-     bundle to the session.
-  4. The device continues exactly as in (a) steps 5-6, self-approving with the
-     Account Key it just unwrapped, and the user is told plainly that this
-     flow bypasses device approval because no other device exists.
-
-  What the relay sees and what a dishonest relay could do are the same as in
-  (a); the additional risk of (b) is that anyone holding the recovery kit can
-  enrol — which is exactly what the recovery kit is for, and the user is told.
-  Both flows need relay changes (pending-enrolment storage, recovery
-  commitment, bundle release rules) and are therefore scheduled in S5, after
-  the founder approves this section.
-
 - Name device: local metadata + signed device record update.
 - Remove device (correction 8): the KT log holds account keys, not devices, so
   the earlier "KT append on removal" claim is withdrawn. A removed device
@@ -170,6 +117,160 @@ Missing:
   account bundle (client verifies bundle freshness against the KT log and
   signed heads). Key rotation on removal is proposed as a separate design
   (decision in §13, scheduled with S9).
+
+### 3.1 New-device sign-in (correction 6 — approved WITH the changes below, 2026-12-24)
+
+Status: the founder approved flows (a) and (b) **with the changes numbered
+below**, not as previously written. S5 code waits until the founder has read
+this updated section. Both flows need relay changes (pending-request storage,
+limited pending sessions, bundle release rules, recovery commitment) and are
+scheduled in S5.
+
+**Login order, salt and KDF parameters (change 1).** The client needs
+`account_salt` and the KDF parameters *before* it can compute the OPAQUE
+secret, but `LoginStartOut` today returns only `credential_response`. S5
+defines the order: `POST /v1/login/start` takes `account_id` and returns
+`{account_salt, kdf_params, credential_response}` (or a dedicated salt endpoint
+called first). **Unknown accounts get a stable fake salt** (same shape, same
+timing — e.g. derived from a relay server secret over the account id) so nobody
+can test which accounts exist (D-0113). The client **refuses KDF parameters
+weaker than our minimum** (the Argon2id floor of SPEC §6) — a relay downgrading
+them is refused client-side.
+
+**Flow (a) — an existing device is available (approval flow).**
+
+1. The new device's user enters Account ID, Secret Key and master password.
+   The client fetches salt + KDF parameters (above), then runs OPAQUE login.
+   The relay issues a **pending session** — strictly limited (change 6 below).
+2. The new device generates a device keypair and creates an enrolment request
+   `{account_id, request_id, device_id, device_pubkey, nonce, created_at,
+   expiry, device_name}`. The request goes to the relay, which stores it and
+   serves it to the account's other sessions. The relay never sees the
+   approval code.
+3. **Approval code (changes 2 and 3).** The new device shows a code; the user
+   **types** it on the existing device; the compare is constant-time; only
+   then is the device certificate signed. **No auto-approve. The code is never
+   sent to the relay.** The code is **keyed** — do not copy the recovery code
+   of SPEC §10.7 (unkeyed, grindable; see §3.2): `code_key = HKDF(Secret Key,
+   label "studge/v1/device-approve-code")` (own domain label in the SPEC §5
+   label registry) and `code = truncate(HMAC(code_key, canonical_cbor(request
+   || account_identity_key)))` computed over the canonical request: account_id,
+   request_id, new device_id, device public key, nonce, created_at, expiry,
+   device name and the account identity key. Because both devices hold the
+   Secret Key and the relay does not, the code (i) **proves the new device
+   holds the Secret Key** and (ii) cannot be ground out by the relay (it cannot
+   compute the HMAC). Rendered long enough to be unguessable online (e.g. 6
+   words from a 2048-word list, ≈66 bits); **at most 3 wrong entries, then the
+   request is cancelled**. If an attacker has **both** the Secret Key and the
+   relay, they can compute valid codes and enrol devices — Secret Key
+   compromise is already game over for vault decryption, and this section says
+   so plainly: the typed code adds no protection in that case.
+4. The existing device, on its next sync, pulls the pending request, verifies
+   the typed code (constant time) against its own computation, shows the
+   requesting device's name, and on approval signs the device certificate
+   **with the account identity signing key** (change 5 — not the "Account
+   Key") and uploads it.
+5. **The KT log does not protect device keys (change 4).** The KT log holds
+   account keys, not device keys; the earlier claim "substituting a device key
+   is detected by the KT log" is withdrawn. **The typed code is the
+   protection** against device-key substitution.
+6. **Pending-session limits (change 6).** Before approval the pending session
+   may only create, poll and cancel its own request — no account bundle, no
+   ops, no heads, no KT writes, no device list. Today `GET /v1/account` hands
+   the bundle to any session; **S5 must change that** — in flow (a) the bundle
+   is released only after approval. Relay-enforced, and clients refuse anything
+   unexpected.
+7. **Wrapped vault key (change 12).** No relay record carries the wrapped
+   vault key today. S5 defines it: the account bundle gains a
+   `vault_key_envelope` — the vault key wrapped under a key derived from
+   Secret Key + master password (the same wrapping as the local store) —
+   released with the bundle only after approval (flow a) or after the recovery
+   proof (flow b). The new device unwraps it locally; the relay never sees the
+   vault key.
+8. **First-sync honesty (change 13).** A brand-new device cannot detect an old
+   copy served by a dishonest relay. It shows **"not yet verified"** until the
+   head code has been compared with another device. The KT log cannot prove a
+   device list is fresh; S5 proposes a **signed bundle version** (an
+   identity-key-signed counter in the account bundle, checked on every pull) so
+   stale bundles become detectable.
+
+**Flow (b) — no other device is left (recovery flow).**
+
+9. **(Change 7.)** Needs the Secret Key **and** the master password — not only
+   the recovery kit. The kit alone is not enough; this text says so.
+10. **(Change 8.)** The relay cannot know that no other device is left, so this
+    path is **always available**. All other devices must show a clear alert on
+    their next sync, naming the new device, with a quick way to remove it.
+11. **(Change 9.)** The recovery proof signs a **fresh relay challenge** plus
+    account_id, new device_id, device public key and expiry, so it cannot be
+    replayed. The recovery key derived from the Secret Key gets its own domain
+    label (`studge/v1/recovery-proof`). The **recovery commitment** (public key
+    derived from the Secret Key) is registered at sign-up for new accounts; for
+    existing accounts S5 defines a one-time registration flow (authenticated
+    with master password + Secret Key); it is **replaced when the Secret Key
+    changes**, and the **identity key signs** the commitment record. Only then
+    does the relay release the account bundle to the session.
+
+**Both flows.**
+
+12. **(Change 10.)** Requests expire after **10 minutes**, are **single use**,
+    and only **one is open per account**. Decline, cancel, rate limits and the
+    device limit apply. Denial-of-service note: a stranger who knows an Account
+    ID could use up the login limit and lock the owner out; mitigation proposed
+    for S5 review — count only *completed* logins against the per-account
+    limit, and rate-limit pending-request creation per account rather than per
+    IP alone.
+13. **(Change 11.)** The relay only checks the **structure** of
+    `POST /v1/devices`. Clients must verify themselves: the certificate
+    signature against the identity key, the nonce, the expiry, and (flow a) the
+    typed code.
+14. **Relay visibility (both flows).** The relay sees: Account ID, OPAQUE
+    envelopes, salt/KDF parameters, the account bundle (ciphertext) after
+    release, device public keys, certificates, session tokens (hashed), and
+    commitments. It never sees: the master password, the Secret Key, vault
+    keys, plaintext, or the approval code. A dishonest relay can withhold
+    (visible denial), serve stale bundles (detected via the signed bundle
+    version and head-code comparison), and swap device keys (defeated by the
+    typed code, change 4).
+
+### 3.2 Recovery confirmation code — R-1201 corrected (2026-12-24)
+
+**The current code is not a mitigation.** SPEC §10.7 / D-1203 define the
+recovery confirmation code as `decimal(BE_uint64(XOF("studge/v1/recovery-confirm"
+|| canonical_cbor(request))[0..8]) mod 10^10)` — an **unkeyed** hash of a
+request the relay can read, cut to 10 digits. The founder measured ≈257,000
+tries/second on one core with our own `confirmation_code` function: the first
+6 digits fall in under 3 seconds, and the full 10^10 space takes ≈11 hours on
+an ordinary computer — well inside the 72-hour recovery window. A malicious
+relay can therefore grind a forged request (or a swapped `request_pubkey`)
+whose code collides with the one the owner reads out, and the guardian's client
+would accept it. **R-1201 is corrected from "Mitigated" to "Not mitigated" in
+the threat model.**
+
+**Proposal (no code yet; REQUIRED before real users).** Guardians do not hold
+the Secret Key, so the device-approval code of §3.1 cannot be reused verbatim —
+the guardian's client must be able to verify the typed code without the Secret
+Key. Recommended design — **keyed long code with commit-then-reveal**:
+
+1. The recovering device computes `code = truncate(HMAC(HKDF(Secret Key,
+   "studge/v1/recovery-confirm-v2"), canonical_cbor(request)))` at 96 bits,
+   rendered as 8 words from a 4096-word list (reading aloud is rare and
+   high-stakes; 96 bits also defeats online guessing with a 3-attempt limit).
+2. It publishes `commit = H(code || canonical_cbor(request))` with the request
+   (the relay stores and serves both).
+3. The owner reads the code out of band; the guardian types it into their
+   client, which checks `H(typed || canonical_cbor(request_served)) == commit`
+   in constant time. The code itself is never sent anywhere.
+4. Why this stops the relay: forging requires an `request'` with
+   `H(code || request') == commit`, but the relay does not know `code` (keyed
+   with the Secret Key) and cannot invert H — grinding is impossible, unlike
+   today's unkeyed 10-digit code. Swapping the commit too does not help (it
+   would need the typed code). Wrong codes fail closed; 3 attempts then cancel;
+   single use; 10-minute expiry as in §3.1.
+5. This supersedes the code format of D-1203 (the no-auto-approve and
+   out-of-band rules stay). Founder approval needed before any code is written;
+   scheduled with the recovery work, marked **REQUIRED before real users** in
+   the threat model (R-1201).
 
 ## 4. Token and device-key storage, expiry, removal
 
@@ -353,9 +454,18 @@ is a gate for automatic sync (S8) and for any real user (S9).
   Acceptance: token storage/expiry tests; sign-out keeps the encrypted vault;
   "remove vault from this computer" blocked while unsent changes or conflicts
   exist; no plaintext secrets in logs.
-- **S5 Add and remove devices** — only after the founder approves the §3
-  correction-6 flow. Acceptance: two-device approval flow test; recovery flow
-  test; removed-device token rejected; old-account-bundle attack refused.
+- **S5 Add and remove devices** — the §3.1 flow is approved with changes;
+  code waits until the founder has read the updated §3. Acceptance: two-device
+  approval flow test; recovery flow test; removed-device token rejected;
+  old-account-bundle attack refused; **and the §3.1 attack list**: a relay
+  that swaps the device key (defeated by the typed code, constant-time
+  compare); a replayed request (nonce + expiry refused); an expired request
+  (10-minute expiry); a wrong code (3 strikes, then the request is cancelled);
+  a pending session that tries to read the account bundle, ops, heads, KT or
+  the device list (refused relay-side and client-side); an unknown account
+  getting a stable fake salt (no account-existence oracle); weaker-than-minimum
+  KDF parameters refused client-side; a new device stuck at "not yet verified"
+  until the head code is compared; a stale signed bundle version refused.
 - **S6 Evil-relay tests through the real desktop path**: restart, freeze,
   split view, old account bundle (§11). Acceptance: all attacks refused,
   local vault unchanged, suite runs in CI.
@@ -391,10 +501,11 @@ Answered:
   they are built in the step where the feature works (S4, S5, S7), not before.
 
 Still open (founder to decide):
-1. **Correction-6 new-device sign-in flow (§3)** — approve (a) and (b) as
-   written, or change them. Needed before S5 is coded. Recommendation:
-   approve as written; the relay can see only ciphertext, public keys and
-   signatures in both flows.
+1. **Correction-6 new-device sign-in flow (§3.1)** — **approved WITH the
+   changes listed in §3.1** (2026-12-24). S5 code waits until the founder has
+   read the updated section; the relay sees only ciphertext, public keys,
+   signatures and commitments in both flows. The §3.2 recovery-code redesign
+   (R-1201) also needs approval before any code is written.
 2. **Key rotation on device removal** (correction 8, scheduled with S9).
    Recommendation: design it in S9 together with the relay security review;
    until then the UI says plainly that a removed device keeps what it had.
