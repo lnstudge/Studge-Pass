@@ -371,7 +371,11 @@ silently accepted. Re-sending different bytes under the same `op_id` is `409`.
 
 ### `GET /v1/vaults/{vault_id}/ops`
 
-**Auth required.** Fetches ops in topological order (parents before children).
+**Auth required.** Fetches ops ordered by `(lamport, op_hash)` (parents before
+children, since a parent always has a strictly smaller lamport). The cursor is a
+position in that order, not an insertion position: an op that arrives late with
+a low lamport sorts before a cursor that has passed it, and clients detect the
+gap via the head check and re-fetch from the beginning.
 
 **Query parameters:**
 

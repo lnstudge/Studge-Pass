@@ -41,9 +41,15 @@ pub struct VaultSyncState {
     /// Whether the vault was first-seen on this device (TOFU, §4.5).
     /// Cleared only by [`confirm_head`], not by the first sync alone.
     is_tofu: bool,
-    /// The hash of the last op returned by `transport.pull` (the relay's
-    /// insertion-order position, per SPEC §7.4).  Sent as the cursor on the
-    /// next pull so the relay returns only newer ops.
+    /// The hash of the last op returned by `transport.pull` — the relay's
+    /// (lamport, op_hash) position, per SPEC §7.4.  Sent as the cursor on
+    /// the next pull so the relay returns only ops that sort after it.
+    ///
+    /// An op that arrives late with a LOW lamport sorts before a cursor that
+    /// has already passed it, so a cursored pull can miss it; the engine
+    /// detects that via the head check (HeadReferencesUnknownOp) and
+    /// re-fetches from the beginning — correctness never depends on the
+    /// cursor (tested by late_low_lamport_ops_are_not_missed).
     ///
     /// Never derived from DAG tips or from ops this device pushed — only set
     /// when `transport.pull` returns at least one op.

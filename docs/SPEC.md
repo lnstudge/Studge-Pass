@@ -854,9 +854,13 @@ Semantics that matter:
   the whole account is deleted. `(vault_id, op_id)` is unique; re-sending the
   same bytes is idempotent (`accepted`), re-sending different bytes under the
   same `op_id` is `409`.
-- **Ordering.** `GET ops` returns ops in an order where every parent precedes its
-  children. The cursor is the last returned `op_hash`; a client that loses its
-  cursor re-fetches from the beginning and re-verifies — correctness never
+- **Ordering.** `GET ops` returns ops ordered by `(lamport, op_hash)` — every
+  parent precedes its children because a parent always has a strictly smaller
+  lamport. The cursor is the last returned `op_hash`, i.e. a position in that
+  order, not an insertion position: an op that arrives late with a low lamport
+  sorts *before* a cursor that has already passed it, so a cursored pull can
+  miss it. Clients detect the gap through the head check (the head references
+  an op they do not have) and re-fetch from the beginning — correctness never
   depends on the cursor.
 - **Head compare-and-swap.** `PUT head` requires `If-Match` with the hash of the
   head it replaces (`*` only for the first head). A mismatch is `409` and the

@@ -1905,3 +1905,203 @@ async fn interrupted_push_keeps_the_queue_and_resumes_without_loss_or_duplicates
     assert_eq!(set_a, set_b, "identical history on both devices");
     assert_eq!(set_a.len(), 250, "no doubled ops in the history");
 }
+
+// ── Review fix 1.7 (2026-12-24): late low-lamport ops are not missed ───────
+//
+// Founder review of #136: the cursor is a position in the relay's
+// (lamport, op_hash) order, not an insertion position. An op that arrives
+// late with a LOW lamport sorts before a cursor that has already passed it,
+// so a cursored pull can miss it. This test proves the engine does not miss
+// such ops: the head check detects the gap (HeadReferencesUnknownOp) and the
+// engine re-fetches from the beginning inside the same sync call.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_low_lamport_ops_are_not_missed() {
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+
+    // 1. A creates ops 1..5 and syncs; B pulls them. Both sit at lamport 5.
+    let ops_a1 = make_chain(&dev_a, 5, &now());
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops_a1 {
+        state_a.enqueue(op);
+    }
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A 1..5");
+
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B pull 1..5");
+    let parent_hash = state_b.dag().heads()[0];
+
+    // 2. A pulls ahead: ops 6..10 (lamport 6..10), syncs. A's cursor is now
+    //    at lamport 10.
+    let mut parents = vec![parent_hash];
+    for lamport in 6u64..11 {
+        let op = make_op(
+            &dev_a,
+            parents.clone(),
+            lamport,
+            &now(),
+            random::array().expect("item"),
+        );
+        parents = vec![op.hash().expect("hash")];
+        state_a.enqueue(op);
+    }
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A 6..10");
+    assert_eq!(state_a.dag().lamport_max(), 10);
+
+    // 2b. A syncs again so its cursor advances past its own ops to lamport
+    //     10 (the cursor only moves when a pull returns ops).
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A cursor advance");
+
+    // 3. B was offline at lamport 5 and now creates ops with lamport 6 and 7
+    //    (same parent as A's op 6) — LOWER lamport than A's cursor.
+    let late_b1 = make_op(
+        &dev_b,
+        vec![parent_hash],
+        6,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late_b1_hash = late_b1.hash().expect("hash");
+    let late_b2 = make_op(
+        &dev_b,
+        vec![late_b1_hash],
+        7,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late_b2_hash = late_b2.hash().expect("hash");
+    state_b.enqueue(late_b1);
+    state_b.enqueue(late_b2);
+
+    // 4. B syncs: pulls A's 6..10, then pushes its low-lamport ops and
+    //    publishes a head whose tips include them.
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B late ops");
+    assert!(state_b.dag().has(&late_b1_hash));
+    assert!(state_b.dag().has(&late_b2_hash));
+
+    // 5. A syncs. Its cursor sits at lamport 10, so the cursored pull returns
+    //    nothing (B's ops sort before it) — but the head now references B's
+    //    ops, so the engine must detect the gap and re-fetch from the
+    //    beginning within the same sync call.
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport = fix.transport(&relay, token_a).await;
+    let counting = CountingTransport {
+        inner: transport,
+        pulls: pulls.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut counting = counting;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut counting, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    result.expect("sync A recovers late ops");
+    assert!(
+        pulls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the cursored pull missed the late ops; the engine must re-fetch from the beginning"
+    );
+
+    // A now holds B's late low-lamport ops, and both devices converge.
+    assert!(
+        state_a.dag().has(&late_b1_hash),
+        "A missed B's late lamport-6 op"
+    );
+    assert!(
+        state_a.dag().has(&late_b2_hash),
+        "A missed B's late lamport-7 op"
+    );
+    let heads_a = state_a.dag().heads();
+    let heads_b = state_b.dag().heads();
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+    assert_eq!(set_a.len(), 12, "5 + 5 + 2 ops");
+    assert_eq!(
+        state_a.pinned_head().map(|h| h.hash().expect("hash")),
+        state_b.pinned_head().map(|h| h.hash().expect("hash")),
+        "both devices pinned the same head"
+    );
+}
