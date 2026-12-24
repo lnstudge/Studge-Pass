@@ -22,9 +22,7 @@
   --brand-muted: #eaeae6;
   --brand-mint: #e5f3c9;
   --brand-pure: #ffffff;
-  --brand-coal: #111111;
   --brand-graphite: #161614;
-  --brand-olive: #49640f;
   --brand-dusk: #302c42;
   --brand-lilac: #c5b8ff;
   --brand-scrim: rgba(10, 10, 13, 0.55);
@@ -38,6 +36,14 @@
   --font-size-2xl: 31px;
   --font-size-3xl: 39px;
   --font-size-4xl: 49px;
+  --font-size-overline: 11px;
+  --font-size-meta: 13px;
+  --font-size-body: 15px;
+  --font-size-body-large: 17px;
+  --font-size-input: 18px;
+  --font-size-title: 22px;
+  --font-size-screen-title: 27px;
+  --font-size-code: 48px;
   --font-weight-regular: 400;
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
@@ -61,6 +67,9 @@
   --radius-m: 14px;
   --radius-l: 20px;
   --radius-xl: 26px;
+  --radius-field: 16px;
+  --radius-button: 18px;
+  --radius-sheet: 40px;
   --radius-pill: 999px;
   --elevation-sm: 0px 1px 2px 0px #10111214;
   --elevation-md: 0px 4px 12px 0px #1011121F;

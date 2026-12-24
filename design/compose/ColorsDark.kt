@@ -26,9 +26,7 @@ object StudgeColorsDark {
     val brandMuted = Color(0xFFEAEAE6)
     val brandMint = Color(0xFFE5F3C9)
     val brandPure = Color(0xFFFFFFFF)
-    val brandCoal = Color(0xFF111111)
     val brandGraphite = Color(0xFF161614)
-    val brandOlive = Color(0xFF49640F)
     val brandDusk = Color(0xFF302C42)
     val brandLilac = Color(0xFFC5B8FF)
     val brandScrim = Color(0x8C0A0A0D)
@@ -42,6 +40,14 @@ object StudgeColorsDark {
     val fontSize2xl = 31.sp
     val fontSize3xl = 39.sp
     val fontSize4xl = 49.sp
+    val fontSizeOverline = 11.sp
+    val fontSizeMeta = 13.sp
+    val fontSizeBody = 15.sp
+    val fontSizeBodyLarge = 17.sp
+    val fontSizeInput = 18.sp
+    val fontSizeTitle = 22.sp
+    val fontSizeScreenTitle = 27.sp
+    val fontSizeCode = 48.sp
     val fontWeightRegular = 400
     val fontWeightMedium = 500
     val fontWeightSemibold = 600
@@ -65,6 +71,9 @@ object StudgeColorsDark {
     val radiusM = 14.dp
     val radiusL = 20.dp
     val radiusXl = 26.dp
+    val radiusField = 16.dp
+    val radiusButton = 18.dp
+    val radiusSheet = 40.dp
     val radiusPill = 999.dp
     val elevationSmColor = Color(0x14101112)
     val elevationSmOffsetX = 0.dp
