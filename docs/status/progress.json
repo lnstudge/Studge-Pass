@@ -1,0 +1,17 @@
+{
+  "updated": "2026-12-24",
+  "beta": 67,
+  "full": 52,
+  "areas": [
+    { "name": "Encryption and vault", "state": "built", "note": "Built, hardening in progress" },
+    { "name": "Import and password health", "state": "built", "note": "Built" },
+    { "name": "Sharing and recovery", "state": "built", "note": "Built, hardening in progress" },
+    { "name": "Desktop app", "state": "active", "note": "Working, new design in progress" },
+    { "name": "Browser extension", "state": "active", "note": "Working, new design in progress" },
+    { "name": "Android app", "state": "active", "note": "Main features built, testing autofill" },
+    { "name": "Sync between devices", "state": "active", "note": "Step 1 of 9 done" },
+    { "name": "New-device sign-in", "state": "designed", "note": "Designed" },
+    { "name": "More sign-in and backup options", "state": "designed", "note": "Designed" },
+    { "name": "iPhone app", "state": "todo", "note": "Not started" }
+  ]
+}
