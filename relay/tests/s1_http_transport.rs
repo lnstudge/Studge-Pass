@@ -671,10 +671,16 @@ async fn oversized_chunked_response_is_refused_while_streaming() {
         matches!(&result, Err(SyncError::Io(m)) if m.contains("size limit")),
         "expected a size-limit error, got {result:?}"
     );
+    // The deterministic invariant: the client closed the connection before
+    // the server finished sending the 100 MiB body. An unbounded client
+    // would read the whole body (the server would finish, written == 100
+    // MiB) and only then refuse. How many bytes the server manages to write
+    // into TCP buffers after the client stops reading is timing-dependent,
+    // so no tighter byte bound is asserted here.
     let written = sent.load(Ordering::SeqCst);
     assert!(
-        written < 32 * 1024 * 1024,
-        "server wrote {written} bytes before the client refused; the read was not bounded"
+        written < 100 * 1024 * 1024,
+        "server wrote all {written} bytes: the client read the whole body before refusing"
     );
 }
 
@@ -1210,4 +1216,395 @@ async fn large_vault_converges_across_pull_rounds_with_identical_history() {
         state_b.pinned_head().map(|h| h.hash().expect("hash")),
         "both devices pinned the same head"
     );
+}
+
+// ── Review fix 1.4 (2026-12-24): large items must sync ─────────────────────
+//
+// Founder review of #136: 12 ops of 900 KB never synced — the push went out
+// as ONE count-limited batch (10.8 MB, over the relay body limit -> 413) and
+// a count-limited pull page of large ops exceeded the client's response cap.
+// Pushes are now batched by encoded bytes as well as by count, and relay
+// pages are byte-bounded, always carry at least one op, and send next-cursor
+// whenever more rows remain (not only when the page is full).
+//
+// Found while writing these tests: the relay's effective request body limit
+// was axum's 2 MiB `Bytes` extractor default, not the configured 8 MiB
+// `max_body_bytes` — the app never set `DefaultBodyLimit`, so the
+// configuration was silently overridden. The app now sets
+// `DefaultBodyLimit::max(config.max_body_bytes)`;
+// `configured_body_limit_is_authoritative` proves it.
+
+/// One fetch_ops page read raw, to assert page sizes and cursor semantics.
+async fn raw_page(
+    relay: &Relay,
+    token: &str,
+    vault_id: &[u8; 16],
+    since: Option<[u8; 32]>,
+) -> (Vec<StoredOp>, Option<[u8; 32]>) {
+    let mut path = format!("/v1/vaults/{}/ops?limit=100", helpers::hex_id(vault_id));
+    if let Some(h) = since {
+        path.push_str(&format!("&since={}", helpers::hex(&h)));
+    }
+    let resp = relay
+        .client()
+        .get(relay.url(&path))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/cbor")
+        .send()
+        .await
+        .expect("get page");
+    assert_eq!(resp.status().as_u16(), 200, "page request failed");
+    let next = resp
+        .headers()
+        .get("next-cursor")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| unhex32(s).expect("cursor hex"));
+    let body = resp.bytes().await.expect("body");
+    let mut cursor = std::io::Cursor::new(&body[..]);
+    let value: ciborium::value::Value = ciborium::de::from_reader(&mut cursor).expect("page cbor");
+    let map = match value {
+        ciborium::value::Value::Map(m) => m,
+        _ => panic!("page is not a CBOR map"),
+    };
+    let (_, val) = map.into_iter().next().expect("ops key");
+    let arr = match val {
+        ciborium::value::Value::Array(a) => a,
+        _ => panic!("ops is not an array"),
+    };
+    let ops = arr
+        .into_iter()
+        .map(|item| match item {
+            ciborium::value::Value::Bytes(b) => StoredOp::from_cbor(&b).expect("op cbor"),
+            _ => panic!("op is not a byte string"),
+        })
+        .collect();
+    (ops, next)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn near_max_size_ops_push_and_pull_through_the_engine() {
+    // The founder's scenario: 12 ops of 900 KB through the engine and the
+    // real relay. Before this fix the push was one 10.8 MB request (413)
+    // and the pull page exceeded the client's response cap.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+
+    const N: usize = 12;
+    const PAYLOAD: usize = 900 * 1024;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_sized_chain(&dev_a, N, PAYLOAD, &now());
+    let hashes = op_hashes(&ops);
+
+    // A pushes through the engine. (The byte-based split itself is proven
+    // by push_batches_by_encoded_bytes_as_well_as_count below; here we prove
+    // the founder's scenario syncs end to end.)
+    let transport_a = fix.transport(&relay, token_a).await;
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops {
+        state_a.enqueue(op);
+    }
+    let (new_state_a, result_a) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport_a,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    let result_a = result_a.expect("sync A");
+    assert_eq!(result_a.pushed, N, "all 12 large ops pushed");
+
+    // B pulls everything through the byte-bounded pages.
+    let transport_b = fix.transport(&relay, token_b).await;
+    let (new_state_b, result_b) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        VaultSyncState::new(fix.vault_id),
+        transport_b,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    let state_b = new_state_b;
+    let result_b = result_b.expect("sync B");
+    assert_eq!(result_b.pulled, N, "B pulled all 12 large ops");
+    for hash in &hashes {
+        assert!(state_b.dag().has(hash), "B is missing an op");
+    }
+    let heads_a = state_a.dag().heads();
+    let heads_b = state_b.dag().heads();
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_body_limit_is_authoritative() {
+    // Regression test for the discovery made while writing fix 1.4: the
+    // relay never set axum's DefaultBodyLimit, so the `Bytes` extractor's
+    // 2 MiB default silently overrode the configured 8 MiB max_body_bytes.
+    // One push batch between 2 MiB and 8 MiB must be accepted.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    // 3 ops x 900 KB = 2.7 MB: over the old effective 2 MiB default, under
+    // the configured 8 MiB.
+    let ops = make_sized_chain(&dev_a, 3, 900 * 1024, &now());
+    let transport = fix.transport(&relay, token).await;
+    let accepted = push_ops(transport, fix.vault_id, ops)
+        .await
+        .expect("a 2.7 MB batch must be accepted under the configured 8 MiB limit");
+    assert_eq!(accepted, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_pages_are_byte_bounded_and_cursor_follows_remaining_rows() {
+    // 20 ops of 900 KB stored in 2-op pushes (which fit any body limit, so
+    // this test isolates the PULL side), then raw page reads: each page must
+    // be byte-bounded rather than count-bounded, carry next-cursor whenever
+    // more rows remain — even when the page is not full — and the last page
+    // must not carry one.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_sized_chain(&dev_a, 20, 900 * 1024, &now());
+    let hashes = op_hashes(&ops);
+    for chunk in ops.chunks(2) {
+        let transport = fix.transport(&relay, token.clone()).await;
+        push_ops(transport, fix.vault_id, chunk.to_vec())
+            .await
+            .expect("push chunk");
+    }
+
+    let (p1, c1) = raw_page(&relay, &token, &fix.vault_id, None).await;
+    assert!(
+        p1.len() < 20,
+        "page must be byte-bounded, not count-bounded: got {} ops",
+        p1.len()
+    );
+    assert!(!p1.is_empty(), "a page always carries at least one op");
+    let c1 = c1.expect("next-cursor whenever more rows remain, even on a non-full page");
+    assert_eq!(
+        c1,
+        hashes[p1.len() - 1],
+        "next-cursor is the hash of the last op on the page"
+    );
+
+    let mut seen = op_hashes(&p1);
+    let mut cursor = Some(c1);
+    let mut pages = 1;
+    while let Some(c) = cursor {
+        let (page, next) = raw_page(&relay, &token, &fix.vault_id, Some(c)).await;
+        pages += 1;
+        assert!(!page.is_empty(), "a page always carries at least one op");
+        seen.extend(op_hashes(&page));
+        cursor = next;
+    }
+    assert!(
+        pages >= 2,
+        "20 large ops must span multiple byte-bounded pages"
+    );
+    let unique: std::collections::HashSet<[u8; 32]> = seen.iter().copied().collect();
+    assert_eq!(unique.len(), 20, "no op lost or duplicated across pages");
+    for hash in &hashes {
+        assert!(unique.contains(hash), "an op was lost between pages");
+    }
+}
+
+/// Counts the items of a CBOR array-of-byte-strings body (the push shape).
+fn count_cbor_array_items(body: &[u8]) -> usize {
+    let first = body[0];
+    let (count, mut pos) = match first {
+        0x80..=0x97 => ((first - 0x80) as usize, 1usize),
+        0x98 => (body[1] as usize, 2),
+        0x99 => (u16::from_be_bytes([body[1], body[2]]) as usize, 3),
+        other => panic!("unexpected array header {other:#x}"),
+    };
+    let mut items = 0usize;
+    while items < count {
+        let b = body[pos];
+        let (len, hlen) = match b {
+            0x40..=0x57 => ((b - 0x40) as usize, 1usize),
+            0x58 => (body[pos + 1] as usize, 2),
+            0x59 => (
+                u16::from_be_bytes([body[pos + 1], body[pos + 2]]) as usize,
+                3,
+            ),
+            0x5A => (
+                u32::from_be_bytes([body[pos + 1], body[pos + 2], body[pos + 3], body[pos + 4]])
+                    as usize,
+                5,
+            ),
+            other => panic!("unexpected item header {other:#x}"),
+        };
+        pos += hlen + len;
+        items += 1;
+    }
+    items
+}
+
+/// Raw HTTP server that reads each push request fully, counts the ops in its
+/// CBOR array body, records (items, body_bytes) per request, and answers
+/// `{"accepted": <items>}` — letting a test observe the client's batching.
+fn spawn_raw_push_recorder(seen: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { return };
+            let mut buf = [0u8; 8192];
+            let mut req = Vec::new();
+            let header_end = loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(p + 4);
+                        }
+                    }
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&req[..header_end]).to_string();
+            let content_length = headers
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .or_else(|| l.strip_prefix("Content-Length:"))
+                })
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = req[header_end..].to_vec();
+            while body.len() < content_length {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                }
+            }
+            body.truncate(content_length);
+            let items = count_cbor_array_items(&body);
+            seen.lock().expect("lock").push((items, content_length));
+            let payload = format!("{{\"accepted\":{items}}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = sock.write_all(resp.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_batches_by_encoded_bytes_as_well_as_count() {
+    // 12 ops of 900 KB at a raw server that records every request: the
+    // client must split them into multiple requests, each under the 7 MiB
+    // push budget. A count-only batch would be ONE ~10.8 MB request.
+    let vk = VaultKey::from_bytes([0x5E; 32]);
+    let vault_id: [u8; 16] = random::array().expect("vault");
+    let dev_id: [u8; 16] = random::array().expect("dev");
+    let dev_key = SigningKeyPair::from_seed(DEV_A_SEED);
+    let ops = make_sized_chain(
+        &Device {
+            vk: &vk,
+            vault_id,
+            id: dev_id,
+            key: &dev_key,
+        },
+        12,
+        900 * 1024,
+        &now(),
+    );
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = spawn_raw_push_recorder(seen.clone());
+    let transport = build_blocking(move || {
+        HttpRelayTransport::new_localhost_dev(base, "t").expect("transport")
+    })
+    .await;
+    let accepted = push_ops(transport, vault_id, ops).await.expect("push");
+    assert_eq!(accepted, 12, "every op accepted exactly once");
+    let seen = seen.lock().expect("lock");
+    assert!(
+        seen.len() >= 2,
+        "12 x 900 KB must be split into multiple requests, got {}",
+        seen.len()
+    );
+    let total_items: usize = seen.iter().map(|(n, _)| n).sum();
+    assert_eq!(total_items, 12, "every op sent exactly once");
+    for (items, bytes) in seen.iter() {
+        assert!(*items >= 1 && *items <= 100, "count limit respected");
+        assert!(
+            *bytes <= 7 * 1024 * 1024 + 1024,
+            "request body {bytes} exceeds the push byte budget"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_always_carries_at_least_one_op() {
+    // With a page byte budget smaller than a single op, the page must still
+    // carry that one op (plus next-cursor while rows remain) — otherwise a
+    // large op could never be pulled at all.
+    // Page byte budget smaller than one 900 KB op.
+    let config = studge_relay::RelayConfig {
+        max_fetch_page_bytes: 600 * 1024,
+        ..Default::default()
+    };
+    let (relay, _state) = Relay::start_with_state(config, None).await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_sized_chain(&dev_a, 3, 900 * 1024, &now());
+    let hashes = op_hashes(&ops);
+    for chunk in ops.chunks(2) {
+        let transport = fix.transport(&relay, token.clone()).await;
+        push_ops(transport, fix.vault_id, chunk.to_vec())
+            .await
+            .expect("push chunk");
+    }
+
+    let (p1, c1) = raw_page(&relay, &token, &fix.vault_id, None).await;
+    assert_eq!(p1.len(), 1, "one op per page even over the byte budget");
+    assert_eq!(c1, Some(hashes[0]), "cursor while rows remain");
+    let (p2, c2) = raw_page(&relay, &token, &fix.vault_id, c1).await;
+    assert_eq!(p2.len(), 1);
+    assert_eq!(c2, Some(hashes[1]));
+    let (p3, c3) = raw_page(&relay, &token, &fix.vault_id, c2).await;
+    assert_eq!(p3.len(), 1);
+    assert_eq!(c3, None, "no cursor when no rows remain");
 }

@@ -56,8 +56,19 @@ fn hex_decode_32(text: &str) -> Result<[u8; 32], SyncError> {
 }
 
 /// The relay's `max_ops_per_push` default (`relay/src/config.rs`); pushes are
-/// batched to this size so a large history never exceeds the relay limit.
+/// batched to this count so a large history never exceeds the relay limit.
 pub const MAX_OPS_PER_PUSH: usize = 100;
+
+/// Largest encoded size of one push request body. The relay's default
+/// request body limit is 8 MiB (`max_body_bytes`); batches stay under it
+/// with margin for CBOR array overhead. Ops are batched by encoded bytes as
+/// well as by count, so near-maximum-size ops (the relay accepts op bodies
+/// up to 1 MiB + 4 KiB) still sync instead of failing with 413.
+const MAX_PUSH_BYTES: usize = 7 * 1024 * 1024;
+
+/// CBOR slack budgeted per array item (byte-string header) plus the array
+/// header, so the packed batch stays under [`MAX_PUSH_BYTES`] on the wire.
+const PUSH_CBOR_SLACK: usize = 16;
 
 /// Page size requested from the relay (`fetch_ops` clamps to 1..=1000).
 const PULL_PAGE_LIMIT: usize = 100;
@@ -304,20 +315,39 @@ impl Transport for HttpRelayTransport {
             return Ok(0);
         }
         let url = format!("{}/v1/vaults/{}/ops", self.base_url, hex_id(&vault_id));
+        // Pre-encode each op once, then pack batches by encoded bytes as
+        // well as by count: a count-only batch of near-maximum-size ops
+        // would exceed the relay's request body limit and fail with 413.
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(ops.len());
+        for op in ops {
+            encoded.push(op.to_cbor().map_err(|_| SyncError::MalformedPayload)?);
+        }
         let mut total = 0usize;
-        // Batch to the relay's per-push limit (S1); each batch must be
-        // accepted in full or the unsent remainder stays queued by the caller.
-        for chunk in ops.chunks(MAX_OPS_PER_PUSH) {
-            let mut payload: Vec<u8> = Vec::new();
+        let mut start = 0usize;
+        while start < encoded.len() {
+            let mut end = start;
+            let mut bytes = PUSH_CBOR_SLACK;
+            while end < encoded.len()
+                && end - start < MAX_OPS_PER_PUSH
+                && bytes + encoded[end].len() + PUSH_CBOR_SLACK <= MAX_PUSH_BYTES
+            {
+                bytes += encoded[end].len() + PUSH_CBOR_SLACK;
+                end += 1;
+            }
+            if end == start {
+                // A single op alone exceeds the byte budget: send it alone.
+                // The relay's per-op body limit (1 MiB + 4 KiB) is far below
+                // this budget, so an honest relay always accepts it; a
+                // dishonest one answers 413, which surfaces as an error.
+                end = start + 1;
+            }
+            let chunk = &encoded[start..end];
+            let mut payload: Vec<u8> = Vec::with_capacity(bytes);
             let value = ciborium::value::Value::Array(
                 chunk
                     .iter()
-                    .map(|op| {
-                        op.to_cbor()
-                            .map(ciborium::value::Value::Bytes)
-                            .map_err(|_| SyncError::MalformedPayload)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .map(|b| ciborium::value::Value::Bytes(b.clone()))
+                    .collect(),
             );
             ciborium::ser::into_writer(&value, &mut payload)
                 .map_err(|_| SyncError::MalformedPayload)?;
@@ -348,6 +378,7 @@ impl Transport for HttpRelayTransport {
                 return Err(SyncError::MalformedPayload);
             }
             total += accepted;
+            start = end;
         }
         Ok(total)
     }

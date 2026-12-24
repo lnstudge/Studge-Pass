@@ -32,7 +32,7 @@
 | JSON bodies | `application/json; charset=utf-8`; parsed strictly with unknown fields rejected. |
 | CBOR bodies | `application/cbor` for op arrays and vault heads. |
 | Binary fields in JSON | Base64 (standard alphabet, padding) for OPAQUE blobs; hex for ids and hashes. |
-| Request body cap | 8 MiB absolute limit enforced before routing. |
+| Request body cap | 8 MiB default (`limits.max_body_bytes`), enforced both at the service layer and via axum's `DefaultBodyLimit` (without the latter, the extractor's 2 MiB default silently overrode the configuration — fixed 2026-12-24). |
 | Request timeout | 30 s (configurable; enforced even for long-running handlers). |
 | Unknown path/method | `404 {"error":"not_found"}` — same shape as every error. |
 | Security headers | `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'`. |
@@ -382,7 +382,13 @@ silently accepted. Re-sending different bytes under the same `op_id` is `409`.
 
 **Response `200`** `application/cbor`: a CBOR map `{"ops": [<op bytes>, …]}`.
 
-When more ops follow, the response includes `Next-Cursor: <op_hash hex>`. Re-fetch with
+Pages are bounded by op count (`limit`) AND by encoded bytes
+(`limits.max_fetch_page_bytes`, default 7 MiB, validated to at most 8 MiB so a page always
+fits under the reference client's 8 MiB response cap). A page always carries at least one
+op, even one that alone exceeds the byte budget.
+
+When more ops follow, the response includes `Next-Cursor: <op_hash hex>` — the hash of the
+last op on the page — whenever rows remain, not only when the page is full. Re-fetch with
 `since=<that hash>`. If `since` references an unknown hash, the relay returns `400`.
 
 A client that loses its cursor may re-fetch from the beginning and re-verify; correctness

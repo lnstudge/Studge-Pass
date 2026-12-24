@@ -16,6 +16,10 @@ pub const DEFAULT_DATABASE: &str = "studge-relay.db";
 pub const DEFAULT_SERVER_SETUP: &str = "studge-relay-opaque.bin";
 /// SPEC §7.1: request bodies are capped at 8 MiB.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Largest encoded size of one fetch_ops page. Defaults to 7 MiB so a page
+/// always fits under the reference client's 8 MiB response cap; validation
+/// caps it at 8 MiB for the same reason.
+pub const DEFAULT_MAX_FETCH_PAGE_BYTES: usize = 7 * 1024 * 1024;
 /// SPEC §6.11 and §7.7: at most 100 ops per push.
 pub const DEFAULT_MAX_OPS_PER_PUSH: usize = 100;
 /// SPEC §7.7 / D-0110: 100 MiB of vault data per account.
@@ -105,6 +109,8 @@ pub struct RelayConfig {
     pub server_setup_path: PathBuf,
     /// Largest accepted request body.
     pub max_body_bytes: usize,
+    /// Largest encoded size of one fetch_ops page (byte-bounded pagination).
+    pub max_fetch_page_bytes: usize,
     /// Largest number of ops in one push.
     pub max_ops_per_push: usize,
     /// Vault bytes allowed per account.
@@ -155,6 +161,7 @@ impl Default for RelayConfig {
             database_path: PathBuf::from(DEFAULT_DATABASE),
             server_setup_path: PathBuf::from(DEFAULT_SERVER_SETUP),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_fetch_page_bytes: DEFAULT_MAX_FETCH_PAGE_BYTES,
             max_ops_per_push: DEFAULT_MAX_OPS_PER_PUSH,
             storage_quota_bytes: DEFAULT_STORAGE_QUOTA_BYTES,
             login_per_account_hour: DEFAULT_LOGIN_PER_ACCOUNT_HOUR,
@@ -219,6 +226,8 @@ impl RelayConfig {
         }
         if let Some(limits) = section(&table, "limits")? {
             self.max_body_bytes = unsigned(limits, "max_body_bytes", self.max_body_bytes)?;
+            self.max_fetch_page_bytes =
+                unsigned(limits, "max_fetch_page_bytes", self.max_fetch_page_bytes)?;
             self.max_ops_per_push = unsigned(limits, "max_ops_per_push", self.max_ops_per_push)?;
             self.storage_quota_bytes = unsigned(
                 limits,
@@ -307,6 +316,9 @@ impl RelayConfig {
                 "MAX_BODY_BYTES" => {
                     self.max_body_bytes = value.parse().map_err(|_| ConfigError::Invalid)?
                 }
+                "MAX_FETCH_PAGE_BYTES" => {
+                    self.max_fetch_page_bytes = value.parse().map_err(|_| ConfigError::Invalid)?
+                }
                 "MAX_OPS_PER_PUSH" => {
                     self.max_ops_per_push = value.parse().map_err(|_| ConfigError::Invalid)?
                 }
@@ -388,6 +400,8 @@ impl RelayConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_body_bytes == 0
             || self.max_body_bytes > 64 * 1024 * 1024
+            || self.max_fetch_page_bytes == 0
+            || self.max_fetch_page_bytes > 8 * 1024 * 1024
             || self.max_ops_per_push == 0
             || self.max_ops_per_push > 1000
             || self.storage_quota_bytes < 1024
@@ -653,6 +667,7 @@ server_setup_path = "/etc/studge-relay/opaque.key"
 
 [limits]
 max_body_bytes = 4194304
+max_fetch_page_bytes = 6291456
 max_ops_per_push = 42
 storage_quota_bytes = 1048576
 request_timeout_seconds = 30
@@ -684,6 +699,7 @@ json = true
             PathBuf::from("/etc/studge-relay/opaque.key")
         );
         assert_eq!(config.max_body_bytes, 4_194_304);
+        assert_eq!(config.max_fetch_page_bytes, 6_291_456);
         assert_eq!(config.max_ops_per_push, 42);
         assert_eq!(config.storage_quota_bytes, 1_048_576);
         assert_eq!(config.request_timeout_seconds, 30);

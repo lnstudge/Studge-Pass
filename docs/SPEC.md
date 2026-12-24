@@ -810,7 +810,7 @@ Token rules:
 | `POST /v1/devices` | token | `{certificate, device_pubkey, enrolment_proof}` | `201` |
 | `DELETE /v1/devices/:device_id` | token | `{revocation_record}` | `200` |
 | `POST /v1/vaults/:vault_id/ops` | token | CBOR array of ops (≤ 100) | `{accepted, rejected:[{op_id, reason}], head}` |
-| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR array + `next_cursor` header |
+| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR map `{"ops": [...]}` + `next-cursor` header (pages bounded by count and bytes) |
 | `GET /v1/vaults/:vault_id/head` | token | — | `{head, head_hash}` |
 | `PUT /v1/vaults/:vault_id/head` | token | head + `If-Match: <head_hash>` | `200` or `409` |
 | `DELETE /v1/account` | token | `{confirmation: "delete"}` | `202` |

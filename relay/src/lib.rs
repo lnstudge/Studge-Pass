@@ -78,7 +78,14 @@ pub fn app(state: RelayState) -> Router {
     use axum::http::{HeaderValue, Method};
 
     let config = state.config().clone();
-    let router = routes::router(state).layer(RequestBodyLimitLayer::new(config.max_body_bytes));
+    // Two layers enforce the same configured limit: RequestBodyLimitLayer
+    // rejects an over-long body at the service level, and DefaultBodyLimit
+    // raises axum's extractor default (2 MiB) to the configured value —
+    // without it the `Bytes` extractor silently refused bodies over 2 MiB
+    // regardless of configuration (found 2026-12-24, S1 review fix 1.4).
+    let router = routes::router(state)
+        .layer(axum::extract::DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(RequestBodyLimitLayer::new(config.max_body_bytes));
 
     if config.cors_origins.is_empty() {
         router
