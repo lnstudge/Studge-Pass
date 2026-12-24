@@ -302,23 +302,45 @@ class AutofillAuthRealClockTest {
     private fun waitForTypingReady(device: UiDevice, timeoutMillis: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMillis
         var firstStableLook = 0L
+        // Log which gate condition fails, so a timeout is diagnosable from
+        // logcat. State changes only, plus a summary on timeout. Class names
+        // only — text content is never read into a log line.
+        var lastLogged = ""
+        var sawStableField = false
+        var sawImeSurfaceReady = false
         while (System.currentTimeMillis() < deadline) {
-            val fieldFocused = runCatching {
-                val node = device.findObject(By.focused(true))
-                node != null && node.className == "android.widget.EditText" && node.text != null
-            }.getOrDefault(false)
-            if (fieldFocused) {
+            val node = runCatching { device.findObject(By.focused(true)) }.getOrNull()
+            val focusedClass = node?.className?.toString() ?: "null"
+            val fieldOk = focusedClass == "android.widget.EditText" &&
+                runCatching { node?.text != null }.getOrDefault(false)
+            var stableNow = false
+            var imeOk = false
+            if (fieldOk) {
                 val now = System.currentTimeMillis()
                 if (firstStableLook == 0L) {
                     firstStableLook = now
-                } else if (now - firstStableLook >= 400L && imeSurfaceReady()) {
-                    return true
+                } else if (now - firstStableLook >= 400L) {
+                    stableNow = true
+                    imeOk = imeSurfaceReady()
                 }
             } else {
                 firstStableLook = 0L
             }
+            if (stableNow) sawStableField = true
+            if (imeOk) sawImeSurfaceReady = true
+            val state = "focused=$focusedClass stableNow=$stableNow imeSurfaceOk=$imeOk"
+            if (state != lastLogged) {
+                Log.i(LOG_TAG, "GATE $state")
+                lastLogged = state
+            }
+            if (stableNow && imeOk) return true
             Thread.sleep(200L)
         }
+        Log.i(
+            LOG_TAG,
+            "GATE TIMEOUT after ${timeoutMillis}ms: sawStableField=$sawStableField " +
+                "sawImeSurfaceReady=$sawImeSurfaceReady last=[$lastLogged]",
+        )
         return false
     }
 

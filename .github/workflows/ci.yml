@@ -174,7 +174,28 @@ jobs:
         run: cd android && ./gradlew --no-daemon assembleDebug testDebugUnitTest
 
   android-emulator:
-    name: android emulator tests (ubuntu-latest, KVM required)
+    # ONE JOB PER TEST CLASS, each with a fresh emulator, so one class can
+    # never poison another through accumulated process state. Test count is
+    # unchanged: the same 6 classes / 19 tests all still run and all are
+    # still required (fail-fast is false so every class reports; any leg
+    # failure fails the check).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - short: persistence
+            class: com.studge.pass.VaultPersistenceRegressionTest
+          - short: auth-flow
+            class: com.studge.pass.AutofillAuthFlowTest
+          - short: autofill-e2e
+            class: com.studge.pass.AutofillFlowsSmokeTest
+          - short: realclock
+            class: com.studge.pass.AutofillAuthRealClockTest
+          - short: unlock-done
+            class: com.studge.pass.UnlockFormDoneActionTest
+          - short: saved-state
+            class: com.studge.pass.PasswordSavedStateTest
+    name: android emulator tests (${{ matrix.short }}, ubuntu-latest, KVM required)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -244,7 +265,7 @@ jobs:
         run: |
           echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
           nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
-            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 2048 \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 \
             > /tmp/emulator.log 2>&1 &
           end=$((SECONDS+300))
           while true; do
@@ -271,20 +292,90 @@ jobs:
           adb shell svc power stayon true || true
           adb shell input keyevent 82
           adb shell wm dismiss-keyguard || true
-      # One class per Gradle call, each from cleared app state, so one failure
-      # neither stops the others nor hides behind a shared process. The step
-      # fails at the end if any class failed.
-      - name: Instrumented tests (persistence, auth flow, autofill e2e, unlock form)
+      # Prove the keyboard works OUTSIDE our app before any test runs. Opens a simple text field (the dialer), locates the visible
+      # EditText through the accessibility tree (no blind coordinates), taps
+      # its centre, and waits bounded for the IME to report shown. On failure
+      # the emulator is restarted ONCE and the probe repeated; a second
+      # failure stops the job with "emulator keyboard not ready". That outcome
+      # is recorded and listed separately — it is not a test failure.
+      - name: Probe the keyboard outside our app (bounded, one restart)
+        run: |
+          probe_keyboard() {
+            adb shell am start -a android.intent.action.DIAL >/dev/null 2>&1 || true
+            sleep 3
+            if adb shell dumpsys input_method | grep -q "mInputShown=true"; then return 0; fi
+            adb shell uiautomator dump /sdcard/kb-probe.xml >/dev/null 2>&1 || true
+            line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | tr '>' '>\n' | grep -m1 'class="android.widget.EditText"')
+            coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
+            if [ -n "$coords" ]; then
+              set -- $coords
+              adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+            fi
+            end=$((SECONDS+45))
+            while true; do
+              if adb shell dumpsys input_method | grep -q "mInputShown=true"; then return 0; fi
+              if [ "$SECONDS" -ge "$end" ]; then return 1; fi
+              sleep 2
+            done
+          }
+          restart_emulator() {
+            adb emu kill || true
+            sleep 5
+            nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
+              -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 \
+              > /tmp/emulator.log 2>&1 &
+            end=$((SECONDS+300))
+            while true; do
+              boot=$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+              if [ "$boot" = "1" ]; then break; fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                echo "::error::emulator keyboard not ready (emulator did not reboot within 5 minutes)"
+                tail -40 /tmp/emulator.log
+                exit 1
+              fi
+              sleep 5
+            done
+            adb wait-for-device
+            adb shell settings put global window_animation_scale 0
+            adb shell settings put global transition_animation_scale 0
+            adb shell settings put global animator_duration_scale 0
+            adb shell input keyevent 82
+            adb shell wm dismiss-keyguard || true
+          }
+          echo "selected keyboard before probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+          if probe_keyboard; then
+            echo "keyboard probe: IME shown on first attempt"
+          else
+            echo "keyboard probe failed once; restarting the emulator once"
+            restart_emulator
+            if probe_keyboard; then
+              echo "keyboard probe: IME shown after one restart"
+            else
+              echo "::error::emulator keyboard not ready"
+              exit 1
+            fi
+          fi
+          echo "selected keyboard after probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+      # Record free memory, emulator RAM/CPU settings and the selected
+      # keyboard before and after the class.
+      - name: Record environment (before class)
+        run: |
+          echo "free memory: $(free -m | sed -n 2p)"
+          echo "cpus: $(nproc)"
+          echo "emulator cmdline: $(ps aux | grep -m1 '[e]mulator -avd' | grep -o '\-memory [0-9]*')"
+          echo "selected keyboard: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+      - name: Instrumented test class (${{ matrix.short }})
         run: |
           cd android
-          status=0
-          for cls in com.studge.pass.VaultPersistenceRegressionTest com.studge.pass.AutofillAuthFlowTest com.studge.pass.AutofillFlowsSmokeTest com.studge.pass.AutofillAuthRealClockTest com.studge.pass.UnlockFormDoneActionTest com.studge.pass.PasswordSavedStateTest; do
-            echo "=== $cls ==="
-            adb shell pm clear com.studge.pass || true
-            ./gradlew --no-daemon connectedDebugAndroidTest \
-              -Pandroid.testInstrumentationRunnerArguments.class="$cls" || status=1
-          done
-          exit $status
+          adb shell pm clear com.studge.pass || true
+          ./gradlew --no-daemon connectedDebugAndroidTest \
+            -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
+      - name: Record environment (after class)
+        if: always()
+        run: |
+          echo "free memory: $(free -m | sed -n 2p)"
+          echo "selected keyboard: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+          echo "ime process alive: $(adb shell ps -A 2>/dev/null | grep -c inputmethod || true)"
       # Evidence holds only throwaway test data: patterned test passwords,
       # fake accounts and the test app's logcat on a wiped emulator.
       - name: Collect failure evidence
@@ -301,6 +392,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: android-emulator-evidence
+          name: android-emulator-evidence-${{ matrix.short }}
           path: /tmp/evidence
           if-no-files-found: ignore
