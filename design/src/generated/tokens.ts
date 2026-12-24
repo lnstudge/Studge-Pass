@@ -22,9 +22,7 @@ export const tokens = {
     "muted": "#EAEAE6",
     "mint": "#E5F3C9",
     "pure": "#FFFFFF",
-    "graphite": "#161614",
     "dusk": "#302C42",
-    "lilac": "#C5B8FF",
     "scrim": "#0A0A0D8C"
   },
   "font": {
@@ -50,6 +48,7 @@ export const tokens = {
       "input": "18px",
       "title": "22px",
       "screenTitle": "27px",
+      "secret": "36px",
       "code": "48px"
     },
     "weight": {
