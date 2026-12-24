@@ -395,6 +395,51 @@ impl Item {
             .unwrap_or(&[])
     }
 
+    /// S2-C.4: carries the field history of a previous version of this item
+    /// into this one, so an edit built from scratch does not drop earlier
+    /// values. Earlier entries are merged (deduplicated), and the previous
+    /// current secret values that this version replaces or removes are
+    /// recorded too — unchanged values are not history. The result is
+    /// newest first and capped like [`Item::set_field`]'s own history.
+    pub fn carry_history_from(&mut self, previous: &Item) {
+        for (name, entries) in &previous.history {
+            let mine = self.history.entry(name.clone()).or_default();
+            for entry in entries {
+                if !mine.contains(entry) {
+                    mine.push(entry.clone());
+                }
+            }
+        }
+        for (name, old) in &previous.fields {
+            let Some(spec) = field_spec(self.kind, name) else {
+                continue;
+            };
+            if !spec.secret || old.is_empty() {
+                continue;
+            }
+            let replaced = match self.fields.get(name) {
+                Some(new) => new.as_str() != old.as_str(),
+                None => true,
+            };
+            if !replaced {
+                continue;
+            }
+            let entry = HistoryEntry {
+                at: previous.updated_at.clone(),
+                value: old.clone(),
+            };
+            let mine = self.history.entry(name.clone()).or_default();
+            if !mine.contains(&entry) {
+                // Newest first, like push_history.
+                mine.insert(0, entry);
+            }
+        }
+        for entries in self.history.values_mut() {
+            entries.sort_by(|a, b| b.at.cmp(&a.at));
+            entries.truncate(MAX_HISTORY);
+        }
+    }
+
     /// Sets a scalar field, recording the previous value if it was a secret.
     pub fn set_field(&mut self, name: &str, value: &str, now: &Timestamp) -> CoreResult<()> {
         let spec = field_spec(self.kind, name).ok_or(CoreError::UnknownField)?;
@@ -974,6 +1019,78 @@ mod tests {
         // A non-secret field never grows history.
         item.set_field("username", "other", &later()).expect("set");
         assert!(item.history("username").is_empty());
+    }
+
+    #[test]
+    fn carry_history_from_preserves_earlier_values_across_edits() {
+        // S2-C.4: an edit built from scratch must not drop the item's
+        // saved field history. bare_login mirrors the desktop flow: a
+        // fresh item with each field set exactly once.
+        fn bare_login() -> Item {
+            Item::new(ITEM, VAULT, ItemKind::Login, now()).expect("item")
+        }
+        fn fill(item: &mut Item, password: &str, at: &Timestamp) {
+            item.set_field("title", "Demo bank", at).expect("title");
+            item.set_field("username", "demo.user", at).expect("user");
+            item.set_field("password", password, at).expect("password");
+        }
+
+        // Version 1, edited through set_field (history grows naturally).
+        let mut v1 = bare_login();
+        fill(&mut v1, "first-password", &now());
+        v1.set_field("password", "second-password", &later())
+            .expect("edit 1");
+        assert_eq!(v1.history("password")[0].value(), "first-password");
+
+        // The old desktop flow: a fresh item per edit, fields set once —
+        // history is always empty (the bug this fixes).
+        let mut old_flow = bare_login();
+        fill(&mut old_flow, "third-password", &later());
+        assert!(
+            old_flow.history("password").is_empty(),
+            "old flow drops history"
+        );
+
+        // The fixed flow: same fresh build, then carry the previous
+        // version's history over.
+        let mut edited = bare_login();
+        fill(&mut edited, "third-password", &later());
+        edited.carry_history_from(&v1);
+        let history = edited.history("password");
+        assert_eq!(history.len(), 2, "both earlier values kept: {history:?}");
+        assert_eq!(history[0].value(), "second-password", "newest first");
+        assert_eq!(history[1].value(), "first-password");
+
+        // A third edit keeps everything, newest first.
+        let mut third = bare_login();
+        fill(&mut third, "fourth-password", &later());
+        third.carry_history_from(&edited);
+        let values: Vec<&str> = third
+            .history("password")
+            .iter()
+            .map(|e| e.value())
+            .collect();
+        assert_eq!(
+            values,
+            vec!["third-password", "second-password", "first-password"]
+        );
+
+        // Unchanged fields are not history; non-secret fields never are.
+        assert!(third.history("username").is_empty());
+        assert!(third.history("title").is_empty());
+
+        // The history survives the sealed payload round-trip.
+        let bytes = third.to_payload_bytes().expect("payload");
+        let parsed = Item::from_payload_bytes(VAULT, ITEM, &bytes).expect("parse");
+        let values: Vec<&str> = parsed
+            .history("password")
+            .iter()
+            .map(|e| e.value())
+            .collect();
+        assert_eq!(
+            values,
+            vec!["third-password", "second-password", "first-password"]
+        );
     }
 
     #[test]

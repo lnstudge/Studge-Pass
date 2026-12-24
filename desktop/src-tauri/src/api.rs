@@ -823,10 +823,14 @@ pub fn update_item(
     let id_arr: [u8; 16] = hex_decode(id_hex)?
         .try_into()
         .map_err(|_| ApiError::NoItem)?;
-    if !session.items.iter().any(|i| *i.id() == id_arr) {
-        return Err(ApiError::NoItem);
-    }
-    let item = build_item(&input, ctx.vault_id, id_arr)?;
+    let existing = session
+        .items
+        .iter()
+        .find(|i| *i.id() == id_arr)
+        .ok_or(ApiError::NoItem)?;
+    let mut item = build_item(&input, ctx.vault_id, id_arr)?;
+    // S2-C.4: an edit must not drop the item's saved field history.
+    item.carry_history_from(existing);
     let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
     commit_op(state, &mut ctx, &session, OpKind::Update, id_arr, &payload)?;
     Ok(ItemSummary {
@@ -2231,8 +2235,10 @@ mod tests {
             let device_id = [0xD1u8; 16];
             let vault_id = [0x22u8; 16];
             let account_id = [0xA1u8; 16];
-            let mut registry =
-                studge_core::oplog::devices::DeviceRegistry::new(account_id, identity.public_bytes());
+            let mut registry = studge_core::oplog::devices::DeviceRegistry::new(
+                account_id,
+                identity.public_bytes(),
+            );
             let cert = studge_core::crypto::signing::DeviceCertificate::create(
                 &identity,
                 account_id,
@@ -2299,7 +2305,10 @@ mod tests {
             store.put_op(op).unwrap();
         }
         let (dag, rejected) = load_dag(&store, fix.vault_id, &fix.registry).unwrap();
-        assert!(dag.has(&good1_hash) && dag.has(&good2_hash), "healthy ops load");
+        assert!(
+            dag.has(&good1_hash) && dag.has(&good2_hash),
+            "healthy ops load"
+        );
         assert_eq!(rejected, vec![bad_hash], "the corrupt op is reported");
         assert_eq!(
             store.count_ops(&fix.vault_id).unwrap(),
@@ -2329,6 +2338,43 @@ mod tests {
         store_verified_op(&mut store, &mut dag, &fix.registry, &good).unwrap();
         assert_eq!(store.count_ops(&fix.vault_id).unwrap(), 1);
         assert!(dag.has(&good_hash));
+    }
+
+    #[test]
+    fn update_item_flow_preserves_field_history() {
+        // S2-C.4: the desktop edit flow (build fresh + carry) keeps the
+        // item's saved field history instead of dropping it.
+        let vault_id = [0x22u8; 16];
+        let id = [0x33u8; 16];
+        let input = |password: &str| ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                ("title".to_string(), "Demo bank".to_string()),
+                ("username".to_string(), "demo.user".to_string()),
+                ("password".to_string(), password.to_string()),
+            ],
+            urls: vec![],
+            tags: vec![],
+            favourite: false,
+        };
+        // Version 1, then one natural edit so it has history of its own.
+        let mut v1 = build_item(&input("pw1"), vault_id, id).unwrap();
+        v1.set_field("password", "pw2", &Timestamp::now().unwrap())
+            .unwrap();
+        assert_eq!(v1.history("password")[0].value(), "pw1");
+
+        // The edit: fresh build (no history of its own) + carry.
+        let mut v2 = build_item(&input("pw3"), vault_id, id).unwrap();
+        assert!(
+            v2.history("password").is_empty(),
+            "a fresh build has no history of its own"
+        );
+        v2.carry_history_from(&v1);
+        let values: Vec<&str> = v2.history("password").iter().map(|e| e.value()).collect();
+        assert_eq!(values, vec!["pw2", "pw1"], "earlier values preserved");
+        // Unchanged fields are not history.
+        assert!(v2.history("username").is_empty());
+        assert!(v2.history("title").is_empty());
     }
 
     #[test]
