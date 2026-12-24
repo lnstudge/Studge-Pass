@@ -203,7 +203,6 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
     let account_id_hex = hex(bundle.account_id());
     let sk_hex = secret_key.encode();
     keystore::store_secret_key(&account_id_hex, &sk_hex).map_err(|_| ApiError::Internal)?;
-    keystore::store_password(&account_id_hex, password).map_err(|_| ApiError::Internal)?;
     keystore::store_device_seed(&account_id_hex, &hex(&device_seed))
         .map_err(|_| ApiError::Internal)?;
 
@@ -266,6 +265,11 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     let device_seed: [u8; 32] = device_seed_bytes
         .try_into()
         .map_err(|_| ApiError::Internal)?;
+
+    // Hygiene on every start: remove any master password an older version
+    // stored in the OS keyring (pw:<account_id>). Current versions never
+    // write it and nothing reads it back. sk:/dev: entries are untouched.
+    keystore::delete_stored_password(&account_id_hex).map_err(|_| ApiError::Internal)?;
 
     let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
     let bundle = store

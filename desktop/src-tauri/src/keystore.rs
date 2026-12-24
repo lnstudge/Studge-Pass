@@ -1,4 +1,9 @@
-//! OS credential-store access for the master password and Secret Key.
+//! OS credential-store access for the Secret Key and the device signing seed.
+//!
+//! The master password is never stored: it lives only in memory while the
+//! vault is unlocked. Older versions wrote it to the keyring under
+//! `pw:<account_id>`; `delete_stored_password` removes such legacy entries
+//! on the next start.
 //!
 //! With the `test-keystore` feature (tests only, never in release builds) the
 //! "keystore" is a JSON file under `$STUDGE_HOME/test-keystore.json`, exactly
@@ -79,16 +84,13 @@ pub fn load_secret_key(account_id_hex: &str) -> Result<Option<Zeroizing<String>>
     Ok(store_get(&format!("sk:{account_id_hex}"))?.map(Zeroizing::new))
 }
 
-/// Stores the master password hash-equivalent verifier? No: the desktop app
-/// keeps the master password only in memory. The keyring stores the Secret
-/// Key; the password is re-derived per unlock.
-pub fn store_password(account_id_hex: &str, password: &str) -> Result<(), String> {
-    store_set(&format!("pw:{account_id_hex}"), password)
-}
-
-/// Loads the stored master password, if the OS keyring has one.
-pub fn load_password(account_id_hex: &str) -> Result<Option<Zeroizing<String>>, String> {
-    Ok(store_get(&format!("pw:{account_id_hex}"))?.map(Zeroizing::new))
+/// Deletes a legacy stored master password (`pw:<account_id>`), if present.
+/// Older versions wrote the master password itself to the OS keyring; the
+/// app never read it back and current versions never write it. Called on
+/// every unlock so existing entries are removed on the next start. The
+/// Secret Key (`sk:`) and device seed (`dev:`) entries are not touched.
+pub fn delete_stored_password(account_id_hex: &str) -> Result<(), String> {
+    store_delete(&format!("pw:{account_id_hex}"))
 }
 
 #[cfg(feature = "test-keystore")]

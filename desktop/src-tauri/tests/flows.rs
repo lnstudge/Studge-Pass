@@ -171,3 +171,66 @@ fn devices_settings_and_totp() {
         .iter()
         .any(|f| f.name == "password" && f.secret));
 }
+
+/// Reads the test-keystore JSON map ($STUDGE_HOME/test-keystore.json).
+fn read_test_keystore(home: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    let data = std::fs::read(home.join("test-keystore.json")).expect("test keystore exists");
+    serde_json::from_slice(&data).expect("keystore json")
+}
+
+#[test]
+fn init_never_stores_the_master_password() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+
+    let map = read_test_keystore(&dir.path().join("home"));
+    assert!(
+        map.keys().any(|k| k.starts_with("sk:")),
+        "Secret Key entry must still be stored"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("dev:")),
+        "device seed entry must still be stored"
+    );
+    assert!(
+        !map.keys().any(|k| k.starts_with("pw:")),
+        "the master password must never be written to the key store"
+    );
+}
+
+#[test]
+fn unlock_deletes_a_legacy_stored_master_password() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    let info = api::init(&state, &test_password()).expect("init");
+    let home = dir.path().join("home");
+
+    // Simulate the entry an older version wrote (the master password itself).
+    let mut map = read_test_keystore(&home);
+    map.insert(
+        format!("pw:{}", info.account_id),
+        serde_json::Value::String(test_password()),
+    );
+    std::fs::write(
+        home.join("test-keystore.json"),
+        serde_json::to_vec(&map).expect("keystore json"),
+    )
+    .expect("seed legacy entry");
+
+    // The next start (unlock) must remove the legacy entry and keep sk:/dev:.
+    api::unlock(&state, &test_password()).expect("unlock");
+    let map = read_test_keystore(&home);
+    assert!(
+        !map.keys().any(|k| k.starts_with("pw:")),
+        "a legacy master password entry must be deleted on the next start"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("sk:")),
+        "Secret Key entry untouched"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("dev:")),
+        "device seed entry untouched"
+    );
+}
