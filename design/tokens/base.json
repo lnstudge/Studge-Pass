@@ -22,9 +22,7 @@
     "muted": { "$value": "#EAEAE6" },
     "mint": { "$value": "#E5F3C9" },
     "pure": { "$value": "#FFFFFF" },
-    "graphite": { "$value": "#161614" },
     "dusk": { "$value": "#302C42" },
-    "lilac": { "$value": "#C5B8FF" },
     "scrim": { "$value": "#0A0A0D8C" }
   },
   "font": {
@@ -50,6 +48,7 @@
       "input": { "$value": "18px" },
       "title": { "$value": "22px" },
       "screenTitle": { "$value": "27px" },
+      "secret": { "$value": "36px" },
       "code": { "$value": "48px" }
     },
     "weight": {

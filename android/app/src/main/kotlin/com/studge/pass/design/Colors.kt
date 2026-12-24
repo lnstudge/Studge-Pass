@@ -26,9 +26,7 @@ object StudgeColors {
     val brandMuted = Color(0xFFEAEAE6)
     val brandMint = Color(0xFFE5F3C9)
     val brandPure = Color(0xFFFFFFFF)
-    val brandGraphite = Color(0xFF161614)
     val brandDusk = Color(0xFF302C42)
-    val brandLilac = Color(0xFFC5B8FF)
     val brandScrim = Color(0x8C0A0A0D)
     val fontFamilyUi = "Geist"
     val fontFamilyMono = "Geist Mono"
@@ -47,6 +45,7 @@ object StudgeColors {
     val fontSizeInput = 18.sp
     val fontSizeTitle = 22.sp
     val fontSizeScreenTitle = 27.sp
+    val fontSizeSecret = 36.sp
     val fontSizeCode = 48.sp
     val fontWeightRegular = 400
     val fontWeightMedium = 500

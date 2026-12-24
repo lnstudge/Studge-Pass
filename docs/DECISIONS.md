@@ -1490,3 +1490,31 @@ with the approved SPEC; the founder approves them by merging PR #47.
   THREAT_MODEL.md change only when each part is approved, before its code.
 - **Options considered:** leaving out account sign-in and the PIN.
 - **Status:** Options requested by founder (2026-12-22). Design details Proposed.
+
+## D-1318 — Token corrections after founder review of D-1317 merges
+
+- **Decision:** (1) `font.size.secret` = 36px is added back. D-1317 merged
+  the mockup's 36px secret display into the existing 39px (`3xl`); the
+  Figma specs show the generator password text is 354 units wide inside a
+  358-unit container at 36px, so at 39px it would need ~383 units and
+  overflow — the difference is visible and layout-breaking, so the real
+  size is restored as its own use-named token. (2) `brand.graphite`
+  (#161614) and `brand.lilac` (#C5B8FF) are removed and mapped to the
+  existing `brand.base` (#141517) and `brand.iris` (#C2BAFF): RGB distance
+  3.7 and 3.6 of a maximum 441, and WCAG contrast ratios differ by at most
+  0.15:1 on paper, ink, white and mint in both themes — imperceptible, with
+  identical AA verdicts. Nothing referenced either token. (3) The mockup's
+  32px "Settings" screen title is flagged, not changed: every other screen
+  uses an 18px app-bar title at the same position (y=76) and 27px is the
+  large-title role, so 32px looks like a mockup outlier. Recommendation:
+  build Settings with the standard 18px app-bar title; founder to confirm.
+- **Merged sizes kept (differ by at most 1px, per the founder's rule):**
+  21→22 (`title`), 26 and 28→27 (`screenTitle`), 15.96→16 (`md`, float
+  artifact), 23.56→24→25 (`xl`), 30→31 (`2xl`); radii 15/16.6/17→16
+  (`field`), 21→20 (`l`). Radius 17.2 appears only on third-party brand
+  icons, which the app does not render (monogram avatars, D-1317 rule 3).
+- **Why:** the founder's review rule for D-1317 — values more than 1px apart
+  may merge only when the difference is not visible; near-duplicate colours
+  may map only when a side-by-side shows no visible difference and WCAG AA
+  still passes.
+- **Status:** Proposed (shared components PR; founder reviews before merge).
