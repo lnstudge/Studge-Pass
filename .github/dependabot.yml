@@ -15,3 +15,12 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      # codeql-action's init, autobuild and analyze steps must always move
+      # together: a workflow that mixes major versions fails analyze with
+      # "Loaded a configuration file for version '4.39.5', but running
+      # version '3.39.3'" (seen in #49/#50/#51, fixed by #118). One group
+      # makes Dependabot open a single PR for all three.
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
