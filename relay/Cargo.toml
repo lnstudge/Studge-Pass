@@ -54,3 +54,5 @@ zeroize = { version = "1.9.1", features = ["derive"] }
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1.0.154"
 tempfile = "3.23.0"
+# S1 integration tests drive HttpRelayTransport against the in-process relay.
+studge-sync-transports = { path = "../sync-transports" }
