@@ -23,7 +23,7 @@ use studge_core::health::cache::{
 use studge_core::health::sites::{verify_dataset, SiteDataset, SITES_SIGNING_PUBLIC_KEY};
 use studge_core::oplog::head::VaultHead;
 use studge_core::oplog::materialise;
-use studge_core::oplog::op::{Op, OpKind};
+use studge_core::oplog::op::{Op, OpHash, OpKind};
 use studge_core::oplog::Dag;
 use studge_core::storage::{LocalStore, SqliteStore};
 use studge_core::vault::items::{Item, ItemKind, UrlMatch};
@@ -48,6 +48,9 @@ pub enum ApiError {
     NoItem,
     #[error("field not found")]
     NoField,
+    /// S2-C.2: an op failed DAG verification — never stored, never silent.
+    #[error("an op failed verification and was not stored")]
+    OpRejected,
     #[error("internal error")]
     Internal,
 }
@@ -88,6 +91,9 @@ pub struct Session {
     pub vault_id: [u8; 16],
     pub device_id: [u8; 16],
     pub vk: VaultKey,
+    /// S2-C.2: ops on disk that failed DAG verification at load (surfaced
+    /// through Status.rejected_ops).
+    pub rejected_ops: usize,
     /// Per-unlock health context (random reuse-hash key, wiped on drop).
     pub health_ctx: studge_core::health::HealthContext,
     account_key_bytes: Zeroizing<[u8; 32]>,
@@ -124,6 +130,10 @@ pub struct Status {
     pub unlocked: bool,
     pub account_id: Option<String>,
     pub item_count: usize,
+    /// S2-C.2: ops on disk that failed DAG verification at load. They stay
+    /// on disk and the other items stay readable; this count makes the
+    /// problem visible instead of silently dropping the ops.
+    pub rejected_ops: usize,
 }
 
 /// Serializable, secret-free item summary.
@@ -324,10 +334,9 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(|_| ApiError::Internal)?;
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(|_| ApiError::Internal)?;
-    let mut dag = studge_core::oplog::Dag::new(vid);
-    for op in store.list_ops(&vid).map_err(|_| ApiError::Internal)? {
-        let _ = dag.add(op, &devices);
-    }
+    // S2-C.2: no silent drops — ops the DAG refuses stay on disk, the other
+    // items stay readable, and the count is surfaced through Status.
+    let (dag, rejected) = load_dag(&store, vid, &devices)?;
     let materialised = materialise(&dag, &vk).map_err(|_| ApiError::Internal)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
 
@@ -336,6 +345,7 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         unlocked: true,
         account_id: Some(account_id_hex.clone()),
         item_count: items.len(),
+        rejected_ops: rejected.len(),
     };
     let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     if guard.is_some() {
@@ -355,6 +365,7 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         vault_id: vid,
         device_id,
         vk,
+        rejected_ops: rejected.len(),
         health_ctx: studge_core::health::HealthContext::new().map_err(|_| ApiError::Internal)?,
         account_key_bytes,
         device_seed: Zeroizing::new(device_seed),
@@ -376,6 +387,7 @@ pub fn lock(state: &AppState) -> Status {
         unlocked: false,
         account_id,
         item_count: 0,
+        rejected_ops: 0,
     }
 }
 
@@ -388,6 +400,7 @@ pub fn status(state: &AppState) -> Status {
             unlocked: true,
             account_id: Some(s.account_id_hex.clone()),
             item_count: s.items.len(),
+            rejected_ops: s.rejected_ops,
         },
         None => {
             let cfg = read_config(&state.home).unwrap_or(serde_json::json!({}));
@@ -399,6 +412,7 @@ pub fn status(state: &AppState) -> Status {
                     .and_then(|v| v.as_str())
                     .map(String::from),
                 item_count: 0,
+                rejected_ops: 0,
             }
         }
     }
@@ -534,6 +548,8 @@ struct VaultCtx {
     vk: studge_core::crypto::keys::VaultKey,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
+    /// S2-C.2: ops on disk that failed DAG verification at load.
+    rejected_ops: Vec<OpHash>,
 }
 
 fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
@@ -566,10 +582,7 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(|_| ApiError::Internal)?;
     let vault_id = session.vault_id;
-    let mut dag = Dag::new(vault_id);
-    for op in store.list_ops(&vault_id).map_err(|_| ApiError::Internal)? {
-        let _ = dag.add(op, &devices);
-    }
+    let (dag, rejected_ops) = load_dag(&store, vault_id, &devices)?;
     Ok((
         session,
         VaultCtx {
@@ -578,6 +591,7 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
             vk,
             devices,
             dag,
+            rejected_ops,
         },
     ))
 }
@@ -592,6 +606,7 @@ impl Session {
             vault_id: self.vault_id,
             device_id: self.device_id,
             vk: VaultKey::from_bytes(*self.vk.as_bytes()),
+            rejected_ops: self.rejected_ops,
             health_ctx: studge_core::health::HealthContext::new()
                 .expect("health context from OsRng"),
             account_key_bytes: Zeroizing::new(*self.account_key_bytes),
@@ -615,7 +630,42 @@ fn refresh_items(state: &AppState, ctx: &VaultCtx) -> Result<(), ApiError> {
     let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     if let Some(session) = guard.as_mut() {
         session.items = items;
+        session.rejected_ops = ctx.rejected_ops.len();
     }
+    Ok(())
+}
+
+/// S2-C.2: loads a vault's DAG from the store. An op the DAG refuses is
+/// NOT silently dropped: it stays on disk, the other ops still load, and
+/// its hash is returned so the caller can surface a visible, specific
+/// error (Status.rejected_ops).
+fn load_dag(
+    store: &SqliteStore,
+    vault_id: [u8; 16],
+    devices: &studge_core::oplog::devices::DeviceRegistry,
+) -> Result<(Dag, Vec<OpHash>), ApiError> {
+    let mut dag = Dag::new(vault_id);
+    let mut rejected = Vec::new();
+    for op in store.list_ops(&vault_id).map_err(|_| ApiError::Internal)? {
+        let hash = op.hash().map_err(|_| ApiError::Internal)?;
+        if dag.add(op, devices).is_err() {
+            rejected.push(hash);
+        }
+    }
+    Ok((dag, rejected))
+}
+
+/// S2-C.2: verify first, then store. An op the DAG refuses never reaches
+/// the store, and the caller gets a specific error.
+fn store_verified_op(
+    store: &mut SqliteStore,
+    dag: &mut Dag,
+    devices: &studge_core::oplog::devices::DeviceRegistry,
+    stored: &studge_core::oplog::op::StoredOp,
+) -> Result<(), ApiError> {
+    dag.add(stored.clone(), devices)
+        .map_err(|_| ApiError::OpRejected)?;
+    store.put_op(stored).map_err(|_| ApiError::Internal)?;
     Ok(())
 }
 
@@ -649,8 +699,9 @@ fn commit_op(
     .map_err(|_| ApiError::Internal)?
     .sign(&device_key)
     .map_err(|_| ApiError::Internal)?;
-    ctx.store.put_op(&stored).map_err(|_| ApiError::Internal)?;
-    let _ = ctx.dag.add(stored, &ctx.devices);
+    // S2-C.2: verify first, then store — an op the DAG refuses never
+    // reaches the store, and the caller gets a specific error.
+    store_verified_op(&mut ctx.store, &mut ctx.dag, &ctx.devices, &stored)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
@@ -1584,18 +1635,17 @@ fn dag_heads_and_lamport(
     session: &Session,
     ctx: &ShareCtx,
 ) -> Result<(Vec<studge_core::oplog::op::OpHash>, u64), ApiError> {
-    let mut dag = Dag::new(session.vault_id);
     let ak = AccountKey::from_bytes(session.account_key_bytes());
     let bundle = store
         .get_bundle(&ctx.account_id)
         .map_err(|_| ApiError::Internal)?
         .ok_or(ApiError::NoAccount)?;
     let devices = studge_core::account::device_registry_from_bundle(&ak, &bundle)?;
-    for op in store
-        .list_ops(&session.vault_id)
-        .map_err(|_| ApiError::Internal)?
-    {
-        let _ = dag.add(op, &devices);
+    let (dag, rejected) = load_dag(store, session.vault_id, &devices)?;
+    if !rejected.is_empty() {
+        // Writing new ops on a vault whose history cannot be fully verified
+        // would fork it silently — fail loudly instead (S2-C.2).
+        return Err(ApiError::OpRejected);
     }
     Ok((dag.heads(), dag.lamport_max()))
 }
@@ -2162,6 +2212,123 @@ mod tests {
         assert!(!view.cloud_warning);
         assert!(view.path.ends_with("kit.html"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), KIT_HTML);
+    }
+
+    /// S2-C.2 fixture: one certified device, a vault key, and an op builder
+    /// that can sign with the certified key or a stranger's.
+    struct OpFixture {
+        registry: studge_core::oplog::devices::DeviceRegistry,
+        vk: VaultKey,
+        device_key: SigningKeyPair,
+        device_id: [u8; 16],
+        vault_id: [u8; 16],
+    }
+
+    impl OpFixture {
+        fn new() -> Self {
+            let identity = SigningKeyPair::from_seed([1u8; 32]);
+            let device_key = SigningKeyPair::from_seed([2u8; 32]);
+            let device_id = [0xD1u8; 16];
+            let vault_id = [0x22u8; 16];
+            let account_id = [0xA1u8; 16];
+            let mut registry =
+                studge_core::oplog::devices::DeviceRegistry::new(account_id, identity.public_bytes());
+            let cert = studge_core::crypto::signing::DeviceCertificate::create(
+                &identity,
+                account_id,
+                device_id,
+                device_key.public_bytes(),
+                Timestamp::parse("2026-11-05T09:00:00Z").unwrap(),
+            )
+            .unwrap();
+            registry
+                .certify(&cert, &Timestamp::parse("2026-11-05T09:30:00Z").unwrap())
+                .unwrap();
+            Self {
+                registry,
+                vk: VaultKey::from_bytes([3u8; 32]),
+                device_key,
+                device_id,
+                vault_id,
+            }
+        }
+
+        fn op(
+            &self,
+            lamport: u64,
+            parents: Vec<OpHash>,
+            key: &SigningKeyPair,
+        ) -> studge_core::oplog::op::StoredOp {
+            let item_id = [0x33u8; 16];
+            let envelope =
+                Op::seal_payload(&self.vk, &self.vault_id, &item_id, OpKind::Create, b"x").unwrap();
+            Op::new(
+                self.vault_id,
+                [lamport as u8; 16],
+                parents,
+                lamport,
+                self.device_id,
+                Timestamp::parse("2026-11-05T10:00:00Z").unwrap(),
+                OpKind::Create,
+                Some(item_id),
+                envelope,
+            )
+            .unwrap()
+            .sign(key)
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn load_dag_reports_rejected_ops_and_keeps_the_rest_readable() {
+        // S2-C.2: a corrupt op beside healthy ones — the healthy ops load,
+        // the corrupt one is reported by hash and stays on disk.
+        let fix = OpFixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        let good1 = fix.op(1, vec![], &fix.device_key);
+        let good1_hash = good1.hash().unwrap();
+        let good2 = fix.op(2, vec![good1_hash], &fix.device_key);
+        let good2_hash = good2.hash().unwrap();
+        // Signed by a stranger but claiming the certified device id: the
+        // signature check must reject it.
+        let stranger = SigningKeyPair::from_seed([9u8; 32]);
+        let bad = fix.op(3, vec![good2_hash], &stranger);
+        let bad_hash = bad.hash().unwrap();
+        for op in [&good1, &good2, &bad] {
+            store.put_op(op).unwrap();
+        }
+        let (dag, rejected) = load_dag(&store, fix.vault_id, &fix.registry).unwrap();
+        assert!(dag.has(&good1_hash) && dag.has(&good2_hash), "healthy ops load");
+        assert_eq!(rejected, vec![bad_hash], "the corrupt op is reported");
+        assert_eq!(
+            store.count_ops(&fix.vault_id).unwrap(),
+            3,
+            "nothing is deleted from disk"
+        );
+    }
+
+    #[test]
+    fn store_verified_op_verifies_before_storing() {
+        // S2-C.2: an op that fails verification is never stored and never
+        // enters the DAG; a valid op is stored and added.
+        let fix = OpFixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        let mut dag = Dag::new(fix.vault_id);
+        let stranger = SigningKeyPair::from_seed([9u8; 32]);
+        let bad = fix.op(1, vec![], &stranger);
+        assert_eq!(
+            store_verified_op(&mut store, &mut dag, &fix.registry, &bad).unwrap_err(),
+            ApiError::OpRejected
+        );
+        assert_eq!(store.count_ops(&fix.vault_id).unwrap(), 0, "not stored");
+        assert!(dag.is_empty(), "not added to the DAG");
+        let good = fix.op(1, vec![], &fix.device_key);
+        let good_hash = good.hash().unwrap();
+        store_verified_op(&mut store, &mut dag, &fix.registry, &good).unwrap();
+        assert_eq!(store.count_ops(&fix.vault_id).unwrap(), 1);
+        assert!(dag.has(&good_hash));
     }
 
     #[test]
