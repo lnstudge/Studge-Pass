@@ -902,8 +902,10 @@ and nothing else:
 - media type, JSON/CBOR well-formedness, exact field sets, id lengths, enum
   values, array bounds, integer ranges;
 - `parents` ≤ 16, sorted, no duplicates; `lamport` ≥ 1 and ≤ 2^63−1;
-- `created_at` parseable RFC 3339, within ±24 h of server time (clients apply the
-  stricter ±5 min rule where it matters, §6.11);
+- `created_at` parseable RFC 3339, **not more than 24 h in the future** of
+  server time. The past limit was removed (2026-12-24, sync S1) so existing
+  vaults and long-offline devices can upload old ops; clients apply the
+  stricter ±5 min rule where it matters, §6.11;
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.

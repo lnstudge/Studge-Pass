@@ -345,8 +345,10 @@ A device may revoke itself ("sign out everywhere else").
 **Request** `application/cbor`: a CBOR array of at most 100 stored-op byte strings.
 
 Each op is validated: canonical CBOR, exact field set, `parents ≤ 16`, parents sorted
-and unique, `lamport ≥ 1`, `created_at` within ±24 h of server time (SPEC §7.6).
-Op bytes are stored exactly as received; the relay does not re-encode them.
+and unique, `lamport ≥ 1`, `created_at` not more than 24 h in the future of server
+time (SPEC §7.6; the past limit was removed on 2026-12-24 so long-offline devices
+can upload old ops). Op bytes are stored exactly as received; the relay does not
+re-encode them.
 
 **Idempotency:** re-sending the same bytes for an existing `(vault_id, op_id)` is
 silently accepted. Re-sending different bytes under the same `op_id` is `409`.

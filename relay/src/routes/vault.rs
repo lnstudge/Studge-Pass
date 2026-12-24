@@ -249,7 +249,9 @@ pub async fn get_head(
         .ok_or(ApiError::NotFound)?;
     match (vault.head, vault.head_hash) {
         (Some(head), Some(head_hash)) => Ok(Json(json!({
-            "head": b64_decode_strict(&hex(&head))?,
+            // Agreed encoding (S1): the head travels as base64 text in the
+            // JSON string, which is what HttpRelayTransport expects.
+            "head": studge_core::codec::base64_encode(&head),
             "head_hash": hex(&head_hash),
         }))),
         _ => Err(ApiError::NotFound),
@@ -386,9 +388,4 @@ fn hex_to_bytes(value: &str) -> Result<Vec<u8>, ApiError> {
                 .map_err(|_| ApiError::InvalidRequest)
         })
         .collect()
-}
-
-/// The head travels as CBOR bytes in a JSON string (base64) for readability.
-fn b64_decode_strict(hex_text: &str) -> ApiResult<Vec<u8>> {
-    hex_to_bytes(hex_text)
 }
