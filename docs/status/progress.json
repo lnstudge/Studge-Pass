@@ -3,15 +3,15 @@
   "beta": 67,
   "full": 52,
   "areas": [
-    { "name": "Encryption and vault", "state": "built", "note": "Built, hardening in progress" },
-    { "name": "Import and password health", "state": "built", "note": "Built" },
-    { "name": "Sharing and recovery", "state": "built", "note": "Built, hardening in progress" },
-    { "name": "Desktop app", "state": "active", "note": "Working, new design in progress" },
-    { "name": "Browser extension", "state": "active", "note": "Working, new design in progress" },
-    { "name": "Android app", "state": "active", "note": "Main features built, testing autofill" },
-    { "name": "Sync between devices", "state": "active", "note": "Step 1 of 9 done" },
-    { "name": "New-device sign-in", "state": "designed", "note": "Designed" },
-    { "name": "More sign-in and backup options", "state": "designed", "note": "Designed" },
-    { "name": "iPhone app", "state": "todo", "note": "Not started" }
+    { "name": "Encryption and vault", "icon": "shield", "state": "built", "note": "Built, hardening in progress" },
+    { "name": "Import and password health", "icon": "import", "state": "built", "note": "Done" },
+    { "name": "Sharing and recovery", "icon": "share", "state": "built", "note": "Built, hardening in progress" },
+    { "name": "Desktop app", "icon": "monitor", "state": "active", "note": "Working, new design in progress" },
+    { "name": "Browser extension", "icon": "puzzle", "state": "active", "note": "Working, new design in progress" },
+    { "name": "Android app", "icon": "phone", "state": "active", "note": "Main features built, testing autofill" },
+    { "name": "Sync between devices", "icon": "sync", "state": "active", "note": "Step 1 of 9 done" },
+    { "name": "New-device sign-in", "icon": "device", "state": "designed", "note": "Designed" },
+    { "name": "More sign-in and backup", "icon": "key", "state": "designed", "note": "Designed" },
+    { "name": "iPhone app", "icon": "apple", "state": "todo", "note": "Not started" }
   ]
 }

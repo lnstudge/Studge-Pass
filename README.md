@@ -23,14 +23,14 @@ forever: no paid tiers, no subscriptions, no feature counts.
 | Area | Status |
 | --- | --- |
 | Encryption and vault | Built, hardening in progress |
-| Import and password health | Built |
+| Import and password health | Done |
 | Sharing and recovery | Built, hardening in progress |
 | Desktop app | Working, new design in progress |
 | Browser extension | Working, new design in progress |
 | Android app | Main features built, testing autofill |
 | Sync between devices | Step 1 of 9 done |
 | New-device sign-in | Designed |
-| More sign-in and backup options | Designed |
+| More sign-in and backup | Designed |
 | iPhone app | Not started |
 
 </details>
