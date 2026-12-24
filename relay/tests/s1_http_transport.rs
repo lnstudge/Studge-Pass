@@ -2146,12 +2146,15 @@ impl Transport for WithholdOpTransport {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_refetch_is_bounded_when_relay_withholds_an_op() {
-    // A.1 + A.3: a vault larger than one pull (≈10 MB > 8 MiB per pull) and
-    // a relay that serves the real head but withholds the tip op. The engine
-    // must give up with HeadReferencesUnknownOp after its ONE full re-fetch,
-    // not re-fetch until the round cap (≈8 GB of traffic). The truncated
-    // re-fetch ends on the same op as the old cursor — that is progress
-    // (A.3), not a no-progress error.
+    // A.1 + A.3: a vault that genuinely spans several pull calls and a relay
+    // that serves the real head but withholds the tip op. One pull call
+    // returns at most ~500 of these ops (100-op pages, and the client's
+    // 8 MiB cap is only checked between pages), so 700 ops need two pull
+    // calls: round 1 truncates at op 500, round 2 completes and hits the
+    // withheld tip. The engine must give up with HeadReferencesUnknownOp
+    // after its ONE full re-fetch, not re-fetch until the round cap
+    // (≈8 GB of traffic). The truncated re-fetch ends on the same op as the
+    // old cursor — that is progress (A.3), not a no-progress error.
     let relay = Relay::start().await;
     let fix = Fixture::new(&relay).await;
     let token = fix.account.login(&relay).await;
@@ -2161,7 +2164,7 @@ async fn full_refetch_is_bounded_when_relay_withholds_an_op() {
         id: fix.dev_a_id,
         key: &fix.dev_a_key,
     };
-    let ops = make_sized_chain(&dev_a, 500, 19 * 1024, &now());
+    let ops = make_sized_chain(&dev_a, 700, 19 * 1024, &now());
     let tip = ops.last().expect("tip").hash().expect("hash");
 
     let mut state_a = VaultSyncState::new(fix.vault_id);
@@ -2717,6 +2720,201 @@ async fn late_low_lamport_ops_large_vault_converge_with_one_refetch() {
     let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
     assert_eq!(set_a, set_b, "identical history on both devices");
     assert_eq!(set_a.len(), 502, "400 + 100 + 2 ops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_low_lamport_op_with_push_during_pull_converges_with_one_refetch() {
+    // A.2 combined scenario: a LARGE vault (700 sized ops, genuinely
+    // spanning several pull calls), a late low-lamport op from an offline
+    // device, AND that device pushing while A is mid-pull. The raced pull
+    // reads the head after B's push, so it names B's late tip; the re-pull
+    // from the same cursor still misses the late ops (they sort before the
+    // cursor), so exactly ONE full re-fetch must recover them and both
+    // devices must converge on identical history.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+
+    // A creates 400 sized ops (≈8 MB), syncs twice (cursor at the tip).
+    let ops400 = make_sized_chain(&dev_a, 400, 19 * 1024, &now());
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops400 {
+        state_a.enqueue(op);
+    }
+    for _ in 0..2 {
+        let transport = fix.transport(&relay, token_a.clone()).await;
+        let (new_state_a, result) = run_sync(
+            SyncEngine::new(fix.registry.clone()),
+            state_a,
+            transport,
+            SigningKeyPair::from_seed(DEV_A_SEED),
+            fix.dev_a_id,
+            fix.vault_id,
+        )
+        .await;
+        state_a = new_state_a;
+        result.expect("sync A 400");
+    }
+    // B pulls everything (cursor at 400).
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B 400");
+    let b_tip = state_b.dag().heads()[0];
+
+    // A advances to 700 with more sized ops and moves its cursor there.
+    let payload = vec![0x42u8; 19 * 1024];
+    let mut parents = vec![b_tip];
+    for lamport in 401u64..701 {
+        let item_id: [u8; 16] = random::array().expect("item_id");
+        let envelope = Op::seal_payload(
+            dev_a.vk,
+            &dev_a.vault_id,
+            &item_id,
+            OpKind::Create,
+            &payload,
+        )
+        .expect("seal");
+        let op = Op::new(
+            dev_a.vault_id,
+            random::array().expect("op_id"),
+            parents.clone(),
+            lamport,
+            dev_a.id,
+            now(),
+            OpKind::Create,
+            Some(item_id),
+            envelope,
+        )
+        .expect("op")
+        .sign(dev_a.key)
+        .expect("sign");
+        parents = vec![op.hash().expect("hash")];
+        state_a.enqueue(op);
+    }
+    for _ in 0..2 {
+        let transport = fix.transport(&relay, token_a.clone()).await;
+        let (new_state_a, result) = run_sync(
+            SyncEngine::new(fix.registry.clone()),
+            state_a,
+            transport,
+            SigningKeyPair::from_seed(DEV_A_SEED),
+            fix.dev_a_id,
+            fix.vault_id,
+        )
+        .await;
+        state_a = new_state_a;
+        result.expect("sync A 700");
+    }
+    assert_eq!(state_a.dag().lamport_max(), 700);
+
+    // B (offline until now) creates late ops at lamport 401/402 — they sort
+    // before A's cursor at lamport 700.
+    let late1 = make_op(
+        &dev_b,
+        vec![b_tip],
+        401,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late1_hash = late1.hash().expect("hash");
+    let late2 = make_op(
+        &dev_b,
+        vec![late1_hash],
+        402,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late2_hash = late2.hash().expect("hash");
+    state_b.enqueue(late1);
+    state_b.enqueue(late2);
+
+    // B's sync machinery, run once inside A's first pull: B pulls A's ops,
+    // pushes the late ops and publishes a head naming both tips.
+    let b_registry = fix.registry.clone();
+    let b_vault = fix.vault_id;
+    let b_dev = fix.dev_b_id;
+    let b_transport = fix.transport(&relay, token_b).await;
+    let other_sync = move || {
+        let mut state_b = state_b;
+        let mut transport = b_transport;
+        let engine = SyncEngine::new(b_registry);
+        let key = SigningKeyPair::from_seed(DEV_B_SEED);
+        engine
+            .sync(b_vault, &mut state_b, &mut transport, &key, b_dev, now())
+            .expect("B mid-pull sync");
+    };
+
+    // A syncs through the race wrapper.
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = fix.transport(&relay, token_a).await;
+    let racing = RacePushTransport {
+        inner,
+        other: Some(Box::new(other_sync)),
+        pulls: pulls.clone(),
+        cursors: cursors.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut racing = racing;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut racing, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    result.expect("A recovers the late ops through the race");
+
+    assert!(
+        state_a.dag().has(&late1_hash),
+        "A missed the lamport-401 op"
+    );
+    assert!(
+        state_a.dag().has(&late2_hash),
+        "A missed the lamport-402 op"
+    );
+    let cursors = cursors.lock().expect("lock");
+    let none_pulls = cursors.iter().filter(|c| c.is_none()).count();
+    assert_eq!(
+        none_pulls, 1,
+        "exactly one full re-fetch may happen in the whole sync: {cursors:?}"
+    );
+    assert!(cursors.len() <= 8, "bounded pulls: {cursors:?}");
+    let heads_a = state_a.dag().heads();
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    assert_eq!(set_a.len(), 702, "700 + 2 late ops");
 }
 
 /// Rewrites every cursored pull to a bogus cursor (the relay does not know
