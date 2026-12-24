@@ -165,7 +165,11 @@ impl Transport for FolderTransport {
             None
         };
 
-        Ok(VaultOps { ops, head })
+        Ok(VaultOps {
+            ops,
+            head,
+            more: false,
+        })
     }
 
     fn put_head(

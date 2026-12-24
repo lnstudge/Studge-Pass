@@ -164,8 +164,16 @@ pub async fn push_ops(
     .into_response())
 }
 
-/// `GET /v1/vaults/:vault_id/ops?since=<hash>&limit=<n>` — CBOR array plus a
-/// `next_cursor` header when more follow.
+/// `GET /v1/vaults/:vault_id/ops?since=<hash>&limit=<n>` — CBOR map
+/// `{"ops": [...]}` plus a `next-cursor` header whenever more rows remain.
+///
+/// Pages are bounded by op count AND by encoded bytes
+/// (`config.max_fetch_page_bytes`), so a page of near-maximum-size ops
+/// still fits under a client's response cap. A page always carries at
+/// least one op — even one that alone exceeds the byte budget — otherwise
+/// a large op could never be pulled. `next-cursor` is the hash of the last
+/// op on the page and is sent whenever rows remain after it, not only when
+/// the page is full.
 pub async fn fetch_ops(
     State(state): State<RelayState>,
     session: Session,
@@ -199,16 +207,35 @@ pub async fn fetch_ops(
             Some(position)
         }
     };
+    // Fetch one extra row to know whether more remain after this page.
     let rows = state
         .store()
-        .ops_after(&effective_account, &vault_id, cursor, limit)
+        .ops_after(&effective_account, &vault_id, cursor, limit + 1)
         .await?;
+    // Contiguous prefix that fits the count and byte budgets; the first row
+    // is always included even when it alone exceeds the byte budget.
+    let budget = state.config().max_fetch_page_bytes;
+    let mut page_bytes = 0usize;
+    let mut included = 0usize;
+    for row in &rows {
+        if included as i64 >= limit {
+            break;
+        }
+        let row_bytes = row.body.len() + 16; // CBOR byte-string header slack
+        if included > 0 && page_bytes + row_bytes > budget {
+            break;
+        }
+        page_bytes += row_bytes;
+        included += 1;
+    }
+    let page = &rows[..included];
     let mut body = Vec::new();
-    // A CBOR array of the stored op bytes, exactly as they arrived.
+    // A CBOR map with exactly one key, "ops", whose value is an array of the
+    // stored op bytes, exactly as they arrived.
     use ciborium::value::Value;
     use studge_core::cbor::{bytes as cbor_bytes, text as cbor_text};
     use studge_core::crypto::aad::{canonical_bytes, canonical_map};
-    let items: Vec<Value> = rows.iter().map(|row| cbor_bytes(&row.body)).collect();
+    let items: Vec<Value> = page.iter().map(|row| cbor_bytes(&row.body)).collect();
     let array = Value::Array(items);
     body.extend_from_slice(&canonical_bytes(&canonical_map(vec![("ops", array)]))?);
     let _ = cbor_text;
@@ -220,8 +247,11 @@ pub async fn fetch_ops(
             .parse()
             .map_err(|_| ApiError::Unavailable)?,
     );
-    if rows.len() == usize::try_from(limit).unwrap_or(0) {
-        if let Some(last) = rows.last() {
+    // next-cursor whenever rows remain after this page — not only when the
+    // page is full — so a client never mistakes a byte-bounded page for the
+    // end of the list.
+    if included < rows.len() {
+        if let Some(last) = page.last() {
             response.headers_mut().insert(
                 "next-cursor",
                 hex(&last.op_hash)
@@ -249,7 +279,9 @@ pub async fn get_head(
         .ok_or(ApiError::NotFound)?;
     match (vault.head, vault.head_hash) {
         (Some(head), Some(head_hash)) => Ok(Json(json!({
-            "head": b64_decode_strict(&hex(&head))?,
+            // Agreed encoding (S1): the head travels as base64 text in the
+            // JSON string, which is what HttpRelayTransport expects.
+            "head": studge_core::codec::base64_encode(&head),
             "head_hash": hex(&head_hash),
         }))),
         _ => Err(ApiError::NotFound),
@@ -386,9 +418,4 @@ fn hex_to_bytes(value: &str) -> Result<Vec<u8>, ApiError> {
                 .map_err(|_| ApiError::InvalidRequest)
         })
         .collect()
-}
-
-/// The head travels as CBOR bytes in a JSON string (base64) for readability.
-fn b64_decode_strict(hex_text: &str) -> ApiResult<Vec<u8>> {
-    hex_to_bytes(hex_text)
 }

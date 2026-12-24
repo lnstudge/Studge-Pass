@@ -181,8 +181,9 @@ mod tests {
                 .expect_err("revoked"),
             CoreError::Crypto(crate::crypto::CryptoError::Revoked)
         );
-        // Before the cut-off the old signature still verifies, which is the
-        // documented ±5 min residual (R-0107).
+        // Before the cut-off the old signature still verifies — backdating is
+        // unbounded (R-0107, corrected 2026-12-24); see
+        // dag::tests::a_backdated_op_from_a_revoked_device_still_verifies.
         assert!(registry
             .key_at(&DEVICE, &at("2026-11-05T10:59:59Z"))
             .is_ok());

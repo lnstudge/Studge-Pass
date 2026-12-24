@@ -5011,6 +5011,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "studge-core",
+ "studge-sync-transports",
  "tempfile",
  "tokio",
  "toml 1.2.0+spec-1.1.0",
@@ -5030,6 +5031,7 @@ dependencies = [
  "serde_json",
  "studge-core",
  "tempfile",
+ "url",
  "zeroize",
 ]
 
