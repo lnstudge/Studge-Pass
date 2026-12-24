@@ -134,6 +134,12 @@ writeFileSync(join(root, "src/generated/tokens.ts"), tsOut);
 
 const argb = (hex) => {
   const h = String(hex).replace("#", "");
+  // 8-digit hex carries alpha as the LAST byte (CSS #RRGGBBAA); Compose
+  // Color(Long) is 0xAARRGGBB, so the alpha byte moves to the front.
+  // 6-digit hex is opaque (0xFF alpha).
+  if (h.length === 8) {
+    return `0x${(h.slice(6, 8) + h.slice(0, 6)).toUpperCase()}`;
+  }
   return `0xFF${h.slice(0, 6).toUpperCase()}`;
 };
 const camel = (path) =>
