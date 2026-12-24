@@ -60,6 +60,10 @@ pub trait LocalStore {
     /// The account record, if present.
     fn get_bundle(&self, account_id: &[u8; 16]) -> CoreResult<Option<AccountBundle>>;
 
+    /// Every account id with a stored record (used e.g. to sweep legacy
+    /// keyring entries for all local accounts, not only the unlocked one).
+    fn list_account_ids(&self) -> CoreResult<Vec<[u8; 16]>>;
+
     /// Stores a wrapped vault key.
     fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()>;
 

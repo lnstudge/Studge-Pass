@@ -21,6 +21,34 @@ use zeroize::Zeroizing;
 #[cfg(not(feature = "test-keystore"))]
 const SERVICE: &str = "studge-pass-desktop";
 
+/// Selects the platform credential store as keyring-core's default, exactly
+/// like the CLI does. Without this every `Entry::new` fails with
+/// `NoDefaultStore`, so the real (non-test) app could never read or write the
+/// OS keyring at all. Called before every real store operation; setting the
+/// same store twice is harmless.
+#[cfg(not(feature = "test-keystore"))]
+fn ensure_store() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_native_keyring_store::Store;
+        let store = Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use apple_native_keyring_store::keychain;
+        let store = keychain::Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use linux_keyutils_keyring_store::Store;
+        let store = Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "test-keystore")]
 fn keystore_path() -> PathBuf {
     let home = std::env::var("STUDGE_HOME").unwrap_or_else(|_| ".".to_string());
@@ -58,6 +86,7 @@ fn store_get(key: &str) -> Result<Option<String>, String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_set(key: &str, value: &str) -> Result<(), String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     entry.set_password(value).map_err(|e: Error| e.to_string())
@@ -65,6 +94,7 @@ fn store_set(key: &str, value: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_get(key: &str) -> Result<Option<String>, String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     match entry.get_password() {
@@ -102,6 +132,7 @@ fn store_delete(key: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "test-keystore"))]
 fn store_delete(key: &str) -> Result<(), String> {
+    ensure_store()?;
     use keyring_core::{Entry, Error};
     let entry = Entry::new(SERVICE, key).map_err(|e: Error| e.to_string())?;
     match entry.delete_credential() {

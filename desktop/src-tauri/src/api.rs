@@ -172,6 +172,41 @@ fn write_config(home: &Path, cfg: &serde_json::Value) -> Result<(), ApiError> {
     std::fs::write(home.join("config.json"), bytes).map_err(|_| ApiError::Internal)
 }
 
+/// Every local account id (hex) that can be found: the config file plus every
+/// account record in the local store. Best effort — an unreadable source
+/// simply contributes nothing.
+pub fn local_account_ids(home: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    if let Ok(cfg) = read_config(home) {
+        if let Some(a) = cfg.get("account_id").and_then(|v| v.as_str()) {
+            ids.push(a.to_string());
+        }
+    }
+    if let Ok(store) = SqliteStore::open(&home.join("studge.db")) {
+        if let Ok(list) = store.list_account_ids() {
+            ids.extend(list.iter().map(|id| hex(id)));
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Removes legacy `pw:<account_id>` keyring entries for **every** local
+/// account that can be found, not only the one being unlocked. Best effort: a
+/// failure (keyring locked, entry already gone) never blocks startup or
+/// unlock, is logged without any secret or account id, and is retried on the
+/// next start. `sk:` and `dev:` entries are never touched.
+pub fn cleanup_legacy_password_entries(home: &Path) {
+    for id in local_account_ids(home) {
+        if keystore::delete_stored_password(&id).is_err() {
+            eprintln!(
+                "studge-desktop: legacy keyring password cleanup failed for one local account; will retry on next start"
+            );
+        }
+    }
+}
+
 /// `init`: create account + first device + default vault, persist bundle and
 /// vault key in the local SQLite store, Secret Key + password in the OS
 /// keyring. Returns the one-time Secret Key and recovery kit.
@@ -266,10 +301,11 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
         .try_into()
         .map_err(|_| ApiError::Internal)?;
 
-    // Hygiene on every start: remove any master password an older version
-    // stored in the OS keyring (pw:<account_id>). Current versions never
-    // write it and nothing reads it back. sk:/dev: entries are untouched.
-    keystore::delete_stored_password(&account_id_hex).map_err(|_| ApiError::Internal)?;
+    // Hygiene: sweep legacy pw: keyring entries for every local account that
+    // can be found (not only this one). Best effort — a failure never blocks
+    // unlock, is logged without secrets or account ids, and is retried on the
+    // next start. sk:/dev: entries are untouched.
+    cleanup_legacy_password_entries(&state.home);
 
     let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
     let bundle = store
