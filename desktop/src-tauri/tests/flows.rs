@@ -171,3 +171,182 @@ fn devices_settings_and_totp() {
         .iter()
         .any(|f| f.name == "password" && f.secret));
 }
+
+/// Reads the test-keystore JSON map ($STUDGE_HOME/test-keystore.json).
+fn read_test_keystore(home: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+    let data = std::fs::read(home.join("test-keystore.json")).expect("test keystore exists");
+    serde_json::from_slice(&data).expect("keystore json")
+}
+
+#[test]
+fn init_never_stores_the_master_password() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    api::init(&state, &test_password()).expect("init");
+
+    let map = read_test_keystore(&dir.path().join("home"));
+    assert!(
+        map.keys().any(|k| k.starts_with("sk:")),
+        "Secret Key entry must still be stored"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("dev:")),
+        "device seed entry must still be stored"
+    );
+    assert!(
+        !map.keys().any(|k| k.starts_with("pw:")),
+        "the master password must never be written to the key store"
+    );
+}
+
+#[test]
+fn unlock_deletes_a_legacy_stored_master_password() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    let info = api::init(&state, &test_password()).expect("init");
+    let home = dir.path().join("home");
+
+    // Simulate the entry an older version wrote (the master password itself).
+    let mut map = read_test_keystore(&home);
+    map.insert(
+        format!("pw:{}", info.account_id),
+        serde_json::Value::String(test_password()),
+    );
+    std::fs::write(
+        home.join("test-keystore.json"),
+        serde_json::to_vec(&map).expect("keystore json"),
+    )
+    .expect("seed legacy entry");
+
+    // The next start (unlock) must remove the legacy entry and keep sk:/dev:.
+    api::unlock(&state, &test_password()).expect("unlock");
+    let map = read_test_keystore(&home);
+    assert!(
+        !map.keys().any(|k| k.starts_with("pw:")),
+        "a legacy master password entry must be deleted on the next start"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("sk:")),
+        "Secret Key entry untouched"
+    );
+    assert!(
+        map.keys().any(|k| k.starts_with("dev:")),
+        "device seed entry untouched"
+    );
+}
+
+#[test]
+fn cleanup_covers_accounts_found_only_in_the_store() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    let info = api::init(&state, &test_password()).expect("init");
+    let home = dir.path().join("home");
+
+    let mut map = read_test_keystore(&home);
+    map.insert(
+        format!("pw:{}", info.account_id),
+        serde_json::Value::String(test_password()),
+    );
+    std::fs::write(
+        home.join("test-keystore.json"),
+        serde_json::to_vec(&map).expect("keystore json"),
+    )
+    .expect("seed legacy entry");
+
+    // Point the config at a different account so the real one is findable
+    // ONLY through the store's account records, not the config file.
+    let other = "b".repeat(32);
+    std::fs::write(
+        home.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({ "account_id": other })).expect("config json"),
+    )
+    .expect("rewrite config");
+
+    api::cleanup_legacy_password_entries(&home);
+    let map = read_test_keystore(&home);
+    assert!(
+        !map.keys().any(|k| k.starts_with("pw:")),
+        "the sweep must delete pw: entries for accounts found only in the store"
+    );
+    assert!(map.keys().any(|k| k.starts_with("sk:")), "sk: untouched");
+    assert!(map.keys().any(|k| k.starts_with("dev:")), "dev: untouched");
+}
+
+#[test]
+fn cleanup_leaves_entries_for_accounts_that_cannot_be_found() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    let info = api::init(&state, &test_password()).expect("init");
+    let home = dir.path().join("home");
+
+    // A pw: entry for an id that is neither in the config nor in the store is
+    // not a local account we can find, so the sweep must not touch it; the
+    // findable account's entry must still be removed.
+    let mut map = read_test_keystore(&home);
+    map.insert(
+        format!("pw:{}", info.account_id),
+        serde_json::Value::String(test_password()),
+    );
+    map.insert(
+        format!("pw:{}", "c".repeat(32)),
+        serde_json::Value::String(test_password()),
+    );
+    std::fs::write(
+        home.join("test-keystore.json"),
+        serde_json::to_vec(&map).expect("keystore json"),
+    )
+    .expect("seed legacy entries");
+
+    api::cleanup_legacy_password_entries(&home);
+    let map = read_test_keystore(&home);
+    assert!(
+        !map.contains_key(&format!("pw:{}", info.account_id)),
+        "the findable account's legacy entry must be removed"
+    );
+    assert!(
+        map.contains_key(&format!("pw:{}", "c".repeat(32))),
+        "entries for accounts that cannot be found must be left alone"
+    );
+}
+
+#[test]
+fn cleanup_is_best_effort_and_unlock_still_works() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let (dir, state) = fresh_state();
+    let info = api::init(&state, &test_password()).expect("init");
+    let home = dir.path().join("home");
+
+    let mut map = read_test_keystore(&home);
+    map.insert(
+        format!("pw:{}", info.account_id),
+        serde_json::Value::String(test_password()),
+    );
+    let ks_path = home.join("test-keystore.json");
+    std::fs::write(&ks_path, serde_json::to_vec(&map).expect("keystore json"))
+        .expect("seed legacy entry");
+
+    // Make the keystore read-only so every deletion fails (the real-world
+    // equivalent of a locked keyring). Unlock must still succeed; the log
+    // line carries no secret and no account id.
+    let mut perms = std::fs::metadata(&ks_path).expect("metadata").permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ks_path, perms).expect("set read-only");
+
+    api::unlock(&state, &test_password()).expect("unlock must work even when deletion fails");
+
+    // Retry on the next start once the keystore is writable again.
+    // Windows has no mode bits, so restoring writability requires
+    // set_readonly(false); the lint fires on Unix-mode semantics only.
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = std::fs::metadata(&ks_path).expect("metadata").permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&ks_path, perms).expect("restore writable");
+    }
+    api::cleanup_legacy_password_entries(&home);
+    let map = read_test_keystore(&home);
+    assert!(
+        !map.contains_key(&format!("pw:{}", info.account_id)),
+        "the retry on the next start must remove the legacy entry"
+    );
+}
