@@ -2105,3 +2105,899 @@ async fn late_low_lamport_ops_are_not_missed() {
         "both devices pinned the same head"
     );
 }
+
+// ── S2 review step A (2026-12-24): bounded re-fetches, push-during-pull,
+// no-progress vs the cursor used, unknown cursor, exact chunked bound ──────
+
+/// Delegates to the real transport but removes one chosen op (by hash) from
+/// every pull, leaving the head untouched — a relay that serves a head
+/// naming an op it withholds.
+struct WithholdOpTransport {
+    inner: HttpRelayTransport,
+    withheld: [u8; 32],
+    pulls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Transport for WithholdOpTransport {
+    fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+        self.inner.push(vault_id, ops)
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut remote = self.inner.pull(vault_id, cursor)?;
+        remote
+            .ops
+            .retain(|op| op.hash().map(|h| h != self.withheld).unwrap_or(true));
+        Ok(remote)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_refetch_is_bounded_when_relay_withholds_an_op() {
+    // A.1 + A.3: a vault larger than one pull (≈10 MB > 8 MiB per pull) and
+    // a relay that serves the real head but withholds the tip op. The engine
+    // must give up with HeadReferencesUnknownOp after its ONE full re-fetch,
+    // not re-fetch until the round cap (≈8 GB of traffic). The truncated
+    // re-fetch ends on the same op as the old cursor — that is progress
+    // (A.3), not a no-progress error.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_sized_chain(&dev_a, 500, 19 * 1024, &now());
+    let tip = ops.last().expect("tip").hash().expect("hash");
+
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops {
+        state_a.enqueue(op);
+    }
+    let transport = fix.transport(&relay, token).await;
+    let (_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    result.expect("initial sync");
+
+    // A fresh device pulls through the withholding wrapper.
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inner = fix
+        .transport(
+            &relay,
+            fix.account
+                .login_as_device(&relay, &fix.dev_b_id)
+                .await
+                .expect("login B"),
+        )
+        .await;
+    let withholding = WithholdOpTransport {
+        inner,
+        withheld: tip,
+        pulls: pulls.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_b_id = fix.dev_b_id;
+    let state_b = VaultSyncState::new(vault_id);
+    let (_state_b, result) = tokio::task::spawn_blocking(move || {
+        let mut withholding = withholding;
+        let mut state_b = state_b;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_B_SEED);
+        let result = engine.sync(
+            vault_id,
+            &mut state_b,
+            &mut withholding,
+            &key,
+            dev_b_id,
+            now(),
+        );
+        (state_b, result)
+    })
+    .await
+    .expect("join");
+    match result {
+        Err(SyncError::HeadReferencesUnknownOp) => {}
+        other => panic!("expected HeadReferencesUnknownOp, got {other:?}"),
+    }
+    let pulls = pulls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        pulls <= 20,
+        "the re-fetch must be bounded, got {pulls} pull calls (round-cap loop)"
+    );
+}
+
+/// Simulates a push landing between the ops request and the head request of
+/// one pull: the first pull's ops are returned with the head read AFTER the
+/// other device's real push+head-publish. Later pulls delegate unchanged.
+struct RacePushTransport {
+    inner: HttpRelayTransport,
+    /// The other device's whole sync machinery, run once mid-pull.
+    other: Option<Box<dyn FnOnce() + Send>>,
+    pulls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cursors: std::sync::Arc<std::sync::Mutex<Vec<Option<[u8; 32]>>>>,
+}
+
+impl Transport for RacePushTransport {
+    fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+        self.inner.push(vault_id, ops)
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        self.pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cursors.lock().expect("lock").push(cursor);
+        let first = self.inner.pull(vault_id, cursor)?;
+        if let Some(other_sync) = self.other.take() {
+            // The other device pushes and publishes a head between our ops
+            // read and our head read.
+            other_sync();
+            let second = self.inner.pull(vault_id, cursor)?;
+            return Ok(studge_core::sync::transport::VaultOps {
+                ops: first.ops,
+                head: second.head,
+                more: first.more && second.more,
+            });
+        }
+        Ok(first)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_during_pull_repulls_same_cursor_before_full_refetch() {
+    // A.2: B's push lands between A's ops request and A's head request, so
+    // A's first pull returns ops without B's op but a head naming it. The
+    // engine must re-pull once from the SAME cursor (which now sees the op)
+    // and must NOT do a full re-fetch.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+
+    // Both devices share op1.
+    let op1 = make_op(&dev_a, vec![], 1, &now(), random::array().expect("item"));
+    let op1_hash = op1.hash().expect("hash");
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(op1);
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A op1");
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B op1");
+
+    // A pulls op1 back so its cursor is a real op hash. Without this A's
+    // cursor would be None and the raced pull would be a full fetch, not the
+    // cursored pull this test is about.
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("A advances its cursor");
+    assert!(state_a.last_pull_cursor().is_some(), "A must hold a cursor");
+
+    // B creates op2 (child of op1) but has not synced it yet.
+    let op2 = make_op(
+        &dev_b,
+        vec![op1_hash],
+        2,
+        &now(),
+        random::array().expect("item"),
+    );
+    let op2_hash = op2.hash().expect("hash");
+    state_b.enqueue(op2);
+
+    // B's sync machinery, to be run once inside A's pull.
+    let b_registry = fix.registry.clone();
+    let b_vault = fix.vault_id;
+    let b_dev = fix.dev_b_id;
+    let b_transport = fix.transport(&relay, token_b).await;
+    let other_sync = move || {
+        let mut state_b = state_b;
+        let mut transport = b_transport;
+        let engine = SyncEngine::new(b_registry);
+        let key = SigningKeyPair::from_seed(DEV_B_SEED);
+        engine
+            .sync(b_vault, &mut state_b, &mut transport, &key, b_dev, now())
+            .expect("B mid-pull sync");
+    };
+
+    // A syncs through the race wrapper.
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = fix.transport(&relay, token_a).await;
+    let racing = RacePushTransport {
+        inner,
+        other: Some(Box::new(other_sync)),
+        pulls: pulls.clone(),
+        cursors: cursors.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut racing = racing;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut racing, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    result.expect("A syncs through the race");
+
+    assert!(state_a.dag().has(&op2_hash), "A must end with B's op");
+    assert_eq!(
+        pulls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one raced pull plus one re-pull from the same cursor"
+    );
+    let cursors = cursors.lock().expect("lock");
+    assert!(
+        cursors.iter().all(|c| c.is_some()),
+        "no full re-fetch (cursor=None) may happen: {cursors:?}"
+    );
+    assert_eq!(cursors[0], cursors[1], "the re-pull uses the same cursor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_during_pull_with_no_cursor_retries_once_within_budget() {
+    // A.2 with no cursor: a FRESH device state (empty DAG, no cursor, no
+    // pin — like a reinstall or a restored backup) pulls while another
+    // device pushes between the ops read and the head read. "Pull once more
+    // from the current cursor" is a full fetch here, so it must spend the
+    // single A.1 budget: exactly one retry, then success — not an error and
+    // not an unbounded re-fetch loop.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+
+    // Both devices share op1.
+    let op1 = make_op(&dev_a, vec![], 1, &now(), random::array().expect("item"));
+    let op1_hash = op1.hash().expect("hash");
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(op1);
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let (_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    result.expect("sync A op1");
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B op1");
+
+    // B creates op2 (child of op1) but has not synced it yet.
+    let op2 = make_op(
+        &dev_b,
+        vec![op1_hash],
+        2,
+        &now(),
+        random::array().expect("item"),
+    );
+    let op2_hash = op2.hash().expect("hash");
+    state_b.enqueue(op2);
+
+    // B's sync machinery, to be run once inside the fresh device's pull.
+    let b_registry = fix.registry.clone();
+    let b_vault = fix.vault_id;
+    let b_dev = fix.dev_b_id;
+    let b_transport = fix.transport(&relay, token_b).await;
+    let other_sync = move || {
+        let mut state_b = state_b;
+        let mut transport = b_transport;
+        let engine = SyncEngine::new(b_registry);
+        let key = SigningKeyPair::from_seed(DEV_B_SEED);
+        engine
+            .sync(b_vault, &mut state_b, &mut transport, &key, b_dev, now())
+            .expect("B mid-pull sync");
+    };
+
+    // A fresh state for device A: no DAG, no cursor, no pin.
+    let fresh = VaultSyncState::new(fix.vault_id);
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = fix.transport(&relay, token_a).await;
+    let racing = RacePushTransport {
+        inner,
+        other: Some(Box::new(other_sync)),
+        pulls: pulls.clone(),
+        cursors: cursors.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state, result) = tokio::task::spawn_blocking(move || {
+        let mut racing = racing;
+        let mut state = fresh;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state, &mut racing, &key, dev_a_id, now());
+        (state, result)
+    })
+    .await
+    .expect("join");
+    result.expect("fresh device syncs through the race");
+    assert!(new_state.dag().has(&op1_hash), "fresh device missed op1");
+    assert!(new_state.dag().has(&op2_hash), "fresh device missed B's op");
+    assert_eq!(
+        pulls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one raced pull plus exactly one budgeted retry"
+    );
+    let cursors = cursors.lock().expect("lock");
+    assert!(
+        cursors.iter().all(|c| c.is_none()),
+        "with no cursor both pulls are full fetches: {cursors:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_low_lamport_ops_large_vault_converge_with_one_refetch() {
+    // A.1/A.2 large-vault coverage: a vault spanning several pulls, B offline
+    // at lamport 400 while A advances to 500, then B pushes lamport-401/402
+    // ops that sort before A's cursor. A's cursored pull misses them; the
+    // engine recovers with exactly ONE full re-fetch and converges.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+
+    // A creates 400 ops (≈8 MB), syncs twice (cursor at the tip).
+    let ops400 = make_sized_chain(&dev_a, 400, 19 * 1024, &now());
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops400 {
+        state_a.enqueue(op);
+    }
+    for _ in 0..2 {
+        let transport = fix.transport(&relay, token_a.clone()).await;
+        let (new_state_a, result) = run_sync(
+            SyncEngine::new(fix.registry.clone()),
+            state_a,
+            transport,
+            SigningKeyPair::from_seed(DEV_A_SEED),
+            fix.dev_a_id,
+            fix.vault_id,
+        )
+        .await;
+        state_a = new_state_a;
+        result.expect("sync A 400");
+    }
+    // B pulls everything (cursor at 400).
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B 400");
+    let b_tip = state_b.dag().heads()[0];
+
+    // A advances to 500 and moves its cursor there.
+    let mut parents = vec![b_tip];
+    for lamport in 401u64..501 {
+        let op = make_op(
+            &dev_a,
+            parents.clone(),
+            lamport,
+            &now(),
+            random::array().expect("item"),
+        );
+        parents = vec![op.hash().expect("hash")];
+        state_a.enqueue(op);
+    }
+    for _ in 0..2 {
+        let transport = fix.transport(&relay, token_a.clone()).await;
+        let (new_state_a, result) = run_sync(
+            SyncEngine::new(fix.registry.clone()),
+            state_a,
+            transport,
+            SigningKeyPair::from_seed(DEV_A_SEED),
+            fix.dev_a_id,
+            fix.vault_id,
+        )
+        .await;
+        state_a = new_state_a;
+        result.expect("sync A 500");
+    }
+    assert_eq!(state_a.dag().lamport_max(), 500);
+
+    // B (still at 400) creates late ops with lamport 401/402 — they sort
+    // before A's cursor at 500.
+    let late1 = make_op(
+        &dev_b,
+        vec![b_tip],
+        401,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late1_hash = late1.hash().expect("hash");
+    let late2 = make_op(
+        &dev_b,
+        vec![late1_hash],
+        402,
+        &now(),
+        random::array().expect("item"),
+    );
+    let late2_hash = late2.hash().expect("hash");
+    state_b.enqueue(late1);
+    state_b.enqueue(late2);
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B late ops");
+
+    // A syncs through a cursor-recording wrapper.
+    let cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner = fix.transport(&relay, token_a).await;
+    let recording = RacePushTransport {
+        inner,
+        other: None,
+        pulls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        cursors: cursors.clone(),
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut recording = recording;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(
+            vault_id,
+            &mut state_a,
+            &mut recording,
+            &key,
+            dev_a_id,
+            now(),
+        );
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    result.expect("A recovers the late ops");
+
+    assert!(
+        state_a.dag().has(&late1_hash),
+        "A missed the lamport-401 op"
+    );
+    assert!(
+        state_a.dag().has(&late2_hash),
+        "A missed the lamport-402 op"
+    );
+    let cursors = cursors.lock().expect("lock");
+    let none_pulls = cursors.iter().filter(|c| c.is_none()).count();
+    assert_eq!(
+        none_pulls, 1,
+        "exactly one full re-fetch may happen in the whole sync: {cursors:?}"
+    );
+    assert!(cursors.len() <= 8, "bounded pulls: {cursors:?}");
+    let heads_a = state_a.dag().heads();
+    let heads_b = state_b.dag().heads();
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+    assert_eq!(set_a.len(), 502, "400 + 100 + 2 ops");
+}
+
+/// Rewrites every cursored pull to a bogus cursor (the relay does not know
+/// it), passes cursor=None through, and counts cursor-less pulls.
+struct BogusCursorTransport {
+    inner: HttpRelayTransport,
+    bogus: [u8; 32],
+    none_pulls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, every pull's head is replaced with this older head.
+    serve_head: Option<VaultHead>,
+    saved_head: Option<VaultHead>,
+}
+
+impl Transport for BogusCursorTransport {
+    fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+        self.inner.push(vault_id, ops)
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        let effective = match cursor {
+            Some(_) => Some(self.bogus),
+            None => {
+                self.none_pulls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        };
+        let mut remote = self.inner.pull(vault_id, effective)?;
+        if self.saved_head.is_none() {
+            self.saved_head = remote.head.clone();
+        }
+        if let Some(h) = &self.serve_head {
+            remote.head = Some(h.clone());
+        }
+        Ok(remote)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_cursor_has_specific_code_and_engine_retries_once() {
+    // A.4a: the relay answers a specific code for an unknown cursor.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_chain(&dev_a, 3, &now());
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops {
+        state_a.enqueue(op);
+    }
+    let transport = fix.transport(&relay, token.clone()).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("initial sync");
+
+    let bogus = [0xEEu8; 32];
+    let resp = relay
+        .client()
+        .get(relay.url(&format!(
+            "/v1/vaults/{}/ops?limit=100&since={}",
+            helpers::hex_id(&fix.vault_id),
+            helpers::hex(&bogus)
+        )))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(
+        body.get("error").and_then(|e| e.as_str()),
+        Some("unknown_cursor"),
+        "specific error code for an unknown cursor: {body}"
+    );
+
+    // A.4b: the engine retries once without a cursor and syncs.
+    let none_pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inner = fix.transport(&relay, token).await;
+    let bogus_transport = BogusCursorTransport {
+        inner,
+        bogus,
+        none_pulls: none_pulls.clone(),
+        serve_head: None,
+        saved_head: None,
+    };
+    state_a.enqueue(make_op(
+        &dev_a,
+        state_a.dag().heads(),
+        state_a.dag().lamport_max() + 1,
+        &now(),
+        random::array().expect("item"),
+    ));
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut t = bogus_transport;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut t, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    let result = result.expect("sync recovers from an unknown cursor");
+    assert_eq!(result.pushed, 1);
+    assert_eq!(
+        none_pulls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one cursor-less retry"
+    );
+
+    // A.4c: after the cursor-less retry, the normal head checks report a
+    // rollback when the relay serves an older head than the pin.
+    let saved_head = {
+        // Re-run a sync through a wrapper that records the first head seen.
+        let inner = fix.transport(&relay, fix.account.login(&relay).await).await;
+        let probe = BogusCursorTransport {
+            inner,
+            bogus,
+            none_pulls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            serve_head: None,
+            saved_head: None,
+        };
+        // Pull once to capture the current head. The blocking transport must
+        // be built and dropped outside the async context (spawn_blocking),
+        // otherwise dropping its runtime panics.
+        let vault_id = fix.vault_id;
+        let remote = tokio::task::spawn_blocking(move || {
+            let mut probe = probe;
+            probe.pull(vault_id, None).expect("probe pull")
+        })
+        .await
+        .expect("join");
+        remote.head.expect("head")
+    };
+    // Advance the vault so the saved head is now older than the pin.
+    state_a.enqueue(make_op(
+        &dev_a,
+        state_a.dag().heads(),
+        state_a.dag().lamport_max() + 1,
+        &now(),
+        random::array().expect("item"),
+    ));
+    let transport = fix.transport(&relay, fix.account.login(&relay).await).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("advance past the saved head");
+
+    let inner = fix.transport(&relay, fix.account.login(&relay).await).await;
+    let old_head_transport = BogusCursorTransport {
+        inner,
+        bogus,
+        none_pulls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        serve_head: Some(saved_head),
+        saved_head: None,
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (_state_a, result) = tokio::task::spawn_blocking(move || {
+        let mut t = old_head_transport;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut t, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    match result {
+        Err(SyncError::RollbackDetected) => {}
+        other => panic!("expected RollbackDetected after the cursor-less retry, got {other:?}"),
+    }
+}
+
+/// Raw server that sends exactly cap+2 bytes of chunked body and then holds
+/// the connection open without sending more. A client with a bounded read
+/// returns the size-limit error immediately; a client that reads further
+/// blocks until the timeout.
+fn spawn_raw_cap_plus_two_hold_server() -> String {
+    use std::io::{Read, Write};
+    const CAP: usize = 8 * 1024 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { return };
+            let mut buf = [0u8; 8192];
+            let mut req = Vec::new();
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            if sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/cbor\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .is_err()
+            {
+                continue;
+            }
+            // One chunk of CAP+2 bytes, then hold the connection open.
+            let data = vec![0xAB; CAP + 2];
+            if sock
+                .write_all(format!("{:x}\r\n", CAP + 2).as_bytes())
+                .is_err()
+                || sock.write_all(&data).is_err()
+                || sock.write_all(b"\r\n").is_err()
+            {
+                continue;
+            }
+            // Hold: read until the client closes (or errors).
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunked_cap_plus_two_held_open_returns_size_limit_not_timeout() {
+    // A.5: the server sends exactly cap+2 bytes and then sends nothing more,
+    // keeping the connection open. The client must return the size-limit
+    // error immediately — not block until the timeout. This is exact: a
+    // client whose bound were loosened (e.g. reading 90 MiB) would block
+    // here and fail with a timeout error instead.
+    let base = spawn_raw_cap_plus_two_hold_server();
+    let transport = build_blocking(move || {
+        HttpRelayTransport::new_localhost_dev(base, "t").expect("transport")
+    })
+    .await;
+    let vault_id = random::array().expect("vault");
+    let result = pull_ops(transport, vault_id).await;
+    assert!(
+        matches!(&result, Err(SyncError::Io(m)) if m.contains("size limit")),
+        "expected the size-limit error, not a timeout: {result:?}"
+    );
+}
