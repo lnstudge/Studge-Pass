@@ -7,9 +7,9 @@
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 44px;
+  min-height: 56px;
   padding: 0 var(--space-4);
-  border-radius: var(--radius-m);
+  border-radius: var(--radius-button);
   border: 1px solid var(--color-border);
   background: var(--color-bg-raised);
   color: var(--color-fg);
@@ -62,9 +62,9 @@
   align-items: center;
   gap: var(--space-2);
   width: 100%;
-  min-height: 44px;
+  min-height: 54px;
   padding: 0 var(--space-3);
-  border-radius: var(--radius-m);
+  border-radius: var(--radius-field);
   border: 1px solid var(--color-border);
   background: var(--color-bg-raised);
   color: var(--color-fg);
