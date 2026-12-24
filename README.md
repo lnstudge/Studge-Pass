@@ -20,18 +20,18 @@ forever: no paid tiers, no subscriptions, no feature counts.
 <details>
 <summary>Status by area, as text</summary>
 
-| Area | Stage | Details |
-| --- | --- | --- |
-| Encryption and vault | Built | Built, hardening in progress |
-| Import and password health | Built | Built |
-| Sharing and recovery | Built | Built, hardening in progress |
-| Desktop app | In progress | Working, new design in progress |
-| Browser extension | In progress | Working, new design in progress |
-| Android app | In progress | Main features built, testing autofill |
-| Sync between devices | In progress | Step 1 of 9 done |
-| New-device sign-in | Designed | Designed |
-| More sign-in and backup options | Designed | Designed |
-| iPhone app | Not started | Not started |
+| Area | Status |
+| --- | --- |
+| Encryption and vault | Built, hardening in progress |
+| Import and password health | Built |
+| Sharing and recovery | Built, hardening in progress |
+| Desktop app | Working, new design in progress |
+| Browser extension | Working, new design in progress |
+| Android app | Main features built, testing autofill |
+| Sync between devices | Step 1 of 9 done |
+| New-device sign-in | Designed |
+| More sign-in and backup options | Designed |
+| iPhone app | Not started |
 
 </details>
 <!-- progress:end -->
