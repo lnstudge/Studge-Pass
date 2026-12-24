@@ -111,6 +111,14 @@ impl VaultSyncState {
         self.pending.push(op);
     }
 
+    /// Number of locally produced ops not yet acknowledged by the backend.
+    ///
+    /// UI uses this for "unsent changes" indicators and to block destructive
+    /// actions (vault removal, sign-out) while the queue is non-empty.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Drains the pending queue (called by the engine after a successful push).
     fn drain_pending(&mut self) -> Vec<StoredOp> {
         std::mem::take(&mut self.pending)

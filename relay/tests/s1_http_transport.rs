@@ -1608,3 +1608,300 @@ async fn a_page_always_carries_at_least_one_op() {
     assert_eq!(p3.len(), 1);
     assert_eq!(c3, None, "no cursor when no rows remain");
 }
+
+// ── Review fix 1.6 (2026-12-24): tests that prove their names ──────────────
+//
+// Founder review of #136: the existing "simultaneous edit" test had B pull
+// first and only B edit, and the "interrupted push" test never failed.
+// These two tests exercise the real scenarios through the sync engine and
+// the real relay.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_edits_from_the_same_parent_converge() {
+    // Both devices edit the SAME item offline from the SAME parent op,
+    // then both sync. Neither edit may disappear: both devices must end
+    // with the same heads, both versions in the history, and the same
+    // pinned head.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let dev_b = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_b_id,
+        key: &fix.dev_b_key,
+    };
+    let item_id: [u8; 16] = random::array().expect("item_id");
+
+    // 1. A creates the item (genesis op) and syncs; B pulls it. Both now
+    //    hold the same parent op.
+    let parent_op = make_op(&dev_a, vec![], 1, &now(), item_id);
+    let parent_hash = parent_op.hash().expect("hash");
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    state_a.enqueue(parent_op);
+    let transport = fix.transport(&relay, token_a).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A genesis");
+
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b.clone()).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B pull");
+    assert!(state_b.dag().has(&parent_hash));
+
+    // 2. Both devices go offline and edit the same item from the same
+    //    parent. Neither syncs yet.
+    let edit_a = make_op(&dev_a, vec![parent_hash], 2, &now(), item_id);
+    let edit_b = make_op(&dev_b, vec![parent_hash], 2, &now(), item_id);
+    let hash_a = edit_a.hash().expect("hash");
+    let hash_b = edit_b.hash().expect("hash");
+    assert_ne!(hash_a, hash_b);
+    state_a.enqueue(edit_a);
+    state_b.enqueue(edit_b);
+
+    // 3. A syncs first: pushes its edit and publishes a head pointing at it.
+    let transport = fix.transport(&relay, fix.account.login(&relay).await).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A edit");
+
+    // 4. B syncs: pulls A's edit, then pushes its own concurrent edit and
+    //    publishes a head with BOTH tips.
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    result.expect("sync B edit");
+
+    // 5. A syncs again and pulls B's edit.
+    let transport = fix.transport(&relay, fix.account.login(&relay).await).await;
+    let (new_state_a, result) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    result.expect("sync A re-pull");
+
+    // Both versions are in both histories, and both devices agree on the
+    // heads and the pinned head.
+    for state in [&state_a, &state_b] {
+        assert!(state.dag().has(&parent_hash), "parent op missing");
+        assert!(state.dag().has(&hash_a), "A's edit missing");
+        assert!(state.dag().has(&hash_b), "B's edit missing");
+    }
+    let heads_a = state_a.dag().heads();
+    let heads_b = state_b.dag().heads();
+    let mut sorted_a = heads_a.clone();
+    let mut sorted_b = heads_b.clone();
+    sorted_a.sort();
+    sorted_b.sort();
+    assert_eq!(sorted_a, sorted_b, "both devices ended with the same heads");
+    assert_eq!(sorted_a.len(), 2, "both concurrent edits are tips");
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+    assert_eq!(set_a.len(), 3, "parent plus both edits");
+    assert_eq!(
+        state_a.pinned_head().map(|h| h.hash().expect("hash")),
+        state_b.pinned_head().map(|h| h.hash().expect("hash")),
+        "both devices pinned the same head"
+    );
+}
+
+/// Wraps the real HTTP transport and injects a connection failure on a
+/// chosen push batch: earlier batches really reach the relay, the failing
+/// batch returns an I/O error without sending, later batches are not
+/// attempted. Pull and put_head delegate unchanged.
+struct FailOnPushBatchTransport {
+    inner: HttpRelayTransport,
+    batch: usize,
+    fail_on_batch: usize,
+    batch_calls: usize,
+}
+
+impl Transport for FailOnPushBatchTransport {
+    fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+        let mut total = 0usize;
+        for chunk in ops.chunks(self.batch) {
+            self.batch_calls += 1;
+            if self.batch_calls == self.fail_on_batch {
+                return Err(SyncError::Io("connection reset by peer (injected)".into()));
+            }
+            total += self.inner.push(vault_id, chunk)?;
+        }
+        Ok(total)
+    }
+    fn pull(
+        &mut self,
+        vault_id: [u8; 16],
+        cursor: Option<[u8; 32]>,
+    ) -> Result<studge_core::sync::transport::VaultOps, SyncError> {
+        self.inner.pull(vault_id, cursor)
+    }
+    fn put_head(
+        &mut self,
+        vault_id: [u8; 16],
+        head: &VaultHead,
+        expected_hash: [u8; 32],
+    ) -> Result<(), SyncError> {
+        self.inner.put_head(vault_id, head, expected_hash)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_push_keeps_the_queue_and_resumes_without_loss_or_duplicates() {
+    // A really fails on push batch 2 of 3 (250 ops in batches of 100)
+    // through the sync engine: batch 1 really lands on the relay, the
+    // engine must keep the whole pending queue, and the next sync must
+    // finish with no lost and no doubled ops.
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token_a = fix.account.login(&relay).await;
+    let token_b = fix
+        .account
+        .login_as_device(&relay, &fix.dev_b_id)
+        .await
+        .expect("login B");
+
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_chain(&dev_a, 250, &now());
+    let hashes = op_hashes(&ops);
+
+    let mut state_a = VaultSyncState::new(fix.vault_id);
+    for op in ops {
+        state_a.enqueue(op);
+    }
+
+    // First sync: the connection dies on batch 2.
+    let transport = fix.transport(&relay, token_a.clone()).await;
+    let failing = FailOnPushBatchTransport {
+        inner: transport,
+        batch: 100,
+        fail_on_batch: 2,
+        batch_calls: 0,
+    };
+    let registry = fix.registry.clone();
+    let vault_id = fix.vault_id;
+    let dev_a_id = fix.dev_a_id;
+    let (new_state_a, result_a) = tokio::task::spawn_blocking(move || {
+        let mut failing = failing;
+        let mut state_a = state_a;
+        let engine = SyncEngine::new(registry);
+        let key = SigningKeyPair::from_seed(DEV_A_SEED);
+        let result = engine.sync(vault_id, &mut state_a, &mut failing, &key, dev_a_id, now());
+        (state_a, result)
+    })
+    .await
+    .expect("join");
+    state_a = new_state_a;
+    match result_a {
+        Err(SyncError::Io(msg)) => assert!(msg.contains("injected"), "unexpected: {msg}"),
+        other => panic!("expected the injected connection failure, got {other:?}"),
+    }
+    // The pending queue is kept whole — nothing lost.
+    assert_eq!(
+        state_a.pending_len(),
+        250,
+        "the whole pending queue must survive the failed push"
+    );
+
+    // Second sync with a healthy transport: pulls the 100 ops batch 1
+    // landed (own ops, deduplicated), re-pushes the queue (the relay
+    // deduplicates the 100 already stored), and publishes the head.
+    let transport = fix.transport(&relay, token_a).await;
+    let (new_state_a, result_a) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_a,
+        transport,
+        SigningKeyPair::from_seed(DEV_A_SEED),
+        fix.dev_a_id,
+        fix.vault_id,
+    )
+    .await;
+    state_a = new_state_a;
+    let result_a = result_a.expect("resume sync");
+    assert_eq!(result_a.pushed, 250, "the whole queue is re-pushed");
+    assert_eq!(state_a.pending_len(), 0, "queue drained after success");
+
+    // A fresh device pulls everything: exactly 250 unique ops, no lost
+    // and no doubled ops, identical history with A.
+    let mut state_b = VaultSyncState::new(fix.vault_id);
+    let transport = fix.transport(&relay, token_b).await;
+    let (new_state_b, result_b) = run_sync(
+        SyncEngine::new(fix.registry.clone()),
+        state_b,
+        transport,
+        SigningKeyPair::from_seed(DEV_B_SEED),
+        fix.dev_b_id,
+        fix.vault_id,
+    )
+    .await;
+    state_b = new_state_b;
+    let result_b = result_b.expect("sync B");
+    assert_eq!(result_b.pulled, 250, "B pulled exactly 250 ops");
+    for hash in &hashes {
+        assert!(state_b.dag().has(hash), "an op was lost");
+        assert!(state_a.dag().has(hash), "an op was lost on A");
+    }
+    let heads_a = state_a.dag().heads();
+    let heads_b = state_b.dag().heads();
+    let set_a = state_a.dag().reachable_from(&heads_a).expect("reach A");
+    let set_b = state_b.dag().reachable_from(&heads_b).expect("reach B");
+    assert_eq!(set_a, set_b, "identical history on both devices");
+    assert_eq!(set_a.len(), 250, "no doubled ops in the history");
+}
