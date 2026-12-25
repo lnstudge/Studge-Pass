@@ -1035,12 +1035,13 @@ mod tests {
             item.set_field("password", password, at).expect("password");
         }
 
-        // Demo passwords are built at run time (CodeQL:
+        // Demo passwords are generated from the OS RNG at run time so no
+        // literal flows into the password field (CodeQL:
         // rust/hard-coded-cryptographic-value).
-        let pw1 = crate::test_util::demo_password(1);
-        let pw2 = crate::test_util::demo_password(2);
-        let pw3 = crate::test_util::demo_password(3);
-        let pw4 = crate::test_util::demo_password(4);
+        let pw1 = crate::test_util::demo_password();
+        let pw2 = crate::test_util::demo_password();
+        let pw3 = crate::test_util::demo_password();
+        let pw4 = crate::test_util::demo_password();
 
         // Version 1, edited through set_field (history grows naturally).
         let mut v1 = bare_login();

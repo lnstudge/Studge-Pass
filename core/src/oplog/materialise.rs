@@ -663,17 +663,23 @@ mod tests {
     }
     // ── S2-C.3: per-item conflicts ──────────────────────────────────────
 
+    // Demo passwords come from the OS RNG (crate::test_util::demo_password)
+    // so no literal ever flows into a password field (CodeQL).
+
     #[test]
     fn concurrent_edits_are_reported_with_every_version() {
         // Two devices edit the same item offline from the same parent.
         let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
         let parent = fixture.op(
             1,
             vec![],
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", &demo_password(1)),
+            &item_bytes("Demo", &pw_parent),
         );
         let edit_a = fixture.op(
             2,
@@ -681,7 +687,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(2)),
+            &item_bytes("Demo", &pw_a),
         );
         let edit_b = fixture.op(
             3,
@@ -689,7 +695,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(3)),
+            &item_bytes("Demo", &pw_b),
         );
 
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
@@ -711,13 +717,15 @@ mod tests {
             })
             .collect();
         passwords.sort();
-        assert_eq!(passwords, vec![demo_password(2), demo_password(3)]);
+        let mut expected = vec![pw_a.clone(), pw_b.clone()];
+        expected.sort();
+        assert_eq!(passwords, expected);
         // The version ops are exactly the two tips.
         let mut hashes: Vec<OpHash> = conflict.versions.iter().map(|v| v.op_hash).collect();
         hashes.sort();
-        let mut expected = vec![edit_a, edit_b];
-        expected.sort();
-        assert_eq!(hashes, expected);
+        let mut expected_hashes = vec![edit_a, edit_b];
+        expected_hashes.sort();
+        assert_eq!(hashes, expected_hashes);
         // Nothing disappears: the item is still readable through the
         // deterministic winner as before, and the conflict is visible.
         assert!(state.item(&ITEM).is_some());
@@ -727,13 +735,15 @@ mod tests {
     #[test]
     fn edit_against_delete_is_a_conflict_with_both_versions() {
         let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_edit = demo_password();
         let parent = fixture.op(
             1,
             vec![],
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", &demo_password(1)),
+            &item_bytes("Demo", &pw_parent),
         );
         fixture.op(
             2,
@@ -741,7 +751,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(5)),
+            &item_bytes("Demo", &pw_edit),
         );
         fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
 
@@ -784,13 +794,17 @@ mod tests {
             .certify(&cert, &at("2026-11-05T09:30:00Z"))
             .expect("certify");
 
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_c = demo_password();
         let parent = fixture.op(
             1,
             vec![],
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", &demo_password(1)),
+            &item_bytes("Demo", &pw_parent),
         );
         fixture.op(
             2,
@@ -798,7 +812,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(2)),
+            &item_bytes("Demo", &pw_a),
         );
         fixture.op(
             3,
@@ -806,7 +820,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(3)),
+            &item_bytes("Demo", &pw_b),
         );
         // Device C's op, signed inline.
         let payload = Op::seal_payload(
@@ -814,7 +828,7 @@ mod tests {
             &VAULT,
             &ITEM,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(4)),
+            &item_bytes("Demo", &pw_c),
         )
         .expect("seal");
         let op_c = Op::new(
@@ -845,13 +859,16 @@ mod tests {
     #[test]
     fn an_explicit_resolve_op_ends_the_conflict() {
         let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
         let parent = fixture.op(
             1,
             vec![],
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", &demo_password(1)),
+            &item_bytes("Demo", &pw_parent),
         );
         let edit_a = fixture.op(
             2,
@@ -859,7 +876,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(2)),
+            &item_bytes("Demo", &pw_a),
         );
         let edit_b = fixture.op(
             3,
@@ -867,7 +884,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(3)),
+            &item_bytes("Demo", &pw_b),
         );
         assert_eq!(
             materialise(&fixture.dag, &fixture.vk)
@@ -877,15 +894,15 @@ mod tests {
             1
         );
 
-        // The user chooses "from-b": an explicit resolve op whose parents
-        // are the competing tips, carrying the chosen snapshot.
+        // The user chooses the second version: an explicit resolve op whose
+        // parents are the competing tips, carrying the chosen snapshot.
         fixture.op(
             4,
             vec![edit_a, edit_b],
             3,
             false,
             OpKind::Resolve,
-            &item_bytes("Demo", &demo_password(3)),
+            &item_bytes("Demo", &pw_b),
         );
 
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
@@ -897,7 +914,7 @@ mod tests {
         let item = state.item(&ITEM).expect("item");
         assert_eq!(
             item.field("password").expect("password"),
-            demo_password(3).as_str(),
+            pw_b.as_str(),
             "the chosen version wins"
         );
     }
@@ -908,13 +925,16 @@ mod tests {
         // would change the hashes), then insert the same ops into two DAGs
         // in opposite orders: the reported conflict must be identical.
         let mut source = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
         let parent_hash = source.op(
             1,
             vec![],
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", &demo_password(1)),
+            &item_bytes("Demo", &pw_parent),
         );
         let a_hash = source.op(
             2,
@@ -922,7 +942,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(2)),
+            &item_bytes("Demo", &pw_a),
         );
         let b_hash = source.op(
             3,
@@ -930,7 +950,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", &demo_password(3)),
+            &item_bytes("Demo", &pw_b),
         );
         // Pull the StoredOps back out of the source DAG.
         let ops: Vec<StoredOp> = [parent_hash, a_hash, b_hash]
