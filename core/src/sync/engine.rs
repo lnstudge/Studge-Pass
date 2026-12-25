@@ -219,6 +219,60 @@ impl VaultSyncState {
             head_unpublished: record.head_unpublished,
         }
     }
+
+    /// S2 review 1.3: makes the pending queue contain every local op the
+    /// relay has not confirmed, so a head can never name an op the relay
+    /// does not have.
+    ///
+    /// The queue is DERIVED from the DAG and the pinned server head instead
+    /// of relying on every write path to remember to enqueue: a migrated v1
+    /// vault has ops on disk with no queue record, and the desktop's
+    /// commit_op writes an op without any sync record. Derivation covers
+    /// both automatically, and no caller can forget it.
+    ///
+    /// `already_on_server` lists ops known to be on the relay already
+    /// (pulled or pushed during this sync) — they are confirmed even when
+    /// no head names them yet. Clock-held ops are excluded: they are
+    /// refused for clock reasons and return via rebuild_clock_held.
+    pub fn enqueue_unconfirmed(&mut self, already_on_server: &std::collections::BTreeSet<OpHash>) {
+        if self.dag.is_empty() {
+            return;
+        }
+        let mut confirmed: std::collections::BTreeSet<OpHash> = already_on_server.clone();
+        if let Some(pin) = self.pinned_head.as_ref() {
+            if let Ok(reachable) = self.dag.reachable_from(pin.heads()) {
+                confirmed.extend(reachable);
+            }
+        }
+        let held: std::collections::BTreeSet<OpHash> = self
+            .clock_held
+            .iter()
+            .filter_map(|op| op.hash().ok())
+            .collect();
+        let queued: std::collections::BTreeSet<OpHash> = self
+            .pending
+            .iter()
+            .filter_map(|op| op.hash().ok())
+            .collect();
+        let heads = self.dag.heads();
+        let Ok(reachable) = self.dag.reachable_from(&heads) else {
+            return;
+        };
+        let mut missing: Vec<StoredOp> = reachable
+            .iter()
+            .filter_map(|h| self.dag.get(h))
+            .filter(|op| {
+                let Ok(h) = op.hash() else { return false };
+                !confirmed.contains(&h) && !held.contains(&h) && !queued.contains(&h)
+            })
+            .cloned()
+            .collect();
+        // Parents before children (Lamport order).
+        missing.sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
+        self.pending.extend(missing);
+        self.pending
+            .sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
+    }
 }
 
 /// The result of one pull+stage+head-check attempt inside
@@ -479,6 +533,10 @@ impl SyncEngine {
         };
 
         let mut pulled = 0usize;
+        // S2 review 1.3: ops known to be on the relay (pulled or pushed
+        // during this sync) — used to derive the queue and to guard head
+        // publication.
+        let mut on_server: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
         let mut head_advanced = false;
         let mut rounds = 0usize;
         let mut full_refetch_used = false;
@@ -530,6 +588,11 @@ impl SyncEngine {
 
             let (remote, staged_dag, round_advanced, new_pin, newly_accepted) = result?;
             pulled += remote.ops.len();
+            for op in &remote.ops {
+                if let Ok(h) = op.hash() {
+                    on_server.insert(h);
+                }
+            }
             head_advanced |= round_advanced;
 
             // Commit the staged ops and advance the cursor — also on a
@@ -563,6 +626,11 @@ impl SyncEngine {
                 ));
             }
         }
+
+        // S2 review 1.3: derive the queue so it contains every local op the
+        // relay has not confirmed — a head must never name an op the relay
+        // does not have. Runs after the pull so the pinned head is fresh.
+        state.enqueue_unconfirmed(&on_server);
 
         // ── Steps 5 & 6: push pending ops + update head ─────────────────────
         //
@@ -611,7 +679,11 @@ impl SyncEngine {
                         ));
                     }
                     pushed += n;
-                    queue.drain(..n);
+                    for op in queue.drain(..n) {
+                        if let Ok(h) = op.hash() {
+                            on_server.insert(h);
+                        }
+                    }
                 }
                 Err(SyncError::OpsTooFarInFuture(hashes)) => {
                     // Validate BEFORE consuming the queue: a backend
@@ -678,6 +750,54 @@ impl SyncEngine {
             // resolved by the head the server already serves.
             state.head_unpublished = false;
         } else if !clean_tips.is_empty() {
+            // S2 review 1.3: refuse to publish a head whose history
+            // contains an op the relay has not confirmed (not covered by
+            // the pinned server head and not pushed during this sync).
+            // Queue the missing ops instead — the next sync pushes them
+            // and only then publishes.
+            let required = state
+                .dag
+                .reachable_from(&clean_tips)
+                .map_err(SyncError::from)?;
+            let mut confirmed = on_server.clone();
+            if let Some(pin) = state.pinned_head.as_ref() {
+                if let Ok(reachable) = state.dag.reachable_from(pin.heads()) {
+                    confirmed.extend(reachable);
+                }
+            }
+            let missing: Vec<OpHash> = required
+                .iter()
+                .filter(|h| !confirmed.contains(*h))
+                .copied()
+                .collect();
+            if !missing.is_empty() {
+                let queued: std::collections::BTreeSet<OpHash> = state
+                    .pending
+                    .iter()
+                    .filter_map(|op| op.hash().ok())
+                    .collect();
+                for h in &missing {
+                    if queued.contains(h) {
+                        continue;
+                    }
+                    if let Some(op) = state.dag.get(h) {
+                        state.pending.push(op.clone());
+                    }
+                }
+                state
+                    .pending
+                    .sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
+                state.head_unpublished = true;
+                return Ok(SyncResult {
+                    pulled,
+                    pushed,
+                    head_advanced,
+                    is_tofu: state.is_tofu,
+                    clock_skew_warning: clock_skew_warning(transport.server_time(), local_unix),
+                    clock_held: state.clock_held.len(),
+                });
+            }
+
             // The counters describe exactly the history the head names.
             let reachable = state
                 .dag
@@ -2985,5 +3105,231 @@ mod tests {
         assert!(state_b.dag().has(&op1_hash));
         assert!(state_b.dag().has(&op2r_hash), "B got the rebuilt op");
         assert!(!state_b.dag().has(&op2_hash), "B never sees the old op");
+    }
+    // ── S2 review 1.3: a head must never name ops the relay lacks ──
+
+    /// Restores a state from a store the way a restart would: ops loaded
+    /// into a fresh DAG (acceptance-aware), record restored or default.
+    fn restore_from_store(
+        store: &crate::storage::SqliteStore,
+        fix: &Fixture,
+        vault_id: [u8; 16],
+    ) -> VaultSyncState {
+        let mut dag = Dag::new(vault_id);
+        let accepted: std::collections::BTreeSet<OpHash> = store
+            .list_accepted_ops(&vault_id)
+            .unwrap()
+            .into_iter()
+            .collect();
+        for op in store.list_ops(&vault_id).unwrap() {
+            let h = op.hash().unwrap();
+            if accepted.contains(&h) {
+                dag.add_accepted(op, &fix.registry).unwrap();
+            } else {
+                dag.add(op, &fix.registry).unwrap();
+            }
+        }
+        let record = store.get_sync_state(&vault_id).unwrap().unwrap_or_default();
+        VaultSyncState::from_record(record, dag, accepted)
+    }
+
+    #[test]
+    fn a_migrated_v1_vault_syncs_every_op_and_converges() {
+        // S2 review 1.3, probe scenario 1: a store with ops, NO sync record
+        // (a v1 vault after the schema migration) and therefore an empty
+        // queue. Before the fix sync() pushed 0 ops and published a head,
+        // and the next device failed with HeadReferencesUnknownOp.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::SqliteStore::open(&dir.path().join("v1.db")).unwrap();
+
+        // A v1 vault: ops written by the old code, no sync_state row, no
+        // acceptance marks (the v1 schema had neither).
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        let op2 = fix.make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![op1_hash],
+            2,
+            OpKind::Update,
+            b"v2",
+        );
+        let op2_hash = op2.hash().unwrap();
+        store.put_op(&op1).unwrap();
+        store.put_op(&op2).unwrap();
+        assert!(store.get_sync_state(&VAULT).unwrap().is_none());
+
+        // Restart: restore with the default (empty) record.
+        let mut state = restore_from_store(&store, &fix, VAULT);
+        assert_eq!(state.pending_len(), 0, "a v1 vault has no queue record");
+
+        // Sync: the derivation must queue BOTH ops and push them.
+        let mut backend = MemoryTransport::new();
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 2, "every unconfirmed local op is pushed");
+        assert_eq!(state.pending_len(), 0);
+        assert!(state.pinned_head().is_some(), "a head is published");
+
+        // The head's whole history is on the relay: a second device pulls
+        // it without HeadReferencesUnknownOp.
+        let engine_b = SyncEngine::new(fix.registry.clone());
+        let mut state_b = VaultSyncState::new(VAULT);
+        sync(
+            &engine_b,
+            VAULT,
+            &mut state_b,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("second device syncs");
+        assert!(state_b.dag().has(&op1_hash));
+        assert!(state_b.dag().has(&op2_hash));
+        assert_eq!(state_b.dag().len(), 2);
+    }
+
+    #[test]
+    fn a_desktop_edit_after_a_restart_syncs_and_converges() {
+        // S2 review 1.3, probe scenario 2: the desktop's commit_op writes
+        // the op and the LOCAL head but passes no sync record. After a
+        // restart the queue is empty; the derivation must still push the
+        // edit before any head names it.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::SqliteStore::open(&dir.path().join("desk.db")).unwrap();
+
+        // An earlier sync already published op1 (server head exists).
+        let mut backend = MemoryTransport::new();
+        let mut state = VaultSyncState::new(VAULT);
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        state.enqueue(op1.clone());
+        sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        // Persist that first sync completely.
+        let record = state.to_record();
+        let head1 = state.pinned_head().unwrap().clone();
+        store
+            .commit_sync_point(
+                &VAULT,
+                std::slice::from_ref(&op1),
+                Some(&head1),
+                Some(&record),
+                &[op1_hash],
+            )
+            .unwrap();
+
+        // A desktop edit: commit_op adds the op to the DAG, stores it and
+        // writes the LOCAL head — no sync record, no queue entry.
+        let op2 = fix.make_op(
+            2,
+            DEV1,
+            &fix.dev1_key,
+            vec![op1_hash],
+            2,
+            OpKind::Update,
+            b"v2",
+        );
+        let op2_hash = op2.hash().unwrap();
+        let mut dag = Dag::new(VAULT);
+        dag.add(op1.clone(), &fix.registry).unwrap();
+        dag.add(op2.clone(), &fix.registry).unwrap();
+        store.put_op(&op2).unwrap();
+        let local_head = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            dag.heads(),
+            dag.len() as u64,
+            dag.lamport_max(),
+            now(),
+        )
+        .unwrap();
+        store.put_head(&local_head).unwrap();
+
+        // Restart: the record still describes the FIRST sync (queue empty,
+        // pinned head names op1 only). The edit is on disk but unqueued.
+        let mut restored = restore_from_store(&store, &fix, VAULT);
+        assert_eq!(restored.pending_len(), 0);
+        assert_eq!(restored.dag().len(), 2);
+
+        // Sync: the derivation queues the edit, pushes it, and only then
+        // publishes a head naming it.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut restored,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1, "the unqueued edit is derived and pushed");
+        assert!(result.head_advanced);
+
+        // A second device converges on the full history.
+        let engine_b = SyncEngine::new(fix.registry.clone());
+        let mut state_b = VaultSyncState::new(VAULT);
+        sync(
+            &engine_b,
+            VAULT,
+            &mut state_b,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("second device syncs");
+        assert!(state_b.dag().has(&op1_hash));
+        assert!(state_b.dag().has(&op2_hash), "B got the desktop edit");
+        assert_eq!(state_b.dag().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_push_never_publishes_a_head_and_keeps_the_queue() {
+        // S2 review 1.3, guard behavior: when the ops cannot be confirmed
+        // (the push fails), no head is published and every op stays queued.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let mut backend = FailPushTransport(MemoryTransport::new());
+        let mut state = VaultSyncState::new(VAULT);
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        state.enqueue(op1);
+
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SyncError::Io(_)));
+        assert_eq!(state.pending_len(), 1, "the op stays queued");
+        assert!(
+            backend.0.raw_head(&VAULT).is_none(),
+            "no head may be published for ops the relay does not have"
+        );
+        let _ = op1_hash;
     }
 }
