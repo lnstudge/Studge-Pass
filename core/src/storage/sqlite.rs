@@ -763,7 +763,13 @@ mod tests {
         {
             let mut store = SqliteStore::open(&path).expect("open");
             store
-                .commit_sync_point(&VAULT, std::slice::from_ref(&op), None, Some(&record), &[hash])
+                .commit_sync_point(
+                    &VAULT,
+                    std::slice::from_ref(&op),
+                    None,
+                    Some(&record),
+                    &[hash],
+                )
                 .expect("commit");
         }
         {
