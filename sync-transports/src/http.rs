@@ -111,6 +111,9 @@ pub struct HttpRelayTransport {
     /// The relay's `Date` header from the last response (S2-B.4). Used only
     /// for the clock-skew warning; never to change any date.
     last_server_time: Option<studge_core::crypto::signing::Timestamp>,
+    /// S2 review 1.4: ops acknowledged by the last push call, including
+    /// batches that succeeded before a later batch failed.
+    last_push_accepted: usize,
 }
 
 impl HttpRelayTransport {
@@ -167,6 +170,7 @@ impl HttpRelayTransport {
             token: Zeroizing::new(token),
             client,
             last_server_time: None,
+            last_push_accepted: 0,
         })
     }
 
@@ -371,6 +375,7 @@ impl Transport for HttpRelayTransport {
             encoded.push(op.to_cbor().map_err(|_| SyncError::MalformedPayload)?);
         }
         let mut total = 0usize;
+        self.last_push_accepted = 0;
         let mut start = 0usize;
         while start < encoded.len() {
             let mut end = start;
@@ -453,6 +458,7 @@ impl Transport for HttpRelayTransport {
                 return Err(SyncError::MalformedPayload);
             }
             total += accepted;
+            self.last_push_accepted = total;
             start = end;
         }
         Ok(total)
@@ -591,6 +597,10 @@ impl Transport for HttpRelayTransport {
 
     fn server_time(&self) -> Option<studge_core::crypto::signing::Timestamp> {
         self.last_server_time.clone()
+    }
+
+    fn push_accepted(&self) -> usize {
+        self.last_push_accepted
     }
 }
 

@@ -172,6 +172,18 @@ pub trait Transport {
     fn server_time(&self) -> Option<crate::crypto::signing::Timestamp> {
         None
     }
+
+    /// S2 review 1.4: how many ops of the LAST `push` call the backend
+    /// acknowledged before that call returned — including when it returned
+    /// an error (429, network loss, 5xx) after earlier batches succeeded.
+    /// The engine drains exactly those ops from the queue, so a
+    /// rate-limited or interrupted upload resumes where it stopped instead
+    /// of starting from zero. Must never exceed the number of ops the last
+    /// push call was given. Backends that cannot report it return 0 (the
+    /// engine then behaves as before: nothing is drained on error).
+    fn push_accepted(&self) -> usize {
+        0
+    }
 }
 
 /// Helper: the all-zeros hash used as the "no previous head" sentinel for CAS.

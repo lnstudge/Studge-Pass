@@ -1767,19 +1767,28 @@ struct FailOnPushBatchTransport {
     batch: usize,
     fail_on_batch: usize,
     batch_calls: usize,
+    /// S2 review 1.4: ops acknowledged before the injected failure.
+    last_call_accepted: usize,
 }
 
 impl Transport for FailOnPushBatchTransport {
     fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
         let mut total = 0usize;
+        self.last_call_accepted = 0;
         for chunk in ops.chunks(self.batch) {
             self.batch_calls += 1;
             if self.batch_calls == self.fail_on_batch {
+                self.last_call_accepted = total;
                 return Err(SyncError::Io("connection reset by peer (injected)".into()));
             }
             total += self.inner.push(vault_id, chunk)?;
+            self.last_call_accepted = total;
         }
         Ok(total)
+    }
+
+    fn push_accepted(&self) -> usize {
+        self.last_call_accepted
     }
     fn pull(
         &mut self,
@@ -1834,6 +1843,7 @@ async fn interrupted_push_keeps_the_queue_and_resumes_without_loss_or_duplicates
         batch: 100,
         fail_on_batch: 2,
         batch_calls: 0,
+        last_call_accepted: 0,
     };
     let registry = fix.registry.clone();
     let vault_id = fix.vault_id;
@@ -1853,16 +1863,22 @@ async fn interrupted_push_keeps_the_queue_and_resumes_without_loss_or_duplicates
         Err(SyncError::Io(msg)) => assert!(msg.contains("injected"), "unexpected: {msg}"),
         other => panic!("expected the injected connection failure, got {other:?}"),
     }
-    // The pending queue is kept whole — nothing lost.
+    // S2 review 1.4: the 100 ops of batch 1 were acknowledged before the
+    // connection died, so the engine drains exactly those; the
+    // unacknowledged 150 stay queued and no head names the pushed ops yet.
     assert_eq!(
         state_a.pending_len(),
-        250,
-        "the whole pending queue must survive the failed push"
+        150,
+        "only the unacknowledged ops remain queued"
+    );
+    assert!(
+        state_a.head_unpublished(),
+        "100 ops pushed, no head names them yet"
     );
 
     // Second sync with a healthy transport: pulls the 100 ops batch 1
-    // landed (own ops, deduplicated), re-pushes the queue (the relay
-    // deduplicates the 100 already stored), and publishes the head.
+    // landed (own ops, deduplicated), pushes the remaining 150 — the
+    // upload continues where it stopped — and publishes the head.
     let transport = fix.transport(&relay, token_a).await;
     let (new_state_a, result_a) = run_sync(
         SyncEngine::new(fix.registry.clone()),
@@ -1875,7 +1891,10 @@ async fn interrupted_push_keeps_the_queue_and_resumes_without_loss_or_duplicates
     .await;
     state_a = new_state_a;
     let result_a = result_a.expect("resume sync");
-    assert_eq!(result_a.pushed, 250, "the whole queue is re-pushed");
+    assert_eq!(
+        result_a.pushed, 150,
+        "the upload continues where it stopped, not from zero"
+    );
     assert_eq!(state_a.pending_len(), 0, "queue drained after success");
 
     // A fresh device pulls everything: exactly 250 unique ops, no lost

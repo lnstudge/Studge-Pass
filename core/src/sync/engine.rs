@@ -220,6 +220,21 @@ impl VaultSyncState {
         }
     }
 
+    /// S2 review 1.4: drops queued ops the relay already has — pulled
+    /// during this sync, pushed during this sync, or covered by the pinned
+    /// server head (another device may have pushed them, or an earlier
+    /// attempt acknowledged them). Keeps the queue honest after a pull.
+    pub fn discard_confirmed(&mut self, on_server: &std::collections::BTreeSet<OpHash>) {
+        let mut confirmed = on_server.clone();
+        if let Some(pin) = self.pinned_head.as_ref() {
+            if let Ok(reachable) = self.dag.reachable_from(pin.heads()) {
+                confirmed.extend(reachable);
+            }
+        }
+        self.pending
+            .retain(|op| op.hash().map(|h| !confirmed.contains(&h)).unwrap_or(true));
+    }
+
     /// S2 review 1.3: makes the pending queue contain every local op the
     /// relay has not confirmed, so a head can never name an op the relay
     /// does not have.
@@ -627,9 +642,11 @@ impl SyncEngine {
             }
         }
 
-        // S2 review 1.3: derive the queue so it contains every local op the
-        // relay has not confirmed — a head must never name an op the relay
-        // does not have. Runs after the pull so the pinned head is fresh.
+        // S2 review 1.4/1.3: drop queued ops the relay already has, then
+        // derive the queue so it contains every local op the relay has not
+        // confirmed — a head must never name an op the relay does not have.
+        // Both run after the pull so the pinned head is fresh.
+        state.discard_confirmed(&on_server);
         state.enqueue_unconfirmed(&on_server);
 
         // ── Steps 5 & 6: push pending ops + update head ─────────────────────
@@ -685,33 +702,57 @@ impl SyncEngine {
                         }
                     }
                 }
-                Err(SyncError::OpsTooFarInFuture(hashes)) => {
-                    // Validate BEFORE consuming the queue: a backend
-                    // that names hashes it was never sent is lying or
-                    // buggy — keep every op queued and fail loudly
-                    // rather than loop or drop anything.
-                    let sent: std::collections::BTreeSet<OpHash> =
-                        queue.iter().filter_map(|op| op.hash().ok()).collect();
-                    if hashes.is_empty() || hashes.iter().any(|h| !sent.contains(h)) {
-                        state.pending = queue;
-                        return Err(SyncError::MalformedPayload);
-                    }
-                    let (held, rest) = partition_refused(queue, &hashes);
-                    state.clock_held.extend(held);
-                    queue = rest;
-                }
                 Err(e) => {
-                    // S2-C.5: only the UNACKNOWLEDGED ops return to the
-                    // queue. Ops the backend already acknowledged stay
-                    // accepted; if no head names them yet, remember that
-                    // so a restart still publishes the head (this also
-                    // covers 429 RateLimited — the caller waits
-                    // Retry-After instead of retrying blindly).
-                    if pushed > 0 {
-                        state.head_unpublished = true;
+                    // S2 review 1.4: the transport reports how many ops of
+                    // THIS call the backend acknowledged before the error
+                    // (earlier batches of a multi-batch upload). Drain
+                    // exactly those — a rate-limited or interrupted upload
+                    // resumes where it stopped instead of from zero.
+                    let accepted = transport.push_accepted().min(queue.len());
+                    if accepted > 0 {
+                        pushed += accepted;
+                        for op in queue.drain(..accepted) {
+                            if let Ok(h) = op.hash() {
+                                on_server.insert(h);
+                            }
+                        }
                     }
-                    state.pending = queue;
-                    return Err(e);
+                    match e {
+                        SyncError::OpsTooFarInFuture(hashes) => {
+                            // Validate BEFORE consuming the queue: a backend
+                            // that names hashes it was never sent is lying or
+                            // buggy — keep every op queued and fail loudly
+                            // rather than loop or drop anything. Validate
+                            // against the REMAINING queue (the acknowledged
+                            // prefix was drained above).
+                            let sent: std::collections::BTreeSet<OpHash> =
+                                queue.iter().filter_map(|op| op.hash().ok()).collect();
+                            if hashes.is_empty() || hashes.iter().any(|h| !sent.contains(h)) {
+                                if pushed > 0 {
+                                    state.head_unpublished = true;
+                                }
+                                state.pending = queue;
+                                return Err(SyncError::MalformedPayload);
+                            }
+                            let (held, rest) = partition_refused(queue, &hashes);
+                            state.clock_held.extend(held);
+                            queue = rest;
+                        }
+                        e => {
+                            // S2-C.5: only the UNACKNOWLEDGED ops return to
+                            // the queue. Ops the backend already acknowledged
+                            // stay accepted; if no head names them yet,
+                            // remember that so a restart still publishes the
+                            // head (this also covers 429 RateLimited — the
+                            // caller waits Retry-After instead of retrying
+                            // blindly).
+                            if pushed > 0 {
+                                state.head_unpublished = true;
+                            }
+                            state.pending = queue;
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -3331,5 +3372,188 @@ mod tests {
             "no head may be published for ops the relay does not have"
         );
         let _ = op1_hash;
+    }
+    // ── S2 review 1.4: a rate-limited upload resumes where it stopped ──
+
+    /// A backend that acknowledges up to `budget` ops across push calls and
+    /// then refuses with 429 — like a relay rate limiter. Reports the
+    /// acknowledged count of the last call via push_accepted().
+    struct BudgetTransport {
+        inner: MemoryTransport,
+        budget: usize,
+        spent: usize,
+        limited: bool,
+        last_call_accepted: usize,
+    }
+
+    impl Transport for BudgetTransport {
+        fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+            self.last_call_accepted = 0;
+            if self.limited {
+                return Err(SyncError::RateLimited {
+                    retry_after_secs: Some(60),
+                });
+            }
+            let remaining = self.budget.saturating_sub(self.spent);
+            let n = remaining.min(ops.len());
+            if n < ops.len() {
+                // Accept the first n ops of this call, then refuse the rest.
+                let (head, _) = ops.split_at(n);
+                let accepted = self.inner.push(vault_id, head)?;
+                self.spent += accepted;
+                self.last_call_accepted = accepted;
+                self.limited = true;
+                return Err(SyncError::RateLimited {
+                    retry_after_secs: Some(60),
+                });
+            }
+            let accepted = self.inner.push(vault_id, ops)?;
+            self.spent += accepted;
+            self.last_call_accepted = accepted;
+            Ok(accepted)
+        }
+
+        fn pull(
+            &mut self,
+            vault_id: [u8; 16],
+            cursor: Option<[u8; 32]>,
+        ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+            self.inner.pull(vault_id, cursor)
+        }
+
+        fn put_head(
+            &mut self,
+            vault_id: [u8; 16],
+            head: &VaultHead,
+            expected_hash: [u8; 32],
+        ) -> Result<(), SyncError> {
+            self.inner.put_head(vault_id, head, expected_hash)
+        }
+
+        fn push_accepted(&self) -> usize {
+            self.last_call_accepted
+        }
+    }
+
+    #[test]
+    fn a_rate_limited_upload_resumes_where_it_stopped() {
+        // S2 review 1.4: the founder's probe. 250 ops, the backend accepts
+        // 100 and then answers 429. Before the fix the queue still had 250
+        // and every retry started from zero; with the default 60 pushes a
+        // minute an upload of ~6,000 ops would never finish.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let mut backend = BudgetTransport {
+            inner: MemoryTransport::new(),
+            budget: 100,
+            spent: 0,
+            limited: false,
+            last_call_accepted: 0,
+        };
+        let mut state = VaultSyncState::new(VAULT);
+        let mut hashes = Vec::new();
+        let mut parents: Vec<OpHash> = vec![];
+        for i in 1..=250u64 {
+            let op = fix.make_op(
+                i as u8,
+                DEV1,
+                &fix.dev1_key,
+                parents.clone(),
+                i,
+                OpKind::Update,
+                b"x",
+            );
+            let h = op.hash().unwrap();
+            hashes.push(h);
+            parents = vec![h];
+            state.enqueue(op);
+        }
+
+        // First sync: 100 accepted, then 429. The engine must drain exactly
+        // the 100 acknowledged ops and remember that no head names them.
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SyncError::RateLimited { .. }));
+        assert_eq!(
+            state.pending_len(),
+            150,
+            "only the unacknowledged ops remain queued"
+        );
+        assert!(state.head_unpublished(), "100 ops pushed, no head yet");
+        assert_eq!(backend.spent, 100);
+
+        // The caller waits Retry-After; the backend opens up again.
+        backend.limited = false;
+        backend.budget = 1000;
+
+        // Second sync: the remaining 150 push, the head is published, and a
+        // second device converges on the full history.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 150, "the upload continues where it stopped");
+        assert_eq!(state.pending_len(), 0);
+        assert!(!state.head_unpublished());
+        assert!(state.pinned_head().is_some());
+
+        let engine_b = SyncEngine::new(fix.registry.clone());
+        let mut state_b = VaultSyncState::new(VAULT);
+        sync(
+            &engine_b,
+            VAULT,
+            &mut state_b,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("second device syncs");
+        assert_eq!(state_b.dag().len(), 250, "B got the whole history");
+        for h in &hashes {
+            assert!(state_b.dag().has(h));
+        }
+    }
+
+    #[test]
+    fn queued_ops_the_relay_already_has_are_dropped_after_a_pull() {
+        // S2 review 1.4: after a pull, queued ops the relay already has
+        // leave the queue. Scenario: A produced op1 and queued it; an
+        // earlier push was acknowledged by the relay but the response was
+        // lost, so A still holds the op queued.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let mut backend = MemoryTransport::new();
+        let mut state = VaultSyncState::new(VAULT);
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        state.enqueue(op1.clone());
+        backend.push(VAULT, &[op1]).expect("the lost-response push");
+
+        // Next sync: the pull brings op1 back; the queued copy is dropped
+        // instead of being re-pushed.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 0, "nothing to re-push");
+        assert_eq!(state.pending_len(), 0, "the queued copy was discarded");
+        assert!(state.dag().has(&op1_hash));
     }
 }
