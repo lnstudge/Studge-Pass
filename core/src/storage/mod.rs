@@ -118,6 +118,20 @@ pub trait LocalStore {
         record: Option<&SyncStateRecord>,
         newly_accepted: &[OpHash],
     ) -> CoreResult<()>;
+
+    /// S2 review 1.2: persists a clock-held rebuild in ONE transaction —
+    /// removes the replaced ops and their acceptance marks, writes the new
+    /// ops (marked accepted), the local head and the sync state record.
+    /// Without this the old ops stay in the ops table and come back after
+    /// a restart. A failure leaves the old state complete.
+    fn replace_rebuilt_ops(
+        &mut self,
+        vault_id: &[u8; 16],
+        replaced: &[OpHash],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+    ) -> CoreResult<()>;
 }
 
 /// Rejects a store written by a newer build (no downgrade path).

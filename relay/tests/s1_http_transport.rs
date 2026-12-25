@@ -3541,7 +3541,7 @@ async fn fast_clock_holds_ops_then_rebuild_resyncs() {
     let rebuilt = engine
         .rebuild_clock_held(&mut state_a, &key_a, fix.dev_a_id, corrected.clone())
         .expect("rebuild");
-    assert_eq!(rebuilt, 2, "op2 and op3 rebuilt");
+    assert_eq!(rebuilt.rebuilt, 2, "op2 and op3 rebuilt");
     assert!(state_a.clock_held().is_empty());
     assert_eq!(state_a.pending_len(), 2);
     assert!(!state_a.dag().has(&op2_hash), "old op2 replaced");

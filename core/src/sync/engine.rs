@@ -260,6 +260,23 @@ pub struct SyncResult {
     pub clock_held: usize,
 }
 
+/// The outcome of [`SyncEngine::rebuild_clock_held`]: what the rebuild
+/// replaced, so the caller can persist the swap in ONE store transaction
+/// ([`LocalStore::replace_rebuilt_ops`](crate::storage::LocalStore)) —
+/// without it the old ops stay in the ops table and come back after a
+/// restart (S2 review 1.2).
+#[derive(Debug, Clone, Default)]
+pub struct RebuildOutcome {
+    /// Number of rebuilt ops.
+    pub rebuilt: usize,
+    /// Hashes of the old ops the rebuild replaced. These must be removed
+    /// from the store together with their acceptance marks.
+    pub replaced: Vec<OpHash>,
+    /// The new ops, parents before children (Lamport order). They are at
+    /// the head of the pending queue after the rebuild.
+    pub rebuilt_ops: Vec<StoredOp>,
+}
+
 /// The sync engine.
 ///
 /// One engine per device-registry.  Create one [`VaultSyncState`] per vault.
@@ -747,7 +764,7 @@ impl SyncEngine {
         signing_key: &crate::crypto::signing::SigningKeyPair,
         device_id: [u8; 16],
         now: Timestamp,
-    ) -> Result<usize, SyncError> {
+    ) -> Result<RebuildOutcome, SyncError> {
         const FUTURE_LIMIT_SECONDS: i64 = 24 * 3600;
         let vault_id = *state.dag.vault_id();
 
@@ -765,7 +782,7 @@ impl SyncEngine {
             }
         }
         if roots.is_empty() {
-            return Ok(0);
+            return Ok(RebuildOutcome::default());
         }
 
         // Every known op by hash: the DAG (all ops are reachable from the
@@ -873,7 +890,8 @@ impl SyncEngine {
         // One-step swap: the old DAG and queues are replaced only now that
         // the new subgraph is fully verified.
         let rebuilt_count = rebuilt.len();
-        let mut new_pending: Vec<StoredOp> = rebuilt;
+        let rebuilt_ops = rebuilt;
+        let mut new_pending: Vec<StoredOp> = rebuilt_ops.clone();
         new_pending.extend(
             state
                 .pending
@@ -881,10 +899,20 @@ impl SyncEngine {
                 .filter(|op| op.hash().map(|h| !in_set.contains(&h)).unwrap_or(true))
                 .cloned(),
         );
+        // S2 review 1.2: parents before children in the queue. Lamport
+        // order guarantees it (a parent's Lamport is always lower than its
+        // child's), and it keeps the queue deterministic for the store.
+        new_pending.sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
         state.dag = new_dag;
         state.pending = new_pending;
         state.clock_held.clear();
-        Ok(rebuilt_count)
+        let mut replaced: Vec<OpHash> = in_set.iter().copied().collect();
+        replaced.sort();
+        Ok(RebuildOutcome {
+            rebuilt: rebuilt_count,
+            replaced,
+            rebuilt_ops,
+        })
     }
 }
 
@@ -2740,5 +2768,222 @@ mod tests {
             ),
             "a new op from a removed device is refused, got {err:?}"
         );
+    }
+    // ── S2 review 1.2: rebuilt ops must not come back after a restart ──
+
+    /// A backend that refuses ops dated more than 24 h ahead of its own
+    /// clock, like the relay (S2-B.5).
+    struct FutureRefusingTransport {
+        inner: MemoryTransport,
+        server_now_unix: i64,
+    }
+
+    impl Transport for FutureRefusingTransport {
+        fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+            let refused: Vec<OpHash> = ops
+                .iter()
+                .filter(|op| op.op().created_at().unix_seconds() > self.server_now_unix + 24 * 3600)
+                .filter_map(|op| op.hash().ok())
+                .collect();
+            if !refused.is_empty() {
+                return Err(SyncError::OpsTooFarInFuture(refused));
+            }
+            self.inner.push(vault_id, ops)
+        }
+
+        fn pull(
+            &mut self,
+            vault_id: [u8; 16],
+            cursor: Option<[u8; 32]>,
+        ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+            self.inner.pull(vault_id, cursor)
+        }
+
+        fn put_head(
+            &mut self,
+            vault_id: [u8; 16],
+            head: &VaultHead,
+            expected_hash: [u8; 32],
+        ) -> Result<(), SyncError> {
+            self.inner.put_head(vault_id, head, expected_hash)
+        }
+    }
+
+    #[test]
+    fn rebuilt_ops_do_not_come_back_after_a_restart() {
+        // S2 review 1.2: the founder's probe. Hold, rebuild, save, reopen,
+        // sync, then sync a second device. Before the fix the old ops stayed
+        // in the ops table: 2 ops in memory after the rebuild, 3 ops and a
+        // false conflict after reopening, and the next sync published a head
+        // naming the old op so the second device failed with
+        // HeadReferencesUnknownOp.
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let server_now = now().unix_seconds();
+        let mut backend = FutureRefusingTransport {
+            inner: MemoryTransport::new(),
+            server_now_unix: server_now,
+        };
+
+        // Device A: op1 dated normally, op2 dated 25 h ahead (fast clock).
+        let mut state = VaultSyncState::new(VAULT);
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        let fast = Timestamp::from_unix_seconds(server_now + 25 * 3600).expect("fast ts");
+        let payload = Op::seal_payload(&fix.vk, &VAULT, &ITEM, OpKind::Update, b"v2").unwrap();
+        let op2 = Op::new(
+            VAULT,
+            [2u8; 16],
+            vec![op1_hash],
+            2,
+            DEV1,
+            fast,
+            OpKind::Update,
+            Some(ITEM),
+            payload,
+        )
+        .unwrap()
+        .sign(&fix.dev1_key)
+        .unwrap();
+        let op2_hash = op2.hash().unwrap();
+        state.enqueue(op1.clone());
+        state.enqueue(op2.clone());
+
+        // First sync: op1 pushes, op2 is refused and held (readable locally).
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1, "the healthy op pushes");
+        assert_eq!(result.clock_held, 1, "the future-dated op is held");
+        assert!(state.dag().has(&op2_hash), "held op stays readable");
+
+        // Save the state, as the caller does after every sync.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::SqliteStore::open(&dir.path().join("vault.db")).unwrap();
+        let local_head = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            state.dag().heads(),
+            state.dag().len() as u64,
+            state.dag().lamport_max(),
+            now(),
+        )
+        .unwrap();
+        let record = state.to_record();
+        store
+            .commit_sync_point(
+                &VAULT,
+                &[op1.clone(), op2.clone()],
+                Some(&local_head),
+                Some(&record),
+                &[op1_hash, op2_hash],
+            )
+            .unwrap();
+
+        // Clock corrected: rebuild the held op.
+        let corrected = now();
+        let outcome = engine
+            .rebuild_clock_held(&mut state, &fix.dev1_key, DEV1, corrected.clone())
+            .expect("rebuild");
+        assert_eq!(outcome.rebuilt, 1);
+        assert_eq!(outcome.replaced, vec![op2_hash]);
+        let op2r_hash = outcome.rebuilt_ops[0].hash().unwrap();
+        assert_ne!(op2r_hash, op2_hash, "new op id and hash");
+
+        // Persist the swap in ONE transaction.
+        let new_head = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            state.dag().heads(),
+            state.dag().len() as u64,
+            state.dag().lamport_max(),
+            corrected,
+        )
+        .unwrap();
+        let new_record = state.to_record();
+        store
+            .replace_rebuilt_ops(
+                &VAULT,
+                &outcome.replaced,
+                &outcome.rebuilt_ops,
+                Some(&new_head),
+                Some(&new_record),
+            )
+            .expect("replace");
+
+        // Reopen: only the new ops are on disk — the old op and its
+        // acceptance mark are gone.
+        let stored_ops = store.list_ops(&VAULT).unwrap();
+        assert_eq!(stored_ops.len(), 2, "op1 + rebuilt op2 only");
+        assert!(
+            !stored_ops.iter().any(|o| o.hash().unwrap() == op2_hash),
+            "old op removed from the ops table"
+        );
+        let accepted: std::collections::BTreeSet<OpHash> = store
+            .list_accepted_ops(&VAULT)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(!accepted.contains(&op2_hash), "old acceptance mark removed");
+        assert!(accepted.contains(&op2r_hash), "rebuilt op marked accepted");
+
+        // Restore the state exactly like a restart would.
+        let mut dag = Dag::new(VAULT);
+        for op in &stored_ops {
+            let h = op.hash().unwrap();
+            if accepted.contains(&h) {
+                dag.add_accepted(op.clone(), &fix.registry).unwrap();
+            } else {
+                dag.add(op.clone(), &fix.registry).unwrap();
+            }
+        }
+        let record = store.get_sync_state(&VAULT).unwrap().expect("record");
+        let mut restored = VaultSyncState::from_record(record, dag, accepted);
+        assert_eq!(restored.dag().len(), 2, "no false third op after reopen");
+        assert_eq!(restored.pending_len(), 1, "the rebuilt op is queued");
+        assert!(restored.clock_held().is_empty());
+        assert_eq!(
+            restored.dag().heads(),
+            vec![op2r_hash],
+            "a single linear tip — the old op would add a competing version"
+        );
+
+        // Sync after the restart: the rebuilt op pushes and the head names
+        // only ops the relay has.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut restored,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1);
+        assert_eq!(restored.pending_len(), 0);
+
+        // A second device syncs and converges — no HeadReferencesUnknownOp.
+        let engine_b = SyncEngine::new(fix.registry.clone());
+        let mut state_b = VaultSyncState::new(VAULT);
+        sync(
+            &engine_b,
+            VAULT,
+            &mut state_b,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("second device syncs");
+        assert!(state_b.dag().has(&op1_hash));
+        assert!(state_b.dag().has(&op2r_hash), "B got the rebuilt op");
+        assert!(!state_b.dag().has(&op2_hash), "B never sees the old op");
     }
 }

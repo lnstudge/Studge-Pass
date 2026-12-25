@@ -178,6 +178,37 @@ impl LocalStore for MemoryStore {
         }
         Ok(())
     }
+
+    fn replace_rebuilt_ops(
+        &mut self,
+        vault_id: &[u8; 16],
+        replaced: &[OpHash],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+    ) -> CoreResult<()> {
+        // S2 review 1.2: apply to a clone and swap only on success, so a
+        // failure leaves the old state complete (the SQLite store gets the
+        // same guarantee from its transaction).
+        let mut next = self.clone();
+        for hash in replaced {
+            next.ops.remove(&(*vault_id, *hash));
+            next.accepted.remove(&(*vault_id, *hash));
+        }
+        for op in ops {
+            let hash = op.hash()?;
+            next.ops.insert((*vault_id, hash), op.clone());
+            next.accepted.insert((*vault_id, hash));
+        }
+        if let Some(head) = head {
+            next.heads.insert(*vault_id, head.clone());
+        }
+        if let Some(record) = record {
+            next.sync_state.insert(*vault_id, record.clone());
+        }
+        *self = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

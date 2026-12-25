@@ -504,6 +504,78 @@ impl LocalStore for SqliteStore {
             .map_err(|_| CoreError::StorageFailure)?;
         Ok(())
     }
+
+    fn replace_rebuilt_ops(
+        &mut self,
+        vault_id: &[u8; 16],
+        replaced: &[OpHash],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+    ) -> CoreResult<()> {
+        // S2 review 1.2: one transaction. A failure anywhere rolls back,
+        // so the old state (old ops, old marks, old head, old record)
+        // stays complete.
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        for hash in replaced {
+            transaction
+                .execute(
+                    "DELETE FROM ops WHERE vault_id = ?1 AND hash = ?2",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+            transaction
+                .execute(
+                    "DELETE FROM accepted_ops WHERE vault_id = ?1 AND hash = ?2",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        for op in ops {
+            let hash = op.hash()?;
+            let body = op.to_cbor()?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        vault_id.to_vec(),
+                        hash.to_vec(),
+                        op.op().lamport() as i64,
+                        body
+                    ],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(head) = head {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), head.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(record) = record {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), record.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
