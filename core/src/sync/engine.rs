@@ -60,6 +60,15 @@ pub struct VaultSyncState {
     /// Never derived from DAG tips or from ops this device pushed — only set
     /// when `transport.pull` returns at least one op.
     last_pull_cursor: Option<OpHash>,
+    /// S2-C.6: hashes of ops this device has verified and accepted. These
+    /// are never re-judged by revocation time on reopen or re-fetch (their
+    /// signatures are still checked); the set is persisted in the store's
+    /// accepted-op table and restored into the state on load.
+    accepted: std::collections::BTreeSet<OpHash>,
+    /// S2-C.5: ops were pushed and acknowledged but no head naming them has
+    /// been published yet. Persisted in the sync state record so a restart
+    /// still publishes the head even with an empty queue.
+    head_unpublished: bool,
 }
 
 impl VaultSyncState {
@@ -72,6 +81,8 @@ impl VaultSyncState {
             clock_held: Vec::new(),
             is_tofu: true,
             last_pull_cursor: None,
+            accepted: std::collections::BTreeSet::new(),
+            head_unpublished: false,
         }
     }
 
@@ -89,6 +100,8 @@ impl VaultSyncState {
             clock_held: Vec::new(),
             is_tofu: false,
             last_pull_cursor: None,
+            accepted: std::collections::BTreeSet::new(),
+            head_unpublished: false,
         }
     }
 
@@ -157,7 +170,71 @@ impl VaultSyncState {
     fn drain_pending(&mut self) -> Vec<StoredOp> {
         std::mem::take(&mut self.pending)
     }
+
+    /// S2-C.6: the hashes of ops this device has verified and accepted.
+    pub fn accepted_ops(&self) -> &std::collections::BTreeSet<OpHash> {
+        &self.accepted
+    }
+
+    /// S2-C.6: records an op hash as verified and accepted by this device.
+    pub fn mark_accepted(&mut self, hash: OpHash) {
+        self.accepted.insert(hash);
+    }
+
+    /// S2-C.5: whether ops were acknowledged but no head naming them has
+    /// been published yet.
+    pub fn head_unpublished(&self) -> bool {
+        self.head_unpublished
+    }
+
+    /// S2-C.1: exports the persistent part of this state. The DAG itself is
+    /// stored op-by-op; the local head via `LocalStore::put_head`.
+    pub fn to_record(&self) -> crate::sync::SyncStateRecord {
+        crate::sync::SyncStateRecord {
+            pending: self.pending.clone(),
+            clock_held: self.clock_held.clone(),
+            last_pull_cursor: self.last_pull_cursor,
+            is_tofu: self.is_tofu,
+            pinned_head: self.pinned_head.clone(),
+            head_unpublished: self.head_unpublished,
+        }
+    }
+
+    /// S2-C.1: rebuilds a state from the persistent record, the stored DAG
+    /// and the stored accepted-op set. `dag` must already contain every
+    /// stored op (loaded with the acceptance rules of S2-C.6).
+    pub fn from_record(
+        record: crate::sync::SyncStateRecord,
+        dag: Dag,
+        accepted: std::collections::BTreeSet<OpHash>,
+    ) -> Self {
+        Self {
+            dag,
+            pinned_head: record.pinned_head,
+            pending: record.pending,
+            clock_held: record.clock_held,
+            is_tofu: record.is_tofu,
+            last_pull_cursor: record.last_pull_cursor,
+            accepted,
+            head_unpublished: record.head_unpublished,
+        }
+    }
 }
+
+/// The result of one pull+stage+head-check attempt inside
+/// [`SyncEngine::sync`]: the pulled ops, the staged DAG, whether the head
+/// advanced, the new pinned head, and the ops newly accepted by this
+/// device (S2-C.6).
+type PullAttempt = Result<
+    (
+        crate::sync::transport::VaultOps,
+        Dag,
+        bool,
+        Option<VaultHead>,
+        Vec<OpHash>,
+    ),
+    SyncError,
+>;
 
 /// The result of a single sync cycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,18 +273,36 @@ impl SyncEngine {
         Self { devices }
     }
 
-    /// Stages a slice of ops into `dag`, returning the first error encountered.
+    /// Stages a slice of ops into `dag`, returning the first error encountered
+    /// and the hashes of ops newly accepted by this device.
     ///
-    /// Extracted so the cursor-retry path can call it twice without duplicating
-    /// the error-mapping logic.
+    /// S2-C.6: an op whose hash is already in `accepted` was verified and
+    /// accepted by this device before — it is inserted with the revocation
+    /// time skipped (signature still checked), so a device removed after its
+    /// ops were accepted does not invalidate its own history on re-fetch.
+    /// Every other op goes through the full check. Extracted so the
+    /// cursor-retry path can call it twice without duplicating the
+    /// error-mapping logic.
     fn stage_ops(
         ops: &[StoredOp],
         dag: &mut Dag,
         devices: &DeviceRegistry,
-    ) -> Result<(), SyncError> {
+        accepted: &std::collections::BTreeSet<OpHash>,
+    ) -> Result<Vec<OpHash>, SyncError> {
+        let mut newly = Vec::new();
         for op in ops {
-            match dag.add(op.clone(), devices) {
-                Ok(_) => {}
+            let hash = op.hash().map_err(|_| SyncError::MalformedPayload)?;
+            let result = if accepted.contains(&hash) {
+                dag.add_accepted(op.clone(), devices)
+            } else {
+                dag.add(op.clone(), devices)
+            };
+            match result {
+                Ok(_) => {
+                    if !accepted.contains(&hash) {
+                        newly.push(hash);
+                    }
+                }
                 Err(CoreError::UnknownParent) => return Err(SyncError::MissingParent),
                 Err(CoreError::OpVerificationFailed) => {
                     return Err(SyncError::OpVerificationFailed)
@@ -222,7 +317,7 @@ impl SyncEngine {
                 Err(_) => return Err(SyncError::OpVerificationFailed),
             }
         }
-        Ok(())
+        Ok(newly)
     }
 
     /// Runs a full sync cycle for one vault.
@@ -283,38 +378,50 @@ impl SyncEngine {
         const MAX_PULL_ROUNDS_PER_SYNC: usize = 1_000;
 
         // Run one pull+stage+head-check attempt.  Returns Ok with
-        // (remote, staged_dag, head_advanced, new_pin) or a SyncError.
-        // `state` is a parameter, not a capture, so the pull loop can
-        // commit between rounds.
+        // (remote, staged_dag, head_advanced, new_pin, newly_accepted) or a
+        // SyncError. `state` is a parameter, not a capture, so the pull
+        // loop can commit between rounds.
         let attempt = |state: &VaultSyncState,
                        cursor: Option<OpHash>,
                        transport: &mut dyn Transport|
-         -> Result<
-            (
-                crate::sync::transport::VaultOps,
-                Dag,
-                bool,
-                Option<VaultHead>,
-            ),
-            SyncError,
-        > {
+         -> PullAttempt {
             let remote = transport.pull(vault_id, cursor)?;
             let mut staged = state.dag.clone();
-            Self::stage_ops(&remote.ops, &mut staged, &self.devices)?;
+            let newly_accepted =
+                Self::stage_ops(&remote.ops, &mut staged, &self.devices, &state.accepted)?;
 
             // A truncated pull carries no remote head; head checks cannot run
             // yet. The ops are staged and the engine's pull loop commits them
             // and continues from the advanced cursor. Nothing is pushed and
             // no head is published until a pull completes.
             if remote.more {
-                return Ok((remote, staged, false, None));
+                return Ok((remote, staged, false, None, newly_accepted));
             }
 
             let mut head_advanced: bool = false;
             let new_pin: Option<VaultHead> = match remote.head {
                 Some(ref rh) => {
-                    rh.verify(&self.devices)
-                        .map_err(|_| SyncError::OpVerificationFailed)?;
+                    // S2-C.6: a head byte-identical to the one this device
+                    // already pinned was verified when it was first
+                    // accepted — same canonical bytes including the
+                    // signature — so it is not re-judged by revocation time
+                    // on re-fetch (a device removed after its head was
+                    // accepted does not break this device's sync). The
+                    // comparison uses the full encoding, not the body hash,
+                    // so a re-signed or altered head still goes through the
+                    // full check and is refused.
+                    let already_pinned = state
+                        .pinned_head
+                        .as_ref()
+                        .map(|p| match (p.to_cbor(), rh.to_cbor()) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => false,
+                        })
+                        .unwrap_or(false);
+                    if !already_pinned {
+                        rh.verify(&self.devices)
+                            .map_err(|_| SyncError::OpVerificationFailed)?;
+                    }
                     if rh.vault_id() != &vault_id {
                         return Err(SyncError::VaultMismatch);
                     }
@@ -351,7 +458,7 @@ impl SyncEngine {
                     None
                 }
             };
-            Ok((remote, staged, head_advanced, new_pin))
+            Ok((remote, staged, head_advanced, new_pin, newly_accepted))
         };
 
         let mut pulled = 0usize;
@@ -404,7 +511,7 @@ impl SyncEngine {
                 result = attempt(state, cursor_used, transport);
             }
 
-            let (remote, staged_dag, round_advanced, new_pin) = result?;
+            let (remote, staged_dag, round_advanced, new_pin, newly_accepted) = result?;
             pulled += remote.ops.len();
             head_advanced |= round_advanced;
 
@@ -412,6 +519,9 @@ impl SyncEngine {
             // truncated pull: the ops are verified and the cursor moves to
             // the last op returned, so the next round continues from there.
             state.dag = staged_dag;
+            // S2-C.6: ops verified and accepted in this round join the
+            // acceptance set (persisted by the caller with the sync record).
+            state.accepted.extend(newly_accepted);
             if let Some(h) = new_pin {
                 state.pinned_head = Some(h);
             }
@@ -446,131 +556,166 @@ impl SyncEngine {
         // are never pushed either — their parents are not on the backend.
         let pending = state.drain_pending();
         let mut pushed = 0usize;
-        if !pending.is_empty() {
-            // Add locally-produced ops to the committed DAG before signing the
-            // new head. Held ops stay in the DAG: they are locally verified
-            // and must remain readable until they are rebuilt.
-            for op in &pending {
-                match state.dag.add(op.clone(), &self.devices) {
-                    Ok(_) | Err(CoreError::DuplicateOp) => {}
-                    Err(e) => {
-                        // Our own op failed DAG validation — logic error.
-                        state.pending = pending; // restore
-                        return Err(SyncError::from(e));
-                    }
+        // Add locally-produced ops to the committed DAG before signing the
+        // new head. Held ops stay in the DAG: they are locally verified
+        // and must remain readable until they are rebuilt.
+        for op in &pending {
+            match state.dag.add(op.clone(), &self.devices) {
+                Ok(_) | Err(CoreError::DuplicateOp) => {}
+                Err(e) => {
+                    // Our own op failed DAG validation — logic error.
+                    state.pending = pending; // restore
+                    return Err(SyncError::from(e));
                 }
             }
+        }
 
-            // Ops descending from clock-held ops are blocked: their parents
-            // are not on the backend, so pushing them would orphan them there.
-            let (mut to_push, blocked) = partition_blocked(pending, &state.clock_held);
-            state.clock_held.extend(blocked);
+        // Ops descending from clock-held ops are blocked: their parents
+        // are not on the backend, so pushing them would orphan them there.
+        let (to_push, blocked) = partition_blocked(pending, &state.clock_held);
+        state.clock_held.extend(blocked);
 
-            // Push, holding back refused ops and their dependents. Bounded:
-            // every refusal holds back at least one op, so the loop runs at
-            // most as many times as there are ops.
-            while !to_push.is_empty() {
-                match transport.push(vault_id, &to_push) {
-                    Ok(n) => {
-                        pushed += n;
-                        break;
+        // S2-C.5: push, holding back refused ops and their dependents.
+        // Acknowledged ops leave the queue IMMEDIATELY (queue.drain), so a
+        // retry never starts from zero and a crash after the push cannot
+        // duplicate them. Bounded: every refusal holds back at least one
+        // op, so the loop runs at most as many times as there are ops.
+        let mut queue = to_push;
+        while !queue.is_empty() {
+            match transport.push(vault_id, &queue) {
+                Ok(n) => {
+                    if n == 0 || n > queue.len() {
+                        // A backend that accepts nothing, or more than it
+                        // was sent, is lying or buggy — keep every
+                        // unacknowledged op queued and fail loudly.
+                        state.pending = queue;
+                        return Err(SyncError::Io(
+                            "push returned an invalid accepted count".into(),
+                        ));
                     }
-                    Err(SyncError::OpsTooFarInFuture(hashes)) => {
-                        // Validate BEFORE consuming the queue: a backend
-                        // that names hashes it was never sent is lying or
-                        // buggy — keep every op queued and fail loudly
-                        // rather than loop or drop anything.
-                        let sent: std::collections::BTreeSet<OpHash> =
-                            to_push.iter().filter_map(|op| op.hash().ok()).collect();
-                        if hashes.is_empty() || hashes.iter().any(|h| !sent.contains(h)) {
-                            state.pending = to_push;
-                            return Err(SyncError::MalformedPayload);
-                        }
-                        let (held, rest) = partition_refused(to_push, &hashes);
-                        state.clock_held.extend(held);
-                        to_push = rest;
+                    pushed += n;
+                    queue.drain(..n);
+                }
+                Err(SyncError::OpsTooFarInFuture(hashes)) => {
+                    // Validate BEFORE consuming the queue: a backend
+                    // that names hashes it was never sent is lying or
+                    // buggy — keep every op queued and fail loudly
+                    // rather than loop or drop anything.
+                    let sent: std::collections::BTreeSet<OpHash> =
+                        queue.iter().filter_map(|op| op.hash().ok()).collect();
+                    if hashes.is_empty() || hashes.iter().any(|h| !sent.contains(h)) {
+                        state.pending = queue;
+                        return Err(SyncError::MalformedPayload);
                     }
-                    Err(e) => {
-                        // Network/IO error: re-queue what has not been held.
-                        // Ops the backend already accepted are deduplicated
-                        // on the retry.
-                        state.pending = to_push;
-                        return Err(e);
+                    let (held, rest) = partition_refused(queue, &hashes);
+                    state.clock_held.extend(held);
+                    queue = rest;
+                }
+                Err(e) => {
+                    // S2-C.5: only the UNACKNOWLEDGED ops return to the
+                    // queue. Ops the backend already acknowledged stay
+                    // accepted; if no head names them yet, remember that
+                    // so a restart still publishes the head (this also
+                    // covers 429 RateLimited — the caller waits
+                    // Retry-After instead of retrying blindly).
+                    if pushed > 0 {
+                        state.head_unpublished = true;
                     }
+                    state.pending = queue;
+                    return Err(e);
                 }
             }
+        }
 
-            // Build and publish a new head from the current DAG — but only
-            // over tips that do not descend from clock-held ops: a head
-            // naming an op the backend never accepted would leave every other
-            // device with an unreachable tip (S2-B.5). With nothing held this
-            // is exactly the whole DAG, as before.
-            let held_hashes: Vec<OpHash> = state
-                .clock_held
-                .iter()
-                .filter_map(|op| op.hash().ok())
-                .collect();
-            let clean_tips: Vec<OpHash> = state
+        // ── Step 6: publish a head whenever the local tips are not covered
+        // by the server head — even with an empty queue (S2-C.5). A head is
+        // published only over tips that do not descend from clock-held ops:
+        // a head naming an op the backend never accepted would leave every
+        // other device with an unreachable tip (S2-B.5).
+        let held_hashes: Vec<OpHash> = state
+            .clock_held
+            .iter()
+            .filter_map(|op| op.hash().ok())
+            .collect();
+        let clean_tips: Vec<OpHash> = state
+            .dag
+            .heads()
+            .into_iter()
+            .filter(|tip| !held_hashes.iter().any(|h| state.dag.is_ancestor(h, tip)))
+            .collect();
+        // The server head covers a local tip when that tip already belongs
+        // to the history the server head names (the tip equals a server
+        // tip or is an ancestor of one).
+        let covered = !clean_tips.is_empty()
+            && match state.pinned_head.as_ref() {
+                Some(pin) => clean_tips.iter().all(|tip| {
+                    pin.heads().iter().any(|server_tip| {
+                        server_tip == tip || state.dag.is_ancestor(tip, server_tip)
+                    })
+                }),
+                None => false,
+            };
+        if covered {
+            // The server head already names every local tip: nothing to
+            // publish, and any earlier "pushed but not published" state is
+            // resolved by the head the server already serves.
+            state.head_unpublished = false;
+        } else if !clean_tips.is_empty() {
+            // The counters describe exactly the history the head names.
+            let reachable = state
                 .dag
-                .heads()
-                .into_iter()
-                .filter(|tip| !held_hashes.iter().any(|h| state.dag.is_ancestor(h, tip)))
-                .collect();
-            if !clean_tips.is_empty() {
-                // The counters describe exactly the history the head names.
-                let reachable = state
-                    .dag
-                    .reachable_from(&clean_tips)
-                    .map_err(SyncError::from)?;
-                let op_count = reachable.len() as u64;
-                let lamport_max = reachable
-                    .iter()
-                    .filter_map(|h| state.dag.get(h))
-                    .map(|op| op.op().lamport())
-                    .max()
-                    .unwrap_or(0);
-                let new_head = VaultHead::create(
-                    signing_key,
-                    vault_id,
-                    device_id,
-                    clean_tips,
-                    op_count,
-                    lamport_max,
-                    now,
-                )
-                .map_err(|_| SyncError::MalformedPayload)?;
+                .reachable_from(&clean_tips)
+                .map_err(SyncError::from)?;
+            let op_count = reachable.len() as u64;
+            let lamport_max = reachable
+                .iter()
+                .filter_map(|h| state.dag.get(h))
+                .map(|op| op.op().lamport())
+                .max()
+                .unwrap_or(0);
+            let new_head = VaultHead::create(
+                signing_key,
+                vault_id,
+                device_id,
+                clean_tips,
+                op_count,
+                lamport_max,
+                now,
+            )
+            .map_err(|_| SyncError::MalformedPayload)?;
 
-                let expected = state
-                    .pinned_head
-                    .as_ref()
-                    .and_then(|h| h.hash().ok())
-                    .unwrap_or(NO_HEAD);
+            let expected = state
+                .pinned_head
+                .as_ref()
+                .and_then(|h| h.hash().ok())
+                .unwrap_or(NO_HEAD);
 
-                match transport.put_head(vault_id, &new_head, expected) {
-                    Ok(()) => {
-                        state.pinned_head = Some(new_head);
-                        head_advanced = true;
-                    }
-                    Err(SyncError::ForkDetected) => {
-                        // Another device raced us; re-queue and let the next
-                        // sync cycle resolve.
-                        state.pending = to_push;
-                        return Ok(SyncResult {
-                            pulled,
-                            pushed,
-                            head_advanced,
-                            is_tofu: state.is_tofu,
-                            clock_skew_warning: clock_skew_warning(
-                                transport.server_time(),
-                                local_unix,
-                            ),
-                            clock_held: state.clock_held.len(),
-                        });
-                    }
-                    Err(e) => {
-                        state.pending = to_push; // re-queue on I/O error
-                        return Err(e);
-                    }
+            match transport.put_head(vault_id, &new_head, expected) {
+                Ok(()) => {
+                    state.pinned_head = Some(new_head);
+                    state.head_unpublished = false;
+                    head_advanced = true;
+                }
+                Err(SyncError::ForkDetected) => {
+                    // Another device raced us (HTTP 409 on put_head). The
+                    // pushed ops are acknowledged — they are NOT re-queued
+                    // (S2-C.5) — but no head names them yet, so the next
+                    // sync cycle must publish one after pulling the winner.
+                    state.head_unpublished = true;
+                    return Ok(SyncResult {
+                        pulled,
+                        pushed,
+                        head_advanced,
+                        is_tofu: state.is_tofu,
+                        clock_skew_warning: clock_skew_warning(transport.server_time(), local_unix),
+                        clock_held: state.clock_held.len(),
+                    });
+                }
+                Err(e) => {
+                    // I/O error (or 429): the acknowledged ops stay
+                    // accepted; remember that no head names them yet.
+                    state.head_unpublished = true;
+                    return Err(e);
                 }
             }
         }
@@ -814,6 +959,7 @@ mod tests {
     use crate::crypto::signing::{DeviceCertificate, SigningKeyPair};
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, OpKind};
+    use crate::storage::LocalStore;
     use crate::sync::memory::MemoryTransport;
 
     const ACCOUNT: [u8; 16] = [0xAA; 16];
@@ -2143,5 +2289,456 @@ mod tests {
                 now()
             );
         }
+    }
+    // ── S2-C.5: acknowledged ops, head-unpublished state, 429 ──────────
+
+    /// A backend whose put_head can be made to fail (crash between push
+    /// and put_head) or to answer 409 once, while push keeps working.
+    struct FlakyHeadTransport {
+        inner: MemoryTransport,
+        fail_put_head: bool,
+        fork_once: bool,
+        put_head_calls: usize,
+    }
+
+    impl FlakyHeadTransport {
+        fn new() -> Self {
+            Self {
+                inner: MemoryTransport::new(),
+                fail_put_head: false,
+                fork_once: false,
+                put_head_calls: 0,
+            }
+        }
+    }
+
+    impl Transport for FlakyHeadTransport {
+        fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+            self.inner.push(vault_id, ops)
+        }
+
+        fn pull(
+            &mut self,
+            vault_id: [u8; 16],
+            cursor: Option<[u8; 32]>,
+        ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+            self.inner.pull(vault_id, cursor)
+        }
+
+        fn put_head(
+            &mut self,
+            vault_id: [u8; 16],
+            head: &VaultHead,
+            expected_hash: [u8; 32],
+        ) -> Result<(), SyncError> {
+            self.put_head_calls += 1;
+            if self.fail_put_head {
+                return Err(SyncError::Io("simulated crash before put_head".into()));
+            }
+            if self.fork_once {
+                self.fork_once = false;
+                return Err(SyncError::ForkDetected);
+            }
+            self.inner.put_head(vault_id, head, expected_hash)
+        }
+    }
+
+    #[test]
+    fn crash_between_push_and_put_head_still_publishes_on_the_next_sync() {
+        // S2-C.5: the founder's crash case. The push is acknowledged, the
+        // app stops before put_head. The acknowledged ops must NOT return
+        // to the queue, and the next sync — with an EMPTY queue — must
+        // still publish a head naming them, or other devices would never
+        // see the ops.
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let mut transport = FlakyHeadTransport::new();
+        let mut state = VaultSyncState::new(VAULT);
+        let op = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let hash = op.hash().unwrap();
+        state.enqueue(op);
+
+        // First sync: push succeeds, put_head "crashes".
+        transport.fail_put_head = true;
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SyncError::Io(_)));
+        assert_eq!(
+            state.pending_len(),
+            0,
+            "acknowledged ops must not be re-queued (S2-C.5)"
+        );
+        assert!(
+            state.head_unpublished(),
+            "ops pushed, head not yet published must be remembered"
+        );
+
+        // Restart: the state is restored from the record (S2-C.1) with an
+        // empty queue but the head-unpublished flag set.
+        let record = state.to_record();
+        assert!(record.head_unpublished);
+        assert!(record.pending.is_empty());
+        let dag = state.dag().clone();
+        let accepted = state.accepted_ops().clone();
+        let mut restored = VaultSyncState::from_record(record, dag, accepted);
+
+        // Second sync: no queue, but the head must still be published.
+        transport.fail_put_head = false;
+        let calls_before = transport.put_head_calls;
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut restored,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert!(
+            transport.put_head_calls > calls_before,
+            "a head must be published even with an empty queue"
+        );
+        assert!(!restored.head_unpublished());
+        assert!(result.head_advanced);
+        // The published head names the pushed op.
+        let pin = restored.pinned_head().expect("pinned head");
+        assert!(pin.heads().contains(&hash));
+    }
+
+    #[test]
+    fn a_409_on_put_head_keeps_acknowledged_ops_out_of_the_queue() {
+        // S2-C.5: put_head answers 409 (another device raced us). The
+        // acknowledged ops stay accepted — they are not re-queued — and
+        // the next sync publishes after pulling the winner.
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let mut transport = FlakyHeadTransport::new();
+        transport.fork_once = true;
+        let mut state = VaultSyncState::new(VAULT);
+        state.enqueue(fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1"));
+
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1);
+        assert_eq!(state.pending_len(), 0, "acknowledged ops are not re-queued");
+        assert!(state.head_unpublished());
+
+        // Next sync: the queue is empty; the engine pulls (the backend
+        // holds the op) and publishes the head.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert!(!state.head_unpublished());
+        assert!(state.pinned_head().is_some());
+        assert_eq!(state.pending_len(), 0);
+        let _ = result;
+    }
+
+    struct RateLimitedTransport {
+        inner: MemoryTransport,
+        limited: bool,
+    }
+
+    impl Transport for RateLimitedTransport {
+        fn push(&mut self, vault_id: [u8; 16], ops: &[StoredOp]) -> Result<usize, SyncError> {
+            if self.limited {
+                return Err(SyncError::RateLimited {
+                    retry_after_secs: Some(60),
+                });
+            }
+            self.inner.push(vault_id, ops)
+        }
+
+        fn pull(
+            &mut self,
+            vault_id: [u8; 16],
+            cursor: Option<[u8; 32]>,
+        ) -> Result<crate::sync::transport::VaultOps, SyncError> {
+            self.inner.pull(vault_id, cursor)
+        }
+
+        fn put_head(
+            &mut self,
+            vault_id: [u8; 16],
+            head: &VaultHead,
+            expected_hash: [u8; 32],
+        ) -> Result<(), SyncError> {
+            self.inner.put_head(vault_id, head, expected_hash)
+        }
+    }
+
+    #[test]
+    fn a_rate_limited_push_keeps_the_queue_and_carries_retry_after() {
+        // S2-C.5: 429 + Retry-After. Nothing is dropped, nothing is
+        // retried blindly — the error carries the delay for the caller.
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let mut transport = RateLimitedTransport {
+            inner: MemoryTransport::new(),
+            limited: true,
+        };
+        let mut state = VaultSyncState::new(VAULT);
+        state.enqueue(fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1"));
+
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        match err {
+            SyncError::RateLimited { retry_after_secs } => {
+                assert_eq!(retry_after_secs, Some(60))
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert_eq!(state.pending_len(), 1, "the op stays queued");
+
+        // After the wait, the same op syncs without duplication.
+        transport.limited = false;
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1);
+        assert_eq!(state.pending_len(), 0);
+    }
+
+    // ── S2-C.1: the sync state record survives a restart ───────────────
+
+    #[test]
+    fn the_sync_state_record_restores_every_field_after_a_restart() {
+        // S2-C.1: pending queue, pull cursor, TOFU flag, last verified
+        // server head and the head-unpublished flag all survive a restart
+        // through the store, and the server head stays separate from the
+        // local head.
+        let fix = Fixture::new();
+        let engine = fix.engine();
+        let mut backend = MemoryTransport::new();
+        let mut store = crate::storage::MemoryStore::new();
+
+        // Device 1 creates an op and syncs it (head published).
+        let mut state = VaultSyncState::new(VAULT);
+        let op = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let hash = op.hash().unwrap();
+        state.enqueue(op.clone());
+        sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert!(state.pinned_head().is_some());
+
+        // A second op stays pending (offline edit) and the cursor is set.
+        let op2 = fix.make_op(2, DEV1, &fix.dev1_key, vec![hash], 2, OpKind::Update, b"v2");
+        state.enqueue(op2.clone());
+        state.confirm_head();
+
+        // Persist: ops + local head + record + acceptance in one commit.
+        let local_head = state.pinned_head().expect("head").clone();
+        let record = state.to_record();
+        store
+            .commit_sync_point(
+                &VAULT,
+                &[op.clone(), op2.clone()],
+                Some(&local_head),
+                Some(&record),
+                &[hash],
+            )
+            .unwrap();
+
+        // Restart: load ops into a fresh DAG, restore the record.
+        let mut dag = crate::oplog::dag::Dag::new(VAULT);
+        for stored in store.list_ops(&VAULT).unwrap() {
+            dag.add(stored, &fix.registry).unwrap();
+        }
+        let accepted: std::collections::BTreeSet<OpHash> = store
+            .list_accepted_ops(&VAULT)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let loaded_record = store.get_sync_state(&VAULT).unwrap().expect("record");
+        let restored = VaultSyncState::from_record(loaded_record, dag, accepted);
+
+        assert_eq!(restored.pending_len(), 1, "pending queue restored");
+        assert_eq!(restored.pending()[0].hash().unwrap(), op2.hash().unwrap());
+        assert!(!restored.is_tofu(), "TOFU flag restored (confirmed)");
+        assert_eq!(
+            restored.pinned_head().expect("pin").hash().unwrap(),
+            local_head.hash().unwrap(),
+            "server head restored"
+        );
+        // The local head in the store is a separate record.
+        assert_eq!(
+            store
+                .get_head(&VAULT)
+                .unwrap()
+                .expect("local head")
+                .hash()
+                .unwrap(),
+            local_head.hash().unwrap()
+        );
+        assert!(restored.accepted_ops().contains(&hash));
+
+        // The restored state keeps syncing: the pending op pushes.
+        let mut restored = restored;
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut restored,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(result.pushed, 1);
+        assert_eq!(restored.pending_len(), 0);
+    }
+
+    // ── S2-C.6: accepted ops are not re-judged after device removal ────
+
+    #[test]
+    fn an_accepted_op_survives_removal_on_refetch_but_a_new_op_is_refused() {
+        // S2-C.6 at the engine level: device 2's op is pulled and accepted;
+        // device 2 is then removed. Re-fetching the SAME op (reopen /
+        // re-fetch) still verifies through the acceptance set, while a NEW
+        // op from the removed device is refused.
+        let fix = Fixture::new();
+        let mut backend = MemoryTransport::new();
+
+        // Device 2 pushes its op through a full sync.
+        let engine2 = SyncEngine::new(fix.registry.clone());
+        let mut state2 = VaultSyncState::new(VAULT);
+        let op2 = fix.make_op(
+            1,
+            DEV2,
+            &fix.dev2_key,
+            vec![],
+            1,
+            OpKind::Create,
+            b"from-dev2",
+        );
+        let hash2 = op2.hash().unwrap();
+        state2.enqueue(op2);
+        sync(
+            &engine2,
+            VAULT,
+            &mut state2,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .unwrap();
+
+        // Device 1 pulls it: verified and accepted.
+        let engine1 = SyncEngine::new(fix.registry.clone());
+        let mut state1 = VaultSyncState::new(VAULT);
+        sync(
+            &engine1,
+            VAULT,
+            &mut state1,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert!(state1.dag().has(&hash2));
+        assert!(state1.accepted_ops().contains(&hash2));
+
+        // Device 2 is removed (revoked at 09:45; its op is dated 10:00 —
+        // the founder's fast-clock honest case).
+        let mut revoked_registry = fix.registry.clone();
+        let revocation = crate::crypto::signing::DeviceRevocation::create(
+            &fix.identity,
+            ACCOUNT,
+            DEV2,
+            at("2026-11-05T09:45:00Z"),
+            "removed",
+        )
+        .unwrap();
+        revoked_registry.revoke(&revocation).unwrap();
+
+        // Reopen on device 1: a NEW engine (new registry from the bundle)
+        // and the state restored from disk with its acceptance set.
+        let engine1_reopened = SyncEngine::new(revoked_registry.clone());
+        let record = state1.to_record();
+        let dag = state1.dag().clone();
+        let accepted = state1.accepted_ops().clone();
+        let mut restored = VaultSyncState::from_record(record, dag, accepted);
+
+        // The backend serves the same op again (re-fetch): accepted through
+        // the acceptance set, signature still checked.
+        sync(
+            &engine1_reopened,
+            VAULT,
+            &mut restored,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert!(restored.dag().has(&hash2), "accepted op survives re-fetch");
+
+        // A NEW op from the removed device is refused even though the
+        // acceptance set exists — it is not in the set.
+        let mut evil_backend = MemoryTransport::new();
+        let new_op = fix.make_op(
+            2,
+            DEV2,
+            &fix.dev2_key,
+            vec![hash2],
+            2,
+            OpKind::Update,
+            b"new",
+        );
+        evil_backend.push(VAULT, &[new_op]).unwrap();
+        let err = sync(
+            &engine1_reopened,
+            VAULT,
+            &mut restored,
+            &mut evil_backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SyncError::OpVerificationFailed | SyncError::MissingParent
+            ),
+            "a new op from a removed device is refused, got {err:?}"
+        );
     }
 }

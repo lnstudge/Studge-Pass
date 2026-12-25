@@ -194,6 +194,18 @@ impl HttpRelayTransport {
         .ok();
     }
 
+    /// S2-C.5: maps an HTTP 429 to `SyncError::RateLimited`, carrying the
+    /// relay's `Retry-After` header (seconds) so the caller waits instead
+    /// of retrying blindly. A missing or unparsable header yields None.
+    fn rate_limited(resp: &reqwest::blocking::Response) -> SyncError {
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        SyncError::RateLimited { retry_after_secs }
+    }
+
     /// Reads a response body with the size cap enforced three ways: the
     /// `Content-Length` header up front when present, a bounded read of at
     /// most cap+1 bytes from the socket, and the final byte count. The
@@ -405,6 +417,9 @@ impl Transport for HttpRelayTransport {
                 // and their dependents. Any other failure stays a plain
                 // status error.
                 let status = resp.status();
+                if status.as_u16() == 429 {
+                    return Err(Self::rate_limited(&resp));
+                }
                 let body = Self::read_body(resp).unwrap_or_default();
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
                     if json.get("error").and_then(|e| e.as_str()) == Some("op_too_far_in_future") {
@@ -569,6 +584,7 @@ impl Transport for HttpRelayTransport {
         match resp.status().as_u16() {
             200 => Ok(()),
             409 => Err(SyncError::ForkDetected),
+            429 => Err(Self::rate_limited(&resp)),
             s => Err(SyncError::Io(format!("put_head: HTTP {s}"))),
         }
     }

@@ -97,6 +97,14 @@ pub enum SyncError {
     #[error("backend refused ops dated too far in the future (local clock wrong)")]
     OpsTooFarInFuture(Vec<[u8; 32]>),
 
+    /// S2-C.5: the backend rate-limited the request (HTTP 429). The ops are
+    /// NOT lost — the engine keeps every unacknowledged op queued — and the
+    /// caller must wait `retry_after_secs` (the relay's `Retry-After`
+    /// header, SPEC §7.7) before the next attempt instead of retrying
+    /// blindly. `None` when the backend sent no usable header.
+    #[error("backend rate-limited the request (retry after {retry_after_secs:?} s)")]
+    RateLimited { retry_after_secs: Option<u64> },
+
     /// An op arrived with the right bytes but the payload AEAD failed — a
     /// ciphertext swap or byte-flip attack.
     #[error("op payload authentication failed")]
