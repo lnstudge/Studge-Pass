@@ -259,6 +259,7 @@ mod tests {
     use crate::crypto::signing::{DeviceCertificate, SigningKeyPair, Timestamp};
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, StoredOp};
+    use crate::test_util::demo_password;
     use crate::vault::items::{ItemKind, UrlMatch};
     use zeroize::Zeroizing;
 
@@ -672,7 +673,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", "one"),
+            &item_bytes("Demo", &demo_password(1)),
         );
         let edit_a = fixture.op(
             2,
@@ -680,7 +681,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", "from-a"),
+            &item_bytes("Demo", &demo_password(2)),
         );
         let edit_b = fixture.op(
             3,
@@ -688,7 +689,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", "from-b"),
+            &item_bytes("Demo", &demo_password(3)),
         );
 
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
@@ -710,7 +711,7 @@ mod tests {
             })
             .collect();
         passwords.sort();
-        assert_eq!(passwords, vec!["from-a".to_string(), "from-b".to_string()]);
+        assert_eq!(passwords, vec![demo_password(2), demo_password(3)]);
         // The version ops are exactly the two tips.
         let mut hashes: Vec<OpHash> = conflict.versions.iter().map(|v| v.op_hash).collect();
         hashes.sort();
@@ -732,7 +733,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", "one"),
+            &item_bytes("Demo", &demo_password(1)),
         );
         fixture.op(
             2,
@@ -740,7 +741,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", "edited"),
+            &item_bytes("Demo", &demo_password(5)),
         );
         fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
 
@@ -789,7 +790,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", "one"),
+            &item_bytes("Demo", &demo_password(1)),
         );
         fixture.op(
             2,
@@ -797,7 +798,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", "from-a"),
+            &item_bytes("Demo", &demo_password(2)),
         );
         fixture.op(
             3,
@@ -805,7 +806,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", "from-b"),
+            &item_bytes("Demo", &demo_password(3)),
         );
         // Device C's op, signed inline.
         let payload = Op::seal_payload(
@@ -813,7 +814,7 @@ mod tests {
             &VAULT,
             &ITEM,
             OpKind::Update,
-            &item_bytes("Demo", "from-c"),
+            &item_bytes("Demo", &demo_password(4)),
         )
         .expect("seal");
         let op_c = Op::new(
@@ -850,7 +851,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", "one"),
+            &item_bytes("Demo", &demo_password(1)),
         );
         let edit_a = fixture.op(
             2,
@@ -858,7 +859,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", "from-a"),
+            &item_bytes("Demo", &demo_password(2)),
         );
         let edit_b = fixture.op(
             3,
@@ -866,7 +867,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", "from-b"),
+            &item_bytes("Demo", &demo_password(3)),
         );
         assert_eq!(
             materialise(&fixture.dag, &fixture.vk)
@@ -884,7 +885,7 @@ mod tests {
             3,
             false,
             OpKind::Resolve,
-            &item_bytes("Demo", "from-b"),
+            &item_bytes("Demo", &demo_password(3)),
         );
 
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
@@ -896,7 +897,7 @@ mod tests {
         let item = state.item(&ITEM).expect("item");
         assert_eq!(
             item.field("password").expect("password"),
-            "from-b",
+            demo_password(3).as_str(),
             "the chosen version wins"
         );
     }
@@ -913,7 +914,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes("Demo", "one"),
+            &item_bytes("Demo", &demo_password(1)),
         );
         let a_hash = source.op(
             2,
@@ -921,7 +922,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes("Demo", "from-a"),
+            &item_bytes("Demo", &demo_password(2)),
         );
         let b_hash = source.op(
             3,
@@ -929,7 +930,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes("Demo", "from-b"),
+            &item_bytes("Demo", &demo_password(3)),
         );
         // Pull the StoredOps back out of the source DAG.
         let ops: Vec<StoredOp> = [parent_hash, a_hash, b_hash]

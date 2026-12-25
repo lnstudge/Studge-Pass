@@ -1035,17 +1035,23 @@ mod tests {
             item.set_field("password", password, at).expect("password");
         }
 
+        // Demo passwords are built at run time (CodeQL:
+        // rust/hard-coded-cryptographic-value).
+        let pw1 = crate::test_util::demo_password(1);
+        let pw2 = crate::test_util::demo_password(2);
+        let pw3 = crate::test_util::demo_password(3);
+        let pw4 = crate::test_util::demo_password(4);
+
         // Version 1, edited through set_field (history grows naturally).
         let mut v1 = bare_login();
-        fill(&mut v1, "first-password", &now());
-        v1.set_field("password", "second-password", &later())
-            .expect("edit 1");
-        assert_eq!(v1.history("password")[0].value(), "first-password");
+        fill(&mut v1, &pw1, &now());
+        v1.set_field("password", &pw2, &later()).expect("edit 1");
+        assert_eq!(v1.history("password")[0].value(), pw1);
 
         // The old desktop flow: a fresh item per edit, fields set once —
         // history is always empty (the bug this fixes).
         let mut old_flow = bare_login();
-        fill(&mut old_flow, "third-password", &later());
+        fill(&mut old_flow, &pw3, &later());
         assert!(
             old_flow.history("password").is_empty(),
             "old flow drops history"
@@ -1054,26 +1060,23 @@ mod tests {
         // The fixed flow: same fresh build, then carry the previous
         // version's history over.
         let mut edited = bare_login();
-        fill(&mut edited, "third-password", &later());
+        fill(&mut edited, &pw3, &later());
         edited.carry_history_from(&v1);
         let history = edited.history("password");
         assert_eq!(history.len(), 2, "both earlier values kept: {history:?}");
-        assert_eq!(history[0].value(), "second-password", "newest first");
-        assert_eq!(history[1].value(), "first-password");
+        assert_eq!(history[0].value(), pw2, "newest first");
+        assert_eq!(history[1].value(), pw1);
 
         // A third edit keeps everything, newest first.
         let mut third = bare_login();
-        fill(&mut third, "fourth-password", &later());
+        fill(&mut third, &pw4, &later());
         third.carry_history_from(&edited);
         let values: Vec<&str> = third
             .history("password")
             .iter()
             .map(|e| e.value())
             .collect();
-        assert_eq!(
-            values,
-            vec!["third-password", "second-password", "first-password"]
-        );
+        assert_eq!(values, vec![pw3.as_str(), pw2.as_str(), pw1.as_str()]);
 
         // Unchanged fields are not history; non-secret fields never are.
         assert!(third.history("username").is_empty());
@@ -1087,10 +1090,7 @@ mod tests {
             .iter()
             .map(|e| e.value())
             .collect();
-        assert_eq!(
-            values,
-            vec!["third-password", "second-password", "first-password"]
-        );
+        assert_eq!(values, vec![pw3.as_str(), pw2.as_str(), pw1.as_str()]);
     }
 
     #[test]

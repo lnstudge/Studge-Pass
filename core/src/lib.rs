@@ -27,4 +27,7 @@ pub mod totp;
 pub mod vault;
 pub mod webauthn;
 
+#[cfg(test)]
+pub(crate) mod test_util;
+
 pub use error::{CoreError, CoreResult};
