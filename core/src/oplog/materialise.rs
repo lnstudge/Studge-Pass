@@ -25,6 +25,34 @@ pub struct VaultState {
     heads: Vec<OpHash>,
     op_count: u64,
     lamport_max: u64,
+    /// S2-C.3: items with concurrent edits. Each lists EVERY competing
+    /// version (a delete is a version with no item), so nothing disappears
+    /// while the user has not chosen. Empty when no item is conflicted.
+    conflicts: Vec<ItemConflict>,
+}
+
+/// S2-C.3: one competing version of a conflicted item.
+#[derive(Debug, Clone)]
+pub struct ConflictVersion {
+    /// The tip op this version comes from.
+    pub op_hash: OpHash,
+    /// The decrypted item, or None when this version is a delete
+    /// (edit-vs-delete conflict).
+    pub item: Option<Item>,
+}
+
+/// S2-C.3: an item whose latest ops are not ancestors of each other.
+///
+/// The conflict ends only when an explicit `resolve` op whose parents are
+/// the competing tips enters the DAG; until then every device computes the
+/// same conflict from the same DAG, whatever order the ops arrived in.
+#[derive(Debug, Clone)]
+pub struct ItemConflict {
+    /// The conflicted item.
+    pub item_id: ItemId,
+    /// Every competing version, newest first by the SPEC §6.6 total order
+    /// (display order only — it does not pick a winner).
+    pub versions: Vec<ConflictVersion>,
 }
 
 impl VaultState {
@@ -67,6 +95,16 @@ impl VaultState {
     pub fn lamport_max(&self) -> u64 {
         self.lamport_max
     }
+
+    /// S2-C.3: the items with concurrent edits and every competing version.
+    pub fn conflicts(&self) -> &[ItemConflict] {
+        &self.conflicts
+    }
+
+    /// S2-C.3: whether one item has an open conflict.
+    pub fn is_conflicted(&self, id: &ItemId) -> bool {
+        self.conflicts.iter().any(|c| &c.item_id == id)
+    }
 }
 
 /// The winning op for one item, by the total order of SPEC §6.6.
@@ -102,11 +140,13 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             heads: Vec::new(),
             op_count: 0,
             lamport_max: 0,
+            conflicts: Vec::new(),
         });
     }
     let reachable = dag.reachable_from(heads)?;
 
     let mut winners: BTreeMap<ItemId, Candidate> = BTreeMap::new();
+    let mut item_ops: BTreeMap<ItemId, Vec<OpHash>> = BTreeMap::new();
     let mut lamport_max = 0u64;
     for hash in &reachable {
         let stored = dag.get(hash).ok_or(CoreError::UnknownParent)?;
@@ -120,6 +160,7 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         let Some(item_id) = op.item_id() else {
             continue;
         };
+        item_ops.entry(*item_id).or_default().push(*hash);
         let candidate = Candidate {
             lamport: op.lamport(),
             device_id: *op.device_id(),
@@ -151,12 +192,64 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
     let mut sorted_heads = heads.to_vec();
     sorted_heads.sort_unstable();
 
+    // S2-C.3: conflict detection. An item is conflicted when its latest ops
+    // (the tips of its own op subgraph) are not ancestors of each other.
+    // The computation is purely structural, so every device reaches the same
+    // result whatever order the ops arrived in. An explicit `resolve` op
+    // whose parents are the competing tips becomes the sole tip and ends
+    // the conflict; until then every version is reported and nothing is
+    // dropped.
+    let mut conflicts = Vec::new();
+    for (item_id, hashes) in &item_ops {
+        let mut tips: Vec<OpHash> = Vec::new();
+        for h in hashes {
+            let superseded = hashes
+                .iter()
+                .any(|other| other != h && dag.is_ancestor(h, other));
+            if !superseded {
+                tips.push(*h);
+            }
+        }
+        if tips.len() <= 1 {
+            continue;
+        }
+        // Display order only: newest first by the SPEC §6.6 total order.
+        tips.sort_by_key(|h| {
+            let op = dag.get(h).map(|s| s.op().lamport()).unwrap_or(0);
+            let device = dag.get(h).map(|s| *s.op().device_id()).unwrap_or([0; 16]);
+            (op, device, *h)
+        });
+        tips.reverse();
+        let mut versions = Vec::with_capacity(tips.len());
+        for tip in tips {
+            let stored = dag.get(&tip).ok_or(CoreError::UnknownParent)?;
+            let op = stored.op();
+            let item = if op.kind() == OpKind::Delete {
+                None
+            } else {
+                let plaintext = op.open_payload(vk, dag.vault_id())?;
+                Some(Item::from_payload_bytes(
+                    *dag.vault_id(),
+                    *item_id,
+                    &plaintext,
+                )?)
+            };
+            versions.push(ConflictVersion { op_hash: tip, item });
+        }
+        conflicts.push(ItemConflict {
+            item_id: *item_id,
+            versions,
+        });
+    }
+    conflicts.sort_by_key(|c| c.item_id);
+
     Ok(VaultState {
         vault_id: *dag.vault_id(),
         items,
         heads: sorted_heads,
         op_count: reachable.len() as u64,
         lamport_max,
+        conflicts,
     })
 }
 
@@ -566,5 +659,312 @@ mod tests {
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
         assert!(state.is_empty());
         assert_eq!(state.op_count(), 0);
+    }
+    // ── S2-C.3: per-item conflicts ──────────────────────────────────────
+
+    #[test]
+    fn concurrent_edits_are_reported_with_every_version() {
+        // Two devices edit the same item offline from the same parent.
+        let mut fixture = Fixture::new();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", "one"),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", "from-a"),
+        );
+        let edit_b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", "from-b"),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(state.conflicts().len(), 1, "one conflicted item");
+        let conflict = &state.conflicts()[0];
+        assert_eq!(conflict.item_id, ITEM);
+        assert_eq!(conflict.versions.len(), 2, "both versions are reported");
+        // Every competing version is present with its full contents.
+        let mut passwords: Vec<String> = conflict
+            .versions
+            .iter()
+            .map(|v| {
+                v.item
+                    .as_ref()
+                    .expect("edit version")
+                    .field("password")
+                    .expect("password field")
+                    .to_string()
+            })
+            .collect();
+        passwords.sort();
+        assert_eq!(passwords, vec!["from-a".to_string(), "from-b".to_string()]);
+        // The version ops are exactly the two tips.
+        let mut hashes: Vec<OpHash> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![edit_a, edit_b];
+        expected.sort();
+        assert_eq!(hashes, expected);
+        // Nothing disappears: the item is still readable through the
+        // deterministic winner as before, and the conflict is visible.
+        assert!(state.item(&ITEM).is_some());
+        assert!(state.is_conflicted(&ITEM));
+    }
+
+    #[test]
+    fn edit_against_delete_is_a_conflict_with_both_versions() {
+        let mut fixture = Fixture::new();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", "one"),
+        );
+        fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", "edited"),
+        );
+        fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(state.conflicts().len(), 1);
+        let conflict = &state.conflicts()[0];
+        assert_eq!(conflict.versions.len(), 2);
+        let deletes = conflict
+            .versions
+            .iter()
+            .filter(|v| v.item.is_none())
+            .count();
+        let edits = conflict
+            .versions
+            .iter()
+            .filter(|v| v.item.is_some())
+            .count();
+        assert_eq!(deletes, 1, "the delete is a version too");
+        assert_eq!(edits, 1, "the edit is a version too");
+    }
+
+    #[test]
+    fn three_devices_in_conflict_report_all_three_versions() {
+        let mut fixture = Fixture::new();
+        // Certify a third device inline (the registry is pinned to the
+        // fixture's identity key, seed [1u8; 32]).
+        let identity = SigningKeyPair::from_seed([1u8; 32]);
+        let device_c = SigningKeyPair::from_seed([4u8; 32]);
+        let id_c = [0x0C; 16];
+        let cert = DeviceCertificate::create(
+            &identity,
+            ACCOUNT,
+            id_c,
+            device_c.public_bytes(),
+            at("2026-11-05T09:00:00Z"),
+        )
+        .expect("cert");
+        fixture
+            .registry
+            .certify(&cert, &at("2026-11-05T09:30:00Z"))
+            .expect("certify");
+
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", "one"),
+        );
+        fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", "from-a"),
+        );
+        fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", "from-b"),
+        );
+        // Device C's op, signed inline.
+        let payload = Op::seal_payload(
+            &fixture.vk,
+            &VAULT,
+            &ITEM,
+            OpKind::Update,
+            &item_bytes("Demo", "from-c"),
+        )
+        .expect("seal");
+        let op_c = Op::new(
+            VAULT,
+            [4u8; 16],
+            vec![parent],
+            2,
+            id_c,
+            at("2026-11-05T10:00:00Z"),
+            OpKind::Update,
+            Some(ITEM),
+            payload,
+        )
+        .expect("op")
+        .sign(&device_c)
+        .expect("sign");
+        fixture.dag.add(op_c, &fixture.registry).expect("add c");
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(state.conflicts().len(), 1);
+        assert_eq!(
+            state.conflicts()[0].versions.len(),
+            3,
+            "all three versions are reported"
+        );
+    }
+
+    #[test]
+    fn an_explicit_resolve_op_ends_the_conflict() {
+        let mut fixture = Fixture::new();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", "one"),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", "from-a"),
+        );
+        let edit_b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", "from-b"),
+        );
+        assert_eq!(
+            materialise(&fixture.dag, &fixture.vk)
+                .expect("m")
+                .conflicts()
+                .len(),
+            1
+        );
+
+        // The user chooses "from-b": an explicit resolve op whose parents
+        // are the competing tips, carrying the chosen snapshot.
+        fixture.op(
+            4,
+            vec![edit_a, edit_b],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", "from-b"),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert!(
+            state.conflicts().is_empty(),
+            "the resolve op ends the conflict"
+        );
+        assert!(!state.is_conflicted(&ITEM));
+        let item = state.item(&ITEM).expect("item");
+        assert_eq!(
+            item.field("password").expect("password"),
+            "from-b",
+            "the chosen version wins"
+        );
+    }
+
+    #[test]
+    fn the_same_conflict_is_reached_whatever_order_ops_arrive() {
+        // Build the ops ONCE (sealing uses a random nonce, so rebuilding
+        // would change the hashes), then insert the same ops into two DAGs
+        // in opposite orders: the reported conflict must be identical.
+        let mut source = Fixture::new();
+        let parent_hash = source.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", "one"),
+        );
+        let a_hash = source.op(
+            2,
+            vec![parent_hash],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", "from-a"),
+        );
+        let b_hash = source.op(
+            3,
+            vec![parent_hash],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", "from-b"),
+        );
+        // Pull the StoredOps back out of the source DAG.
+        let ops: Vec<StoredOp> = [parent_hash, a_hash, b_hash]
+            .iter()
+            .map(|h| source.dag.get(h).expect("op").clone())
+            .collect();
+
+        let build = |order: [usize; 3]| {
+            let mut dag = Dag::new(VAULT);
+            for i in order {
+                dag.add(ops[i].clone(), &source.registry).expect("add");
+            }
+            dag
+        };
+        let dag1 = build([0, 1, 2]);
+        let dag2 = build([0, 2, 1]);
+        let state1 = materialise(&dag1, &source.vk).expect("m1");
+        let state2 = materialise(&dag2, &source.vk).expect("m2");
+        assert_eq!(state1.conflicts().len(), 1);
+        assert_eq!(state2.conflicts().len(), 1);
+        let mut v1: Vec<OpHash> = state1.conflicts()[0]
+            .versions
+            .iter()
+            .map(|v| v.op_hash)
+            .collect();
+        let mut v2: Vec<OpHash> = state2.conflicts()[0]
+            .versions
+            .iter()
+            .map(|v| v.op_hash)
+            .collect();
+        v1.sort();
+        v2.sort();
+        assert_eq!(v1, v2, "same versions whatever the arrival order");
+        let mut expected = vec![a_hash, b_hash];
+        expected.sort();
+        assert_eq!(v1, expected);
     }
 }

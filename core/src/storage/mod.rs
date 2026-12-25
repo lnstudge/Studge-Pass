@@ -24,9 +24,17 @@ use crate::crypto::aead::Envelope;
 use crate::error::CoreResult;
 use crate::oplog::head::VaultHead;
 use crate::oplog::op::{OpHash, StoredOp};
+use crate::sync::SyncStateRecord;
 
 /// The storage schema this build writes.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// v2 (S2-C.1): adds the per-vault sync state record and the accepted-op
+/// set. A v2 build migrates a v1 database on open; a v1 build refuses a v2
+/// database with `UnsupportedSchemaVersion` (no downgrade path).
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The schema version this build can migrate FROM (S2-C.1).
+pub const PREVIOUS_SCHEMA_VERSION: u32 = 1;
 
 /// The metadata key that records [`SCHEMA_VERSION`].
 pub const META_SCHEMA_VERSION: &str = "schema_version";
@@ -79,8 +87,37 @@ pub trait LocalStore {
     /// Deletes one metadata key (e.g. clearing the HIBP cache on disable).
     fn delete_meta(&mut self, key: &str) -> CoreResult<()>;
 
-    /// Removes every record of one vault (ops, head, wrapped key).
+    /// Removes every record of one vault (ops, head, wrapped key, sync
+    /// state, accepted-op set).
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()>;
+
+    /// Stores the per-vault sync state record (S2-C.1).
+    fn put_sync_state(&mut self, vault_id: &[u8; 16], record: &SyncStateRecord) -> CoreResult<()>;
+
+    /// The stored sync state record, if any.
+    fn get_sync_state(&self, vault_id: &[u8; 16]) -> CoreResult<Option<SyncStateRecord>>;
+
+    /// Records that this device has verified and accepted an op (S2-C.6).
+    /// Accepted ops are never re-judged by revocation time on reopen or
+    /// re-fetch; their signatures are still checked.
+    fn mark_op_accepted(&mut self, vault_id: &[u8; 16], hash: &OpHash) -> CoreResult<()>;
+
+    /// Every op hash this device has accepted for a vault.
+    fn list_accepted_ops(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<OpHash>>;
+
+    /// Writes ops, the local head, the sync state record and newly accepted
+    /// op hashes in ONE transaction (S2-C.1): a crash between the writes
+    /// leaves either all of them or none of them on disk.
+    ///
+    /// `head` is the LOCAL head; the server head lives in `record`.
+    fn commit_sync_point(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+        newly_accepted: &[OpHash],
+    ) -> CoreResult<()>;
 }
 
 /// Rejects a store written by a newer build (no downgrade path).
@@ -98,8 +135,8 @@ mod tests {
 
     #[test]
     fn the_schema_version_is_closed() {
-        check_schema(1).expect("v1");
-        assert!(check_schema(2).is_err());
+        check_schema(SCHEMA_VERSION).expect("current");
+        assert!(check_schema(SCHEMA_VERSION + 1).is_err());
         assert!(check_schema(0).is_err());
         assert!(!META_SCHEMA_VERSION.is_empty());
         let _ = Timestamp::now().expect("clock");

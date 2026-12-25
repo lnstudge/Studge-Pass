@@ -44,6 +44,33 @@ impl Dag {
             return Err(CoreError::InvalidOp);
         }
         stored.verify(devices)?;
+        self.insert_verified(stored)
+    }
+
+    /// Inserts an op this device has ALREADY verified and accepted (S2-C.6).
+    ///
+    /// The signature is still checked against the certified device key, but
+    /// the revocation-time comparison is skipped: an op accepted while the
+    /// device was a member remains valid history after removal, on reopen
+    /// and on re-fetch. Every other check (vault, op_id uniqueness, Lamport
+    /// and parent structure) is identical to [`Dag::add`]. Only call this
+    /// for ops present in the local acceptance set — a NEW op from a
+    /// removed device must go through [`Dag::add`] and be refused.
+    pub fn add_accepted(
+        &mut self,
+        stored: StoredOp,
+        devices: &DeviceRegistry,
+    ) -> CoreResult<OpHash> {
+        if stored.op().vault_id() != &self.vault_id {
+            return Err(CoreError::InvalidOp);
+        }
+        stored.verify_accepted(devices)?;
+        self.insert_verified(stored)
+    }
+
+    /// Structural insertion shared by [`Dag::add`] and [`Dag::add_accepted`]
+    /// after the signature check has passed.
+    fn insert_verified(&mut self, stored: StoredOp) -> CoreResult<OpHash> {
         let hash = stored.hash()?;
 
         if self.ops.contains_key(&hash) {
@@ -496,5 +523,138 @@ mod tests {
                 .unwrap_or_else(|e| panic!("op dated {date} must verify: {e:?}"));
         }
         assert_eq!(fixture.dag.len(), 3);
+    }
+
+    #[test]
+    fn an_accepted_op_survives_the_device_removal_but_a_new_one_does_not() {
+        // S2-C.6: the founder's honest-case repro. Device B's op is
+        // accepted, device A builds on it, then device B is removed.
+        // Reopening must NOT re-judge the accepted op by revocation time
+        // (add_accepted), while a NEW op from the removed device is still
+        // refused (add). The signature check still applies to both paths.
+        let mut fixture = Fixture::new();
+        // Second device, certified inline.
+        let device_b = SigningKeyPair::from_seed([7u8; 32]);
+        let id_b = [0xD2u8; 16];
+        let cert_b = DeviceCertificate::create(
+            &fixture.identity,
+            ACCOUNT,
+            id_b,
+            device_b.public_bytes(),
+            at("2026-11-05T09:00:00Z"),
+        )
+        .expect("cert");
+        fixture
+            .registry
+            .certify(&cert_b, &at("2026-11-05T09:30:00Z"))
+            .expect("certify");
+
+        // Genesis from device A (the fixture device, never revoked). Built
+        // once and reused below: sealing uses a random nonce, so rebuilding
+        // an op would produce different bytes and a different hash.
+        let genesis_op = fixture.op(1, vec![], 1, OpKind::Create, b"v1");
+        let first = fixture
+            .dag
+            .add(genesis_op.clone(), &fixture.registry)
+            .expect("genesis");
+        // Device B's op, accepted while B was still a member. Dated 10:00.
+        let payload_b =
+            Op::seal_payload(&fixture.vk, &VAULT, &ITEM, OpKind::Update, b"from-b").expect("seal");
+        let op_b = Op::new(
+            VAULT,
+            [2u8; 16],
+            vec![first],
+            2,
+            id_b,
+            at("2026-11-05T10:00:00Z"),
+            OpKind::Update,
+            Some(ITEM),
+            payload_b,
+        )
+        .expect("op")
+        .sign(&device_b)
+        .expect("sign");
+        let accepted_hash = fixture
+            .dag
+            .add(op_b.clone(), &fixture.registry)
+            .expect("accepted while a member");
+        // Device A builds on it.
+        let child = fixture.op(3, vec![accepted_hash], 3, OpKind::Update, b"built-on-it");
+        fixture
+            .dag
+            .add(child, &fixture.registry)
+            .expect("child of the accepted op");
+        // Device B is removed (revoked at 09:45; its op is dated 10:00 —
+        // after the revocation, which is exactly the founder's 2-hours-fast
+        // clock case).
+        let revocation = crate::crypto::signing::DeviceRevocation::create(
+            &fixture.identity,
+            ACCOUNT,
+            id_b,
+            at("2026-11-05T09:45:00Z"),
+            "removed",
+        )
+        .expect("revocation");
+        fixture.registry.revoke(&revocation).expect("revoke");
+
+        // Reopen: a fresh DAG re-loads the stored ops. The genesis (device
+        // A) still verifies fully; device B's accepted op would be refused
+        // by a full re-judgment today — this is the failure add_accepted
+        // exists to fix — but loads through the acceptance path.
+        let mut reopened = Dag::new(VAULT);
+        reopened
+            .add(genesis_op, &fixture.registry)
+            .expect("genesis still verifies");
+        assert!(
+            reopened.add(op_b.clone(), &fixture.registry).is_err(),
+            "full re-verification refuses the accepted op today"
+        );
+        reopened
+            .add_accepted(op_b.clone(), &fixture.registry)
+            .expect("previously accepted op loads after removal");
+        let child = fixture.op(3, vec![accepted_hash], 3, OpKind::Update, b"built-on-it");
+        reopened
+            .add_accepted(child, &fixture.registry)
+            .expect("child loads too");
+        assert_eq!(reopened.len(), 3);
+
+        // A NEW op from the removed device is refused on the full path.
+        let payload_new =
+            Op::seal_payload(&fixture.vk, &VAULT, &ITEM, OpKind::Update, b"new").expect("seal");
+        let new_op = Op::new(
+            VAULT,
+            [4u8; 16],
+            vec![accepted_hash],
+            3,
+            id_b,
+            at("2026-11-05T10:00:00Z"),
+            OpKind::Update,
+            Some(ITEM),
+            payload_new,
+        )
+        .expect("op")
+        .sign(&device_b)
+        .expect("sign");
+        assert!(reopened.add(new_op.clone(), &fixture.registry).is_err());
+        // Defence in depth: the accepted path still verifies the SIGNATURE,
+        // so a forged op is refused on both paths.
+        let bytes = new_op.to_cbor().expect("encode");
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut value: ciborium::value::Value =
+            ciborium::de::from_reader(&mut cursor).expect("decode");
+        let ciborium::value::Value::Map(ref mut entries) = value else {
+            panic!("map");
+        };
+        for (key, entry) in entries.iter_mut() {
+            if key == &ciborium::value::Value::Text("sig".into()) {
+                let ciborium::value::Value::Bytes(ref mut sig) = entry else {
+                    panic!("sig");
+                };
+                sig[0] ^= 0xFF;
+            }
+        }
+        let tampered = crate::crypto::aad::canonical_bytes(&value).expect("encode");
+        let forged = StoredOp::from_cbor(&tampered).expect("parse");
+        assert!(reopened.add_accepted(forged, &fixture.registry).is_err());
     }
 }
