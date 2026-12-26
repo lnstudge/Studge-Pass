@@ -203,17 +203,19 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
     // each other. The computation is purely structural, so every device
     // reaches the same result whatever order the ops arrived in.
     //
-    // The exact rule (SPEC §6.7): only an explicit `resolve` op may end a
+    // The exact rule (SPEC 6.6): only an explicit `resolve` op may end a
     // conflict. An op "joins branches" of an item when two or more of its
     // parents are ops of the SAME item and are not ancestors of each other.
     // A non-resolve op that joins branches is an ILLEGAL JOIN: it does not
-    // end the conflict, it does not supersede the versions it was built on,
-    // and no later op supersedes those versions through it. Every competing
-    // version stays available until a resolve op whose history covers them
-    // arrives. A resolve ends the conflict only for the versions in its own
-    // history; a version that arrives later is still shown. Ops of other
-    // items are always passable, so a linear history that routes through
-    // another item's ops never creates a false conflict.
+    // end the conflict and it does not supersede the versions it was built
+    // on; a later non-resolve op does not supersede those versions through
+    // it either. The illegal join's own edit is itself shown as a competing
+    // version, so no edit is ever hidden. A resolve ends the conflict for
+    // every version in its own history — even when the path passes through
+    // an illegal join — and only for those; a version that arrives later is
+    // still shown, and two concurrent resolves conflict with each other.
+    // Ops of other items are always passable, so a linear history that
+    // routes through another item's ops never creates a false conflict.
     let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
     for hash in &reachable {
         let stored = dag.get(hash).ok_or(CoreError::UnknownParent)?;
@@ -251,16 +253,22 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
         let mut tips: Vec<OpHash> = Vec::new();
         for h in hashes {
-            if illegal.contains(h) {
-                continue;
-            }
-            // Depth-first walk over full-DAG children; illegal joins of this
-            // item block the walk (they neither count nor pass through).
+            // Depth-first walk over full-DAG children. An illegal join never
+            // supersedes anything itself, and a plain (non-resolve) op only
+            // supersedes through paths that do not pass an illegal join. A
+            // Resolve supersedes every version in its own history, EVEN when
+            // the path passes through an illegal join (check 4a: a conflict
+            // must never become impossible to resolve). Illegal-join ops are
+            // themselves tip candidates (check 4b: the edit inside an illegal
+            // join stays available as a version). The visited set keys on
+            // (op, blocked) so a node reachable by both a blocked and an
+            // unblocked path is still counted via the unblocked one.
             let mut superseded = false;
-            let mut visited: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
-            visited.insert(*h);
-            let mut stack = vec![*h];
-            while let Some(cur) = stack.pop() {
+            let mut visited: std::collections::BTreeSet<(OpHash, bool)> =
+                std::collections::BTreeSet::new();
+            visited.insert((*h, false));
+            let mut stack = vec![(*h, false)];
+            while let Some((cur, blocked)) = stack.pop() {
                 if superseded {
                     break;
                 }
@@ -268,17 +276,24 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
                     continue;
                 };
                 for kid in kids {
-                    if !visited.insert(*kid) {
+                    if hash_set.contains(kid) {
+                        let is_resolve = dag
+                            .get(kid)
+                            .map(|s| s.op().kind() == OpKind::Resolve)
+                            .unwrap_or(false);
+                        if is_resolve || (!blocked && !illegal.contains(kid)) {
+                            superseded = true; // kid != h: (h, false) is visited
+                            break;
+                        }
+                        let nb = blocked || illegal.contains(kid);
+                        if visited.insert((*kid, nb)) {
+                            stack.push((*kid, nb));
+                        }
                         continue;
                     }
-                    if hash_set.contains(kid) {
-                        if illegal.contains(kid) {
-                            continue;
-                        }
-                        superseded = true; // kid != h: h is already visited
-                        break;
+                    if visited.insert((*kid, blocked)) {
+                        stack.push((*kid, blocked));
                     }
-                    stack.push(*kid);
                 }
             }
             if !superseded {
@@ -1157,7 +1172,7 @@ mod tests {
             1
         );
 
-        // A plain update built on BOTH competing versions: not a resolve.
+        // A plain update built on BOTH competing versions: an illegal join.
         fixture.op(
             4,
             vec![edit_a, edit_b],
@@ -1173,18 +1188,12 @@ mod tests {
             1,
             "an illegal join does not end the conflict"
         );
-        assert_eq!(
-            state.conflicts()[0].versions.len(),
-            2,
-            "every competing version stays available"
-        );
-        let mut expected = vec![pw_a.clone(), pw_b.clone()];
+        // Check 4b: the edit inside the illegal join is NOT lost — it stays
+        // available as a version alongside the two originals.
+        assert_eq!(state.conflicts()[0].versions.len(), 3);
+        let mut expected = vec![pw_a.clone(), pw_b.clone(), pw_m.clone()];
         expected.sort();
-        assert_eq!(
-            version_passwords(&state),
-            expected,
-            "the two original versions are still the competing ones"
-        );
+        assert_eq!(version_passwords(&state), expected);
     }
 
     /// 1.5: a Delete built on competing versions is an illegal join too; the
@@ -1223,10 +1232,28 @@ mod tests {
 
         let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
         assert_eq!(state.conflicts().len(), 1, "the conflict persists");
-        assert_eq!(state.conflicts()[0].versions.len(), 2);
+        // The delete built on both versions is itself a version (no item),
+        // alongside the two edits — nothing is silently deleted.
+        assert_eq!(state.conflicts()[0].versions.len(), 3);
+        let deletes = state.conflicts()[0]
+            .versions
+            .iter()
+            .filter(|v| v.item.is_none())
+            .count();
+        assert_eq!(deletes, 1, "the join delete is a version too");
+        let mut pw: Vec<String> = state.conflicts()[0]
+            .versions
+            .iter()
+            .filter_map(|v| {
+                v.item
+                    .as_ref()
+                    .map(|i| i.field("password").expect("pw").to_string())
+            })
+            .collect();
+        pw.sort();
         let mut expected = vec![pw_a.clone(), pw_b.clone()];
         expected.sort();
-        assert_eq!(version_passwords(&state), expected);
+        assert_eq!(pw, expected);
     }
 
     /// 1.5: a resolve ends the conflict only for the versions in its own
@@ -1707,5 +1734,326 @@ mod tests {
             materialise(&fixture.dag, &fixture.vk).is_err(),
             "a malformed resolve payload is a hard error"
         );
+    }
+
+    /// Check 4a: a Resolve built on top of an illegal join still ends the
+    /// conflict — a conflict must never become impossible to resolve — and
+    /// it ends it only for the versions in its own history.
+    #[test]
+    fn a_resolve_built_on_an_illegal_join_ends_the_conflict() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_c = demo_password();
+        let pw_m = demo_password();
+        let pw_r = demo_password();
+        let pw_r2 = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        let c = fixture.op(
+            4,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_c),
+        );
+        // Illegal join: a plain update built on two competing versions.
+        let e = fixture.op(
+            5,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_m),
+        );
+        // A resolve built on top of the illegal join — the parents a client
+        // would actually use (the current heads).
+        let r = fixture.op(
+            6,
+            vec![e],
+            4,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(
+            state.conflicts().len(),
+            1,
+            "the third version still conflicts"
+        );
+        assert_eq!(state.conflicts()[0].versions.len(), 2);
+        let mut expected = vec![pw_c.clone(), pw_r.clone()];
+        expected.sort();
+        assert_eq!(
+            version_passwords(&state),
+            expected,
+            "the resolve covers a and b through the illegal join; c is still shown"
+        );
+
+        // Resolving the remaining conflict is always possible.
+        fixture.op(
+            7,
+            vec![r, c],
+            5,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r2),
+        );
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert!(
+            state.conflicts().is_empty(),
+            "the conflict can always be resolved"
+        );
+        assert_eq!(
+            state
+                .item(&ITEM)
+                .expect("item")
+                .field("password")
+                .expect("pw"),
+            pw_r2.as_str()
+        );
+    }
+
+    /// Check 4c: the same conflict is reached in every arrival order and
+    /// after save and reopen (ops reloaded from a store into a fresh DAG).
+    #[test]
+    fn illegal_join_conflicts_are_order_independent_and_survive_reopen() {
+        let mut source = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_m = demo_password();
+        let parent_hash = source.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let a_hash = source.op(
+            2,
+            vec![parent_hash],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let b_hash = source.op(
+            3,
+            vec![parent_hash],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        let e_hash = source.op(
+            4,
+            vec![a_hash, b_hash],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_m),
+        );
+        let ops: Vec<StoredOp> = [parent_hash, a_hash, b_hash, e_hash]
+            .iter()
+            .map(|h| source.dag.get(h).expect("op").clone())
+            .collect();
+
+        let build = |order: [usize; 4]| {
+            let mut dag = Dag::new(VAULT);
+            for i in order {
+                dag.add(ops[i].clone(), &source.registry).expect("add");
+            }
+            dag
+        };
+        let versions_of = |dag: &Dag| {
+            let state = materialise(dag, &source.vk).expect("m");
+            let mut v: Vec<OpHash> = state.conflicts()[0]
+                .versions
+                .iter()
+                .map(|v| v.op_hash)
+                .collect();
+            v.sort();
+            (
+                state.conflicts().len(),
+                state.conflicts()[0].versions.len(),
+                v,
+            )
+        };
+        let d1 = build([0, 1, 2, 3]);
+        let d2 = build([0, 2, 1, 3]);
+        assert_eq!(
+            versions_of(&d1),
+            versions_of(&d2),
+            "same result in every arrival order"
+        );
+
+        // Save and reopen: reload the ops from a store into a fresh DAG.
+        use crate::storage::LocalStore;
+        let mut store = crate::storage::MemoryStore::new();
+        for op in &ops {
+            store.put_op(op).expect("put");
+        }
+        let mut reopened = Dag::new(VAULT);
+        for op in store.list_ops(&VAULT).expect("list") {
+            reopened.add(op, &source.registry).expect("add");
+        }
+        assert_eq!(
+            versions_of(&d1),
+            versions_of(&reopened),
+            "same result after save and reopen"
+        );
+
+        // Check 4b: the illegal join's edit is one of the versions.
+        let (_, n, v) = versions_of(&d1);
+        assert_eq!(
+            n, 3,
+            "both competing versions and the join's edit are shown"
+        );
+        let mut expected = vec![a_hash, b_hash, e_hash];
+        expected.sort();
+        assert_eq!(v, expected);
+    }
+
+    /// Check 5a: an empty payload is accepted only on a Resolve (resolve-to-
+    /// delete) and on a Delete (which carries no snapshot); on every op type
+    /// that needs a payload it is a hard error.
+    #[test]
+    fn an_empty_payload_is_a_hard_error_on_ops_that_need_one() {
+        // Genesis Create with an empty payload.
+        let mut f1 = Fixture::new();
+        f1.op(1, vec![], 1, false, OpKind::Create, b"");
+        assert!(
+            materialise(&f1.dag, &f1.vk).is_err(),
+            "empty Create payload is a hard error"
+        );
+
+        // Move is not a supported op kind (op.rs is_supported), so Update is
+        // the only non-genesis op type that needs a payload.
+        {
+            let mut f = Fixture::new();
+            let pw = demo_password();
+            let parent = f.op(
+                1,
+                vec![],
+                1,
+                false,
+                OpKind::Create,
+                &item_bytes("Demo", &pw),
+            );
+            f.op(2, vec![parent], 2, false, OpKind::Update, b"");
+            assert!(
+                materialise(&f.dag, &f.vk).is_err(),
+                "empty payload on an op that needs one is a hard error"
+            );
+        }
+
+        // A Resolve with an empty payload is the one accepted case (1.6).
+        let mut f2 = Fixture::new();
+        let pw = demo_password();
+        let parent = f2.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw),
+        );
+        f2.op(2, vec![parent], 2, false, OpKind::Resolve, b"");
+        let state = materialise(&f2.dag, &f2.vk).expect("resolve-to-delete is accepted");
+        assert!(
+            state.item(&ITEM).is_none(),
+            "an empty Resolve payload means keep it deleted"
+        );
+    }
+
+    /// Check 5b: a damaged or cut-off payload can never be read as "keep it
+    /// deleted" — decryption or parsing fails as a hard error. Here the
+    /// ciphertext is cut in half and the op re-signed so the signature is
+    /// valid: AEAD decryption must fail, never yield an empty plaintext.
+    #[test]
+    fn a_damaged_resolve_payload_is_never_read_as_deleted() {
+        use crate::crypto::aad::{canonical_bytes, canonical_map};
+        use crate::crypto::labels::SUITE_V1;
+        use ciborium::value::Value;
+        let mut fixture = Fixture::new();
+        let pw = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw),
+        );
+        let sealed = Op::seal_payload(
+            &fixture.vk,
+            &VAULT,
+            &ITEM,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw),
+        )
+        .expect("seal");
+        // Cut the ciphertext in half, keep the envelope structure valid, and
+        // re-sign so the signature check passes: AEAD decryption must fail,
+        // never yield an empty plaintext.
+        let mut ct = sealed.ciphertext().to_vec();
+        ct.truncate(ct.len() / 2);
+        let map = canonical_map(vec![
+            ("suite", Value::Text(SUITE_V1.to_string())),
+            ("nonce", Value::Bytes(sealed.nonce().to_vec())),
+            ("ct", Value::Bytes(ct)),
+        ]);
+        let bytes = canonical_bytes(&map).expect("cbor");
+        let envelope = crate::crypto::aead::Envelope::from_cbor(&bytes).expect("envelope");
+        let op = Op::new(
+            VAULT,
+            [9u8; 16],
+            vec![parent],
+            2,
+            fixture.id_a,
+            at("2026-11-05T10:00:00Z"),
+            OpKind::Resolve,
+            Some(ITEM),
+            envelope,
+        )
+        .expect("op")
+        .sign(&fixture.device_a)
+        .expect("sign");
+        fixture.dag.add(op, &fixture.registry).expect("add");
+        match materialise(&fixture.dag, &fixture.vk) {
+            Err(_) => {} // hard error: correct
+            Ok(state) => panic!(
+                "a cut-off payload must never materialise (item present: {})",
+                state.item(&ITEM).is_some()
+            ),
+        }
     }
 }
