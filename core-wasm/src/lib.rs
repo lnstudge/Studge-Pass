@@ -93,6 +93,8 @@ enum WasmError {
     InvalidRequest,
     /// 1.5: the item has unresolved conflicting versions.
     ItemConflicted,
+    /// 1.7: an op failed DAG verification — never stored, never silent.
+    OpRejected,
     Internal,
     InternalWith(String),
 }
@@ -111,6 +113,7 @@ impl From<WasmError> for JsError {
             WasmError::ItemConflicted => {
                 "item has unresolved conflicting versions; resolve the conflict first"
             }
+            WasmError::OpRejected => "an op failed verification and was not stored",
             WasmError::Internal => "internal error",
             WasmError::InternalWith(m) => return JsError::new(&format!("internal error: {m}")),
         })
@@ -143,6 +146,9 @@ fn to_js<T: Serialize>(v: &T) -> Result<JsValue, JsError> {
 struct Session {
     account_id_hex: String,
     items: Vec<Item>,
+    /// 1.7: ops on disk that failed verification on load. They stay on
+    /// disk; the count is surfaced via StatusView so it is never silent.
+    rejected_ops: usize,
     vault_id: [u8; 16],
     device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
@@ -204,6 +210,8 @@ struct StatusView {
     /// The active vault id (hex); needed by the Phase 11 share flows.
     vault_id: Option<String>,
     item_count: usize,
+    /// 1.7: ops that failed verification on load (kept on disk).
+    rejected_ops: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -563,16 +571,14 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
         let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(WasmError::from)?;
         let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
             .map_err(WasmError::from)?;
-        let mut dag = Dag::new(vid);
-        for op in app.store.list_ops(&vid).map_err(WasmError::from)? {
-            let _ = dag.add(op, &devices);
-        }
+        let (dag, rejected_ops) = load_dag(&mut app.store, vid, &devices)?;
         let materialised = materialise(&dag, &vk).map_err(WasmError::from)?;
         let items: Vec<Item> = materialised.items().cloned().collect();
         let account_id_hex = cfg.account_id.clone();
         app.session = Some(Session {
             account_id_hex: account_id_hex.clone(),
             items,
+            rejected_ops,
             vault_id: vid,
             device_id,
             account_key_bytes,
@@ -587,6 +593,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             account_id: Some(account_id_hex),
             vault_id: Some(hex(&vid)),
             item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0),
+            rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0),
         })
     })
 }
@@ -626,6 +633,7 @@ fn lock_inner() -> WResult<StatusView> {
             account_id,
             vault_id: None,
             item_count: 0,
+            rejected_ops: 0,
         })
     })
 }
@@ -654,6 +662,7 @@ fn status_inner() -> WResult<StatusView> {
             account_id,
             vault_id,
             item_count,
+            rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0),
         })
     })
 }
@@ -671,6 +680,47 @@ struct VaultCtx {
     vk: VaultKey,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
+}
+
+/// 1.7: load the DAG from the store. Ops this device already verified and
+/// accepted (S2-C.6 marks) are never re-judged by revocation time on reopen;
+/// signatures are still checked on both paths. A rejected op is NOT silently
+/// dropped: it stays on disk, the other ops still load, and the count is
+/// returned so the caller surfaces it (StatusView.rejected_ops).
+fn load_dag(
+    store: &mut MemoryStore,
+    vault_id: [u8; 16],
+    devices: &studge_core::oplog::devices::DeviceRegistry,
+) -> WResult<(Dag, usize)> {
+    let accepted: std::collections::BTreeSet<studge_core::oplog::op::OpHash> = store
+        .list_accepted_ops(&vault_id)
+        .map_err(WasmError::from)?
+        .into_iter()
+        .collect();
+    let mut dag = Dag::new(vault_id);
+    let mut rejected = 0usize;
+    let ops = store.list_ops(&vault_id).map_err(WasmError::from)?;
+    for op in ops {
+        let hash = op.hash().map_err(WasmError::from)?;
+        let result = if accepted.contains(&hash) {
+            dag.add_accepted(op, devices)
+        } else {
+            dag.add(op, devices)
+        };
+        match result {
+            Ok(_) => {
+                if !accepted.contains(&hash) {
+                    // Persist the acceptance so a later reopen never
+                    // re-judges this op by revocation time.
+                    store
+                        .mark_op_accepted(&vault_id, &hash)
+                        .map_err(WasmError::from)?;
+                }
+            }
+            Err(_) => rejected += 1,
+        }
+    }
+    Ok((dag, rejected))
 }
 
 fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
@@ -694,13 +744,11 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(WasmError::from)?;
     let vault_id = session.vault_id;
-    let mut dag = Dag::new(vault_id);
-    for op in app.store.list_ops(&vault_id).map_err(WasmError::from)? {
-        let _ = dag.add(op, &devices);
-    }
+    let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
+        rejected_ops,
         vault_id: session.vault_id,
         device_id: session.device_id,
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
@@ -758,8 +806,16 @@ fn commit_op(
     .map_err(WasmError::from)?
     .sign(&device_key)
     .map_err(WasmError::from)?;
+    // 1.7: verify first, then store — an op the DAG refuses never reaches
+    // the store, and the caller gets a specific error.
+    ctx.dag
+        .add(stored.clone(), &ctx.devices)
+        .map_err(|_| WasmError::OpRejected)?;
     app.store.put_op(&stored).map_err(WasmError::from)?;
-    let _ = ctx.dag.add(stored, &ctx.devices);
+    let hash = stored.hash().map_err(WasmError::from)?;
+    app.store
+        .mark_op_accepted(&ctx.vault_id, &hash)
+        .map_err(WasmError::from)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
