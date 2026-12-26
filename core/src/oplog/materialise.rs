@@ -192,20 +192,89 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
     let mut sorted_heads = heads.to_vec();
     sorted_heads.sort_unstable();
 
-    // S2-C.3: conflict detection. An item is conflicted when its latest ops
-    // (the tips of its own op subgraph) are not ancestors of each other.
-    // The computation is purely structural, so every device reaches the same
-    // result whatever order the ops arrived in. An explicit `resolve` op
-    // whose parents are the competing tips becomes the sole tip and ends
-    // the conflict; until then every version is reported and nothing is
-    // dropped.
+    // S2-C.3 + 1.5: conflict detection. An item is conflicted when its
+    // latest ops (the tips of its own op subgraph) are not ancestors of
+    // each other. The computation is purely structural, so every device
+    // reaches the same result whatever order the ops arrived in.
+    //
+    // The exact rule (SPEC §6.7): only an explicit `resolve` op may end a
+    // conflict. An op "joins branches" of an item when two or more of its
+    // parents are ops of the SAME item and are not ancestors of each other.
+    // A non-resolve op that joins branches is an ILLEGAL JOIN: it does not
+    // end the conflict, it does not supersede the versions it was built on,
+    // and no later op supersedes those versions through it. Every competing
+    // version stays available until a resolve op whose history covers them
+    // arrives. A resolve ends the conflict only for the versions in its own
+    // history; a version that arrives later is still shown. Ops of other
+    // items are always passable, so a linear history that routes through
+    // another item's ops never creates a false conflict.
+    let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
+    for hash in &reachable {
+        let stored = dag.get(hash).ok_or(CoreError::UnknownParent)?;
+        for parent in stored.op().parents() {
+            if reachable.contains(parent) {
+                children.entry(*parent).or_default().push(*hash);
+            }
+        }
+    }
+
     let mut conflicts = Vec::new();
     for (item_id, hashes) in &item_ops {
+        let hash_set: std::collections::BTreeSet<OpHash> = hashes.iter().copied().collect();
+        let mut illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
+        for h in hashes {
+            let stored = dag.get(h).ok_or(CoreError::UnknownParent)?;
+            let op = stored.op();
+            if op.kind() == OpKind::Resolve {
+                continue;
+            }
+            let item_parents: Vec<OpHash> = op
+                .parents()
+                .iter()
+                .copied()
+                .filter(|p| hash_set.contains(p))
+                .collect();
+            let competing = item_parents.iter().enumerate().any(|(i, p)| {
+                item_parents[i + 1..]
+                    .iter()
+                    .any(|q| !dag.is_ancestor(p, q) && !dag.is_ancestor(q, p))
+            });
+            if competing {
+                illegal.insert(*h);
+            }
+        }
         let mut tips: Vec<OpHash> = Vec::new();
         for h in hashes {
-            let superseded = hashes
-                .iter()
-                .any(|other| other != h && dag.is_ancestor(h, other));
+            if illegal.contains(h) {
+                continue;
+            }
+            // Depth-first walk over full-DAG children; illegal joins of this
+            // item block the walk (they neither count nor pass through).
+            let mut superseded = false;
+            let mut visited: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
+            visited.insert(*h);
+            let mut stack = vec![*h];
+            while let Some(cur) = stack.pop() {
+                if superseded {
+                    break;
+                }
+                let Some(kids) = children.get(&cur) else {
+                    continue;
+                };
+                for kid in kids {
+                    if !visited.insert(*kid) {
+                        continue;
+                    }
+                    if hash_set.contains(kid) {
+                        if illegal.contains(kid) {
+                            continue;
+                        }
+                        superseded = true; // kid != h: h is already visited
+                        break;
+                    }
+                    stack.push(*kid);
+                }
+            }
             if !superseded {
                 tips.push(*h);
             }
@@ -987,5 +1056,511 @@ mod tests {
         let mut expected = vec![a_hash, b_hash];
         expected.sort();
         assert_eq!(v1, expected);
+    }
+
+    /// 1.5 helper: an op for a DIFFERENT item than the fixture's ITEM.
+    fn op_for(
+        f: &mut Fixture,
+        item: [u8; 16],
+        op_id: u8,
+        parents: Vec<[u8; 32]>,
+        lamport: u64,
+        kind: OpKind,
+        body: &[u8],
+    ) -> [u8; 32] {
+        let (signer, device_id) = (&f.device_a, f.id_a);
+        let payload = Op::seal_payload(&f.vk, &VAULT, &item, kind, body).expect("seal payload");
+        let op = Op::new(
+            VAULT,
+            [op_id; 16],
+            parents,
+            lamport,
+            device_id,
+            at("2026-11-05T10:00:00Z"),
+            kind,
+            Some(item),
+            payload,
+        )
+        .expect("op")
+        .sign(signer)
+        .expect("sign");
+        f.dag.add(op, &f.registry).expect("add")
+    }
+
+    fn version_passwords(state: &VaultState) -> Vec<String> {
+        let mut pw: Vec<String> = state.conflicts()[0]
+            .versions
+            .iter()
+            .map(|v| {
+                v.item
+                    .as_ref()
+                    .expect("version item")
+                    .field("password")
+                    .expect("password")
+                    .to_string()
+            })
+            .collect();
+        pw.sort();
+        pw
+    }
+
+    /// 1.5: a plain Update whose parents are two competing versions of the
+    /// same item must NOT end the conflict. Before this rule was enforced in
+    /// core the probe went from 1 conflict to 0.
+    #[test]
+    fn a_plain_update_on_competing_versions_does_not_end_the_conflict() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_m = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let edit_b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        assert_eq!(
+            materialise(&fixture.dag, &fixture.vk)
+                .expect("m")
+                .conflicts()
+                .len(),
+            1
+        );
+
+        // A plain update built on BOTH competing versions: not a resolve.
+        fixture.op(
+            4,
+            vec![edit_a, edit_b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_m),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(
+            state.conflicts().len(),
+            1,
+            "an illegal join does not end the conflict"
+        );
+        assert_eq!(
+            state.conflicts()[0].versions.len(),
+            2,
+            "every competing version stays available"
+        );
+        let mut expected = vec![pw_a.clone(), pw_b.clone()];
+        expected.sort();
+        assert_eq!(
+            version_passwords(&state),
+            expected,
+            "the two original versions are still the competing ones"
+        );
+    }
+
+    /// 1.5: a Delete built on competing versions is an illegal join too; the
+    /// edit-vs-delete conflict persists instead of silently deleting.
+    #[test]
+    fn a_delete_on_competing_versions_does_not_end_the_conflict() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let edit_b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        fixture.op(4, vec![edit_a, edit_b], 3, false, OpKind::Delete, b"");
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(state.conflicts().len(), 1, "the conflict persists");
+        assert_eq!(state.conflicts()[0].versions.len(), 2);
+        let mut expected = vec![pw_a.clone(), pw_b.clone()];
+        expected.sort();
+        assert_eq!(version_passwords(&state), expected);
+    }
+
+    /// 1.5: a resolve ends the conflict only for the versions in its own
+    /// history; a third competing version is still shown.
+    #[test]
+    fn a_resolve_ends_the_conflict_only_for_its_own_history() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_c = demo_password();
+        let pw_r = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        let _c = fixture.op(
+            4,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_c),
+        );
+        assert_eq!(
+            materialise(&fixture.dag, &fixture.vk)
+                .expect("m")
+                .conflicts()[0]
+                .versions
+                .len(),
+            3
+        );
+
+        // Partial resolve: covers a and b only.
+        fixture.op(
+            5,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(
+            state.conflicts().len(),
+            1,
+            "the third version still conflicts"
+        );
+        assert_eq!(state.conflicts()[0].versions.len(), 2);
+        let mut expected = vec![pw_c.clone(), pw_r.clone()];
+        expected.sort();
+        assert_eq!(
+            version_passwords(&state),
+            expected,
+            "the resolve and the untouched third version are shown"
+        );
+    }
+
+    /// 1.5: two different resolves at the same time remain a conflict.
+    #[test]
+    fn two_resolves_at_the_same_time_remain_a_conflict() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_r1 = demo_password();
+        let pw_r2 = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        fixture.op(
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r1),
+        );
+        fixture.op(
+            5,
+            vec![a, b],
+            3,
+            true,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r2),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(
+            state.conflicts().len(),
+            1,
+            "two resolves conflict with each other"
+        );
+        assert_eq!(state.conflicts()[0].versions.len(), 2);
+        let mut expected = vec![pw_r1.clone(), pw_r2.clone()];
+        expected.sort();
+        assert_eq!(version_passwords(&state), expected);
+    }
+
+    /// 1.5: the same conflict is reached whatever order the ops arrive in,
+    /// including a resolve arriving before the third version.
+    #[test]
+    fn resolve_conflicts_are_order_independent() {
+        // Build the ops ONCE (sealing uses a random nonce, so rebuilding
+        // would change the hashes), then insert the same ops into two DAGs
+        // in different orders: the reported conflict must be identical.
+        let mut source = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_c = demo_password();
+        let pw_r = demo_password();
+        let parent_hash = source.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let a_hash = source.op(
+            2,
+            vec![parent_hash],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let b_hash = source.op(
+            3,
+            vec![parent_hash],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        let c_hash = source.op(
+            4,
+            vec![parent_hash],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_c),
+        );
+        let r_hash = source.op(
+            5,
+            vec![a_hash, b_hash],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_r),
+        );
+        let ops: Vec<StoredOp> = [parent_hash, a_hash, b_hash, c_hash, r_hash]
+            .iter()
+            .map(|h| source.dag.get(h).expect("op").clone())
+            .collect();
+
+        // Order 1: the third version before the resolve. Order 2: the
+        // resolve before the third version.
+        let build = |order: [usize; 5]| {
+            let mut dag = Dag::new(VAULT);
+            for i in order {
+                dag.add(ops[i].clone(), &source.registry).expect("add");
+            }
+            dag
+        };
+        let dag1 = build([0, 1, 2, 3, 4]);
+        let dag2 = build([0, 1, 2, 4, 3]);
+        let state1 = materialise(&dag1, &source.vk).expect("m1");
+        let state2 = materialise(&dag2, &source.vk).expect("m2");
+        assert_eq!(state1.conflicts().len(), 1);
+        assert_eq!(state2.conflicts().len(), 1);
+        assert_eq!(state1.conflicts()[0].versions.len(), 2);
+        assert_eq!(state2.conflicts()[0].versions.len(), 2);
+        let mut v1: Vec<OpHash> = state1.conflicts()[0]
+            .versions
+            .iter()
+            .map(|v| v.op_hash)
+            .collect();
+        let mut v2: Vec<OpHash> = state2.conflicts()[0]
+            .versions
+            .iter()
+            .map(|v| v.op_hash)
+            .collect();
+        v1.sort();
+        v2.sort();
+        assert_eq!(v1, v2, "same versions whatever the arrival order");
+        let mut expected = vec![c_hash, r_hash];
+        expected.sort();
+        assert_eq!(v1, expected, "the resolve and the third version are shown");
+    }
+
+    /// 1.5: edits to OTHER items that have the competing ops in their
+    /// history are not affected and do not create conflicts.
+    #[test]
+    fn edits_to_other_items_are_not_affected() {
+        let mut fixture = Fixture::new();
+        let item2 = [0x44u8; 16];
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_b = demo_password();
+        let pw_g = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let edit_b = fixture.op(
+            3,
+            vec![parent],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_b),
+        );
+        // An op of item2 built on both competing ITEM ops.
+        op_for(
+            &mut fixture,
+            item2,
+            4,
+            vec![edit_a, edit_b],
+            3,
+            OpKind::Create,
+            &item_bytes("Other", &pw_g),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert_eq!(
+            state.conflicts().len(),
+            1,
+            "only the original item conflicts"
+        );
+        assert_eq!(state.conflicts()[0].item_id, ITEM);
+        assert!(state.item(&item2).is_some(), "the other item is readable");
+    }
+
+    /// 1.5: a linear history that routes through another item's ops is not a
+    /// false conflict (full-DAG ancestry still counts for supersession).
+    #[test]
+    fn a_linear_history_through_another_items_ops_is_not_a_conflict() {
+        let mut fixture = Fixture::new();
+        let item2 = [0x44u8; 16];
+        let pw_parent = demo_password();
+        let pw_a = demo_password();
+        let pw_g = demo_password();
+        let pw_h = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit_a = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_a),
+        );
+        let g = op_for(
+            &mut fixture,
+            item2,
+            3,
+            vec![edit_a],
+            3,
+            OpKind::Create,
+            &item_bytes("Other", &pw_g),
+        );
+        fixture.op(
+            4,
+            vec![g],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_h),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert!(
+            state.conflicts().is_empty(),
+            "routing through another item's op is still linear"
+        );
+        assert_eq!(
+            state
+                .item(&ITEM)
+                .expect("item")
+                .field("password")
+                .expect("pw"),
+            pw_h.as_str()
+        );
     }
 }

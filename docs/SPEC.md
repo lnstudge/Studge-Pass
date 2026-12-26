@@ -674,7 +674,26 @@ before using any field of the op, including its `parents`.
 Two item versions conflict when neither is an ancestor of the other. The winner
 is the op with the highest `(lamport, device_id)` tuple, comparing `device_id` as
 16 raw bytes. The rule is total, deterministic and identical on every client, so
-all devices converge without coordination.
+all devices converge without coordination. The winner only decides which version
+the plain item list shows; it never ends a conflict (below).
+
+**Conflicts are reported, never silently resolved.** An item is conflicted when
+the tips of its own op subgraph (its latest ops) are not ancestors of each
+other. Every competing version is reported to the user, including a delete (a
+version with no item), and nothing disappears while the conflict is open.
+
+**Only an explicit `resolve` op may end a conflict.** An op *joins branches* of
+an item when two or more of its parents are ops of the same item and are not
+ancestors of each other. A non-`resolve` op that joins branches is an illegal
+join: it does not end the conflict, it does not supersede the versions it was
+built on, and no later op supersedes those versions through it. A `resolve` op
+ends the conflict only for the versions in its own history; a competing version
+that arrives later is still shown, and two concurrent resolves conflict with
+each other. Clients MUST refuse a plain `update` or `delete` on a conflicted
+item with a clear error until the user resolves the conflict. Ops of other items
+never affect this rule: a linear history that routes through another item's ops
+is not a conflict. The computation is purely structural, so every device reaches
+the same result whatever order the ops arrived in.
 
 ### 6.7 History
 

@@ -55,6 +55,17 @@ fn now_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// 1.5: only an explicit resolve op may end a conflict (SPEC 6.6). A plain
+/// update or delete on a conflicted item would silently pick a side, so every
+/// client refuses it with a clear error.
+fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> FResult<()> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+    if materialised.is_conflicted(id) {
+        return Err(FfiError::ItemConflicted);
+    }
+    Ok(())
+}
+
 fn now_ts() -> Result<Timestamp, FfiError> {
     Timestamp::from_unix_seconds(now_unix_seconds() as i64).map_err(FfiError::from)
 }
@@ -82,6 +93,10 @@ pub enum FfiError {
     NoItem,
     #[error("field not found")]
     NoField,
+    /// 1.5: the item has unresolved conflicting versions; only an explicit
+    /// resolve op may end the conflict, so plain edits are refused.
+    #[error("item has unresolved conflicting versions; resolve the conflict first")]
+    ItemConflicted,
     #[error("internal error")]
     Internal,
 }
@@ -992,6 +1007,7 @@ impl VaultClient {
                 .iter()
                 .find(|i| *i.id() == id)
                 .ok_or(FfiError::NoItem)?;
+            reject_if_conflicted(&ctx, &id)?;
             let now = now_ts()?;
             let item = apply_update(existing, &input, &now)?;
             let payload = item.to_payload_bytes().map_err(FfiError::from)?;
@@ -1012,6 +1028,7 @@ impl VaultClient {
             if !session.items.iter().any(|i| *i.id() == id) {
                 return Err(FfiError::NoItem);
             }
+            reject_if_conflicted(&ctx, &id)?;
             commit_op(app, &mut ctx, &session, OpKind::Delete, id, &[])
         })
     }

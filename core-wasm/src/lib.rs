@@ -91,6 +91,8 @@ enum WasmError {
     NoItem,
     NoField,
     InvalidRequest,
+    /// 1.5: the item has unresolved conflicting versions.
+    ItemConflicted,
     Internal,
     InternalWith(String),
 }
@@ -106,6 +108,9 @@ impl From<WasmError> for JsError {
             WasmError::NoItem => "item not found",
             WasmError::NoField => "field not found",
             WasmError::InvalidRequest => "request rejected (origin/rpId/credential mismatch)",
+            WasmError::ItemConflicted => {
+                "item has unresolved conflicting versions; resolve the conflict first"
+            }
             WasmError::Internal => "internal error",
             WasmError::InternalWith(m) => return JsError::new(&format!("internal error: {m}")),
         })
@@ -963,6 +968,17 @@ pub fn add_item(input: JsValue) -> Result<JsValue, JsError> {
     to_js(&add_item_inner(&input)?)
 }
 
+/// 1.5: only an explicit resolve op may end a conflict (SPEC 6.6). A plain
+/// update or delete on a conflicted item would silently pick a side, so every
+/// client refuses it with a clear error.
+fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> WResult<()> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+    if materialised.is_conflicted(id) {
+        return Err(WasmError::ItemConflicted);
+    }
+    Ok(())
+}
+
 fn update_item_inner(id_hex: &str, input: &ItemInput) -> WResult<ItemSummary> {
     with_app(|app| {
         let id: [u8; 16] = hex_decode(id_hex)?
@@ -972,6 +988,7 @@ fn update_item_inner(id_hex: &str, input: &ItemInput) -> WResult<ItemSummary> {
         if !session.items.iter().any(|i| *i.id() == id) {
             return Err(WasmError::NoItem);
         }
+        reject_if_conflicted(&ctx, &id)?;
         let item = build_item(input, ctx.vault_id, id)?;
         let payload = item.to_payload_bytes().map_err(WasmError::from)?;
         commit_op(app, &mut ctx, &session, OpKind::Update, id, &payload)?;
@@ -1000,6 +1017,7 @@ fn delete_item_inner(id_hex: &str) -> WResult<()> {
         if !session.items.iter().any(|i| *i.id() == id) {
             return Err(WasmError::NoItem);
         }
+        reject_if_conflicted(&ctx, &id)?;
         commit_op(app, &mut ctx, &session, OpKind::Delete, id, &[])
     })
 }
