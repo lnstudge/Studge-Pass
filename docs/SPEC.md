@@ -699,6 +699,24 @@ this rule: a linear history that routes through another item's ops is not a
 conflict. The computation is purely structural, so every device reaches the
 same result whatever order the ops arrived in.
 
+**Resolve-to-delete.** A  op carries the chosen snapshot as its
+payload. An EMPTY payload is an explicit resolve-to-delete: the user chose
+“keep it deleted” and the item stays deleted. Any other payload MUST parse
+strictly as an item snapshot; a resolve payload that is neither empty nor a
+valid snapshot is a hard error, never a silent delete. An empty payload on
+any other op type that needs one (create, update) is likewise a hard error.
+
+**Rejected ops.** An op that fails verification is never stored by a client
+(verify first, then store) and is never silently dropped when loading: it
+stays on disk, is counted, and is surfaced to the user. Ops this device has
+already verified and accepted are not re-judged on reopen (saved acceptance
+marks; signatures are still checked), so removing a device never makes its
+accepted ops disappear from devices that already accepted them. Editing
+beside a rejected op is safe: new ops build only on verified heads, and a
+published head never names an op the relay has not confirmed. Sharing —
+exporting this device's history to another device — MUST refuse while
+rejected ops exist, so a partial view is never shared silently.
+
 ### 6.7 History
 
 Losing versions are never deleted: they remain ops in the DAG and are shown in

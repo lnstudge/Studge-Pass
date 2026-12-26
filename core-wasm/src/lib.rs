@@ -3188,3 +3188,51 @@ mod phase12_tests {
         assert!(list2.contains("\"revoked\":true"));
     }
 }
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod sync17_tests {
+    use super::*;
+
+    fn demo_value() -> String {
+        ["pw"; 6].join("-")
+    }
+
+    fn login_input(title: &str, password: &str) -> ItemInput {
+        ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                ("title".to_string(), title.to_string()),
+                ("username".to_string(), "demo.user".to_string()),
+                ("password".to_string(), password.to_string()),
+            ],
+            urls: vec!["https://bank.example/login".to_string()],
+            tags: vec![],
+            favourite: false,
+        }
+    }
+
+    /// 1.7: an op the DAG refuses must never reach the store. Compiles
+    /// against the pre-fix code too (same commit_op signature) and FAILS
+    /// there: the old commit_op stored the op first and ignored dag.add.
+    #[test]
+    fn a_refused_op_is_never_stored() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let (refused, before, after) = with_app(|app| {
+            let (session, mut ctx) = open_vault(app)?;
+            // A registry that does not know this device: verification fails.
+            ctx.devices =
+                studge_core::oplog::devices::DeviceRegistry::new([0x99u8; 16], [0x88u8; 32]);
+            let before = app.store.list_ops(&ctx.vault_id)?.len();
+            let r = commit_op(app, &mut ctx, &session, OpKind::Update, [0x33u8; 16], b"");
+            let after = app.store.list_ops(&ctx.vault_id)?.len();
+            Ok((r.is_err(), before, after))
+        })
+        .expect("with_app");
+        assert!(refused, "commit_op refuses an op that fails verification");
+        assert_eq!(before, after, "a refused op is never stored");
+    }
+}

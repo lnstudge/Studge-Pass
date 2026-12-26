@@ -1621,4 +1621,137 @@ mod tests {
         assert!(!dbg.contains(&shared));
         assert!(!dbg.contains(&weak_pw));
     }
+
+    /// 1.7: an op the DAG refuses must never reach the store. This test
+    /// compiles against the pre-fix code too (same commit_op signature) and
+    /// FAILS there: the old commit_op stored the op first and ignored the
+    /// dag.add result.
+    #[test]
+    fn a_refused_op_is_never_stored() {
+        let (client, _init) = unlocked_client();
+        client
+            .add_item(login_input("A", &demo_value()))
+            .expect("add item");
+        let (refused, before, after) = client
+            .with_app(|app| {
+                let (session, mut ctx) = open_vault(app)?;
+                // A registry that does not know this device: signature
+                // verification must fail.
+                ctx.devices =
+                    studge_core::oplog::devices::DeviceRegistry::new([0x99u8; 16], [0x88u8; 32]);
+                let before = app.store.list_ops(&ctx.vault_id)?.len();
+                let r = commit_op(app, &mut ctx, &session, OpKind::Update, [0x33u8; 16], b"");
+                let after = app.store.list_ops(&ctx.vault_id)?.len();
+                Ok((r.is_err(), before, after))
+            })
+            .expect("with_app");
+        assert!(refused, "commit_op refuses an op that fails verification");
+        assert_eq!(before, after, "a refused op is never stored");
+    }
+
+    /// 1.7: load_dag counts rejected ops (they stay on disk, the valid ops
+    /// still load), is stable across reopen, and honours the saved
+    /// acceptance marks so an accepted op is not re-judged later.
+    #[test]
+    fn load_dag_counts_rejected_and_honours_acceptance_marks() {
+        use studge_core::crypto::keys::VaultKey;
+        use studge_core::crypto::signing::{
+            DeviceCertificate, DeviceRevocation, SigningKeyPair, Timestamp,
+        };
+        use studge_core::oplog::devices::DeviceRegistry;
+        use studge_core::oplog::op::{Op, OpHash, OpKind};
+        use studge_core::storage::{LocalStore, MemoryStore};
+
+        fn ts(secs: i64) -> Timestamp {
+            Timestamp::from_unix_seconds(secs).expect("ts")
+        }
+        let identity = SigningKeyPair::from_seed([1u8; 32]);
+        let device_a = SigningKeyPair::from_seed([2u8; 32]);
+        let device_b = SigningKeyPair::from_seed([3u8; 32]); // unknown to the registry
+        let account = [0xA1u8; 16];
+        let vault = [0x22u8; 16];
+        let item = [0x33u8; 16];
+        let id_a = [0x0Au8; 16];
+        let id_b = [0x0Bu8; 16];
+        let vk = VaultKey::from_bytes([3u8; 32]);
+
+        let mut registry = DeviceRegistry::new(account, identity.public_bytes());
+        let cert =
+            DeviceCertificate::create(&identity, account, id_a, device_a.public_bytes(), ts(500))
+                .expect("cert");
+        registry.certify(&cert, &ts(600)).expect("certify");
+
+        let mk = |op_id: u8,
+                  parents: Vec<OpHash>,
+                  lamport: u64,
+                  created: i64,
+                  signer: &SigningKeyPair,
+                  dev: [u8; 16]| {
+            let env = Op::seal_payload(&vk, &vault, &item, OpKind::Create, b"").expect("seal");
+            Op::new(
+                vault,
+                [op_id; 16],
+                parents,
+                lamport,
+                dev,
+                ts(created),
+                OpKind::Create,
+                Some(item),
+                env,
+            )
+            .expect("op")
+            .sign(signer)
+            .expect("sign")
+        };
+        let genesis = mk(1, vec![], 1, 1000, &device_a, id_a);
+        let genesis_hash = genesis.hash().expect("hash");
+        let bad = mk(2, vec![genesis_hash], 2, 1000, &device_b, id_b); // unknown device
+        let mut store = MemoryStore::new();
+        store.put_op(&genesis).expect("put");
+        store.put_op(&bad).expect("put");
+
+        // 1. The rejected op is counted, not silently dropped; the valid op
+        // still loads; the rejected op stays on disk.
+        let (dag, rejected) = load_dag(&mut store, vault, &registry).expect("load");
+        assert_eq!(rejected, 1, "the bad op is counted");
+        assert_eq!(dag.len(), 1, "the valid op still loads");
+        assert_eq!(
+            store.list_ops(&vault).expect("list").len(),
+            2,
+            "the rejected op stays on disk"
+        );
+
+        // 2. Reopen gives the same result.
+        let (dag2, rejected2) = load_dag(&mut store, vault, &registry).expect("load2");
+        assert_eq!(rejected2, 1);
+        assert_eq!(dag2.len(), 1);
+
+        // 3. The valid op was marked accepted on first load. A later
+        // registry whose key_at would refuse this op (certificate valid only
+        // after the op's created_at) still loads it via the acceptance mark,
+        // while a never-accepted op from the same device is refused.
+        assert_eq!(
+            store.list_accepted_ops(&vault).expect("marks").len(),
+            1,
+            "the valid op was marked accepted"
+        );
+        let mut later = DeviceRegistry::new(account, identity.public_bytes());
+        later.certify(&cert, &ts(600)).expect("certify later");
+        let revocation =
+            DeviceRevocation::create(&identity, account, id_a, ts(500), "test removal")
+                .expect("revocation");
+        later.revoke(&revocation).expect("revoke");
+        let late_op = mk(3, vec![genesis_hash], 2, 1000, &device_a, id_a); // never accepted
+        store.put_op(&late_op).expect("put late");
+        let (dag3, rejected3) = load_dag(&mut store, vault, &later).expect("load3");
+        assert_eq!(
+            dag3.len(),
+            1,
+            "an accepted op is not re-judged after its device is revoked"
+        );
+        assert_eq!(
+            rejected3, 2,
+            "the bad op and the never-accepted late op are both refused"
+        );
+    }
 }
