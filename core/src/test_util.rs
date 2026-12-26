@@ -10,6 +10,7 @@
 /// A demo password generated from the OS RNG at run time. Every call
 /// returns a different value; tests capture it in a variable and compare
 /// against that variable.
+#[cfg(test)]
 pub fn demo_password() -> String {
     let bytes: [u8; 16] = crate::crypto::random::array().expect("os rng");
     let mut out = String::with_capacity(32);
