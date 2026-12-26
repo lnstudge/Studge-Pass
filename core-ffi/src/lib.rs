@@ -55,6 +55,17 @@ fn now_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// 1.5: only an explicit resolve op may end a conflict (SPEC 6.6). A plain
+/// update or delete on a conflicted item would silently pick a side, so every
+/// client refuses it with a clear error.
+fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> FResult<()> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+    if materialised.is_conflicted(id) {
+        return Err(FfiError::ItemConflicted);
+    }
+    Ok(())
+}
+
 fn now_ts() -> Result<Timestamp, FfiError> {
     Timestamp::from_unix_seconds(now_unix_seconds() as i64).map_err(FfiError::from)
 }
@@ -82,6 +93,13 @@ pub enum FfiError {
     NoItem,
     #[error("field not found")]
     NoField,
+    /// 1.5: the item has unresolved conflicting versions; only an explicit
+    /// resolve op may end the conflict, so plain edits are refused.
+    #[error("item has unresolved conflicting versions; resolve the conflict first")]
+    ItemConflicted,
+    /// 1.7: an op failed DAG verification — never stored, never silent.
+    #[error("an op failed verification and was not stored")]
+    OpRejected,
     #[error("internal error")]
     Internal,
 }
@@ -107,6 +125,9 @@ type FResult<T> = Result<T, FfiError>;
 struct Session {
     account_id_hex: String,
     items: Vec<Item>,
+    /// 1.7: ops on disk that failed verification on load. They stay on
+    /// disk; the count is surfaced via StatusView so it is never silent.
+    rejected_ops: usize,
     vault_id: [u8; 16],
     device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
@@ -139,6 +160,8 @@ pub struct StatusView {
     pub account_id: Option<String>,
     pub vault_id: Option<String>,
     pub item_count: u32,
+    /// 1.7: ops that failed verification on load (kept on disk).
+    pub rejected_ops: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
@@ -448,6 +471,47 @@ impl VaultClient {
     }
 }
 
+/// 1.7: load the DAG from the store. Ops this device already verified and
+/// accepted (S2-C.6 marks) are never re-judged by revocation time on reopen;
+/// signatures are still checked on both paths. A rejected op is NOT silently
+/// dropped: it stays on disk, the other ops still load, and the count is
+/// returned so the caller surfaces it (StatusView.rejected_ops).
+fn load_dag(
+    store: &mut MemoryStore,
+    vault_id: [u8; 16],
+    devices: &studge_core::oplog::devices::DeviceRegistry,
+) -> FResult<(Dag, usize)> {
+    let accepted: std::collections::BTreeSet<studge_core::oplog::op::OpHash> = store
+        .list_accepted_ops(&vault_id)
+        .map_err(FfiError::from)?
+        .into_iter()
+        .collect();
+    let mut dag = Dag::new(vault_id);
+    let mut rejected = 0usize;
+    let ops = store.list_ops(&vault_id).map_err(FfiError::from)?;
+    for op in ops {
+        let hash = op.hash().map_err(FfiError::from)?;
+        let result = if accepted.contains(&hash) {
+            dag.add_accepted(op, devices)
+        } else {
+            dag.add(op, devices)
+        };
+        match result {
+            Ok(_) => {
+                if !accepted.contains(&hash) {
+                    // Persist the acceptance so a later reopen never
+                    // re-judges this op by revocation time.
+                    store
+                        .mark_op_accepted(&vault_id, &hash)
+                        .map_err(FfiError::from)?;
+                }
+            }
+            Err(_) => rejected += 1,
+        }
+    }
+    Ok((dag, rejected))
+}
+
 fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
     let session = app.session.as_ref().ok_or(FfiError::Locked)?;
     let cfg = get_config(app)?.ok_or(FfiError::NoAccount)?;
@@ -469,13 +533,11 @@ fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(FfiError::from)?;
     let vault_id = session.vault_id;
-    let mut dag = Dag::new(vault_id);
-    for op in app.store.list_ops(&vault_id).map_err(FfiError::from)? {
-        let _ = dag.add(op, &devices);
-    }
+    let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
+        rejected_ops,
         vault_id: session.vault_id,
         device_id: session.device_id,
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
@@ -532,8 +594,16 @@ fn commit_op(
     .map_err(FfiError::from)?
     .sign(&device_key)
     .map_err(FfiError::from)?;
+    // 1.7: verify first, then store — an op the DAG refuses never reaches
+    // the store, and the caller gets a specific error.
+    ctx.dag
+        .add(stored.clone(), &ctx.devices)
+        .map_err(|_| FfiError::OpRejected)?;
     app.store.put_op(&stored).map_err(FfiError::from)?;
-    let _ = ctx.dag.add(stored, &ctx.devices);
+    let hash = stored.hash().map_err(FfiError::from)?;
+    app.store
+        .mark_op_accepted(&ctx.vault_id, &hash)
+        .map_err(FfiError::from)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
@@ -785,16 +855,14 @@ impl VaultClient {
             let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(FfiError::from)?;
             let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
                 .map_err(FfiError::from)?;
-            let mut dag = Dag::new(vid);
-            for op in app.store.list_ops(&vid).map_err(FfiError::from)? {
-                let _ = dag.add(op, &devices);
-            }
+            let (dag, rejected_ops) = load_dag(&mut app.store, vid, &devices)?;
             let materialised = materialise(&dag, &vk).map_err(FfiError::from)?;
             let items: Vec<Item> = materialised.items().cloned().collect();
             let account_id_hex = cfg.account_id.clone();
             app.session = Some(Session {
                 account_id_hex: account_id_hex.clone(),
                 items,
+                rejected_ops,
                 vault_id: vid,
                 device_id,
                 account_key_bytes,
@@ -808,6 +876,7 @@ impl VaultClient {
                 account_id: Some(account_id_hex),
                 vault_id: Some(hex(&vid)),
                 item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0) as u32,
+                rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0) as u32,
             })
         })
     }
@@ -841,6 +910,7 @@ impl VaultClient {
                 account_id: cfg.as_ref().map(|c| c.account_id.clone()),
                 vault_id: cfg.as_ref().map(|c| c.vault_id.clone()),
                 item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0) as u32,
+                rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0) as u32,
             })
         })
     }
@@ -992,6 +1062,7 @@ impl VaultClient {
                 .iter()
                 .find(|i| *i.id() == id)
                 .ok_or(FfiError::NoItem)?;
+            reject_if_conflicted(&ctx, &id)?;
             let now = now_ts()?;
             let item = apply_update(existing, &input, &now)?;
             let payload = item.to_payload_bytes().map_err(FfiError::from)?;
@@ -1012,6 +1083,7 @@ impl VaultClient {
             if !session.items.iter().any(|i| *i.id() == id) {
                 return Err(FfiError::NoItem);
             }
+            reject_if_conflicted(&ctx, &id)?;
             commit_op(app, &mut ctx, &session, OpKind::Delete, id, &[])
         })
     }

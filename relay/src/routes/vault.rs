@@ -203,7 +203,7 @@ pub async fn fetch_ops(
                 .store()
                 .op_position(&effective_account, &vault_id, &hash)
                 .await?
-                .ok_or(ApiError::InvalidRequest)?;
+                .ok_or(ApiError::UnknownCursor)?;
             Some(position)
         }
     };

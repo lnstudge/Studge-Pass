@@ -40,6 +40,9 @@ impl DeviceRegistry {
     }
 
     /// Adds a certified device after verifying the certificate.
+    ///
+    /// Used when a device approves a NEW certificate: the future-date check
+    /// against `now` applies (S2-B.3).
     pub fn certify(&mut self, cert: &DeviceCertificate, now: &Timestamp) -> CoreResult<()> {
         let revoked_at = self
             .revocations
@@ -47,6 +50,23 @@ impl DeviceRegistry {
             .map(|rev| rev.revoked_at());
         cert.verify(&self.identity_public, &self.account_id, now, revoked_at)
             .map_err(CoreError::Crypto)?;
+        self.insert_cert(cert)
+    }
+
+    /// Adds a certificate read back from our own encrypted bundle (S2-B.3):
+    /// signature, account and revocation are verified, but the future-date
+    /// check is skipped so unlocking never depends on the local clock.
+    pub fn certify_stored(&mut self, cert: &DeviceCertificate) -> CoreResult<()> {
+        let revoked_at = self
+            .revocations
+            .get(cert.device_id())
+            .map(|rev| rev.revoked_at());
+        cert.verify_stored(&self.identity_public, &self.account_id, revoked_at)
+            .map_err(CoreError::Crypto)?;
+        self.insert_cert(cert)
+    }
+
+    fn insert_cert(&mut self, cert: &DeviceCertificate) -> CoreResult<()> {
         if let Some(existing) = self.certs.get(cert.device_id()) {
             // Re-certifying the same key is harmless; a second certificate
             // with a different key would be a silent key swap.
@@ -114,6 +134,28 @@ impl DeviceRegistry {
     /// The revocation time of a device, if revoked.
     pub fn revoked_at(&self, device_id: &[u8; 16]) -> Option<&Timestamp> {
         self.revocations.get(device_id).map(|rev| rev.revoked_at())
+    }
+
+    /// The certified key of a device whose op this device has ALREADY
+    /// verified and accepted (S2-C.6).
+    ///
+    /// Unlike [`DeviceRegistry::key_at`], this ignores the revocation
+    /// time: an op that was accepted while the device was still a member
+    /// stays valid history after the device is removed — on reopen and on
+    /// re-fetch — because this device checked it once already. The
+    /// signature is still verified against the certified key, so a forged
+    /// op is still refused. New ops from a removed device never reach
+    /// this path: only ops recorded in the local acceptance set do.
+    ///
+    /// The real replacement for the revocation cut-off is the signed
+    /// revocation record of S5/S9 (see docs/THREAT_MODEL.md R-0107); until
+    /// that ships, device removal must not be offered to real users.
+    pub fn key_for_accepted_op(&self, device_id: &[u8; 16]) -> CoreResult<[u8; PUBLIC_KEY_BYTES]> {
+        let cert = self
+            .certs
+            .get(device_id)
+            .ok_or(CoreError::OpVerificationFailed)?;
+        Ok(*cert.device_public_key())
     }
 
     /// Number of certified devices.

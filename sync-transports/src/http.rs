@@ -108,6 +108,12 @@ pub struct HttpRelayTransport {
     /// Bearer token — never logged, never formatted into errors.
     token: Zeroizing<String>,
     client: reqwest::blocking::Client,
+    /// The relay's `Date` header from the last response (S2-B.4). Used only
+    /// for the clock-skew warning; never to change any date.
+    last_server_time: Option<studge_core::crypto::signing::Timestamp>,
+    /// S2 review 1.4: ops acknowledged by the last push call, including
+    /// batches that succeeded before a later batch failed.
+    last_push_accepted: usize,
 }
 
 impl HttpRelayTransport {
@@ -163,11 +169,45 @@ impl HttpRelayTransport {
             base_url,
             token: Zeroizing::new(token),
             client,
+            last_server_time: None,
+            last_push_accepted: 0,
         })
     }
 
     fn auth_header(&self) -> String {
         format!("Bearer {}", self.token.as_str())
+    }
+
+    /// Records the relay's `Date` header (S2-B.4). A missing or unparseable
+    /// header simply leaves the previous value — the warning is advisory and
+    /// a relay that omits Date must not break sync.
+    fn note_server_time(&mut self, resp: &reqwest::blocking::Response) {
+        let Some(value) = resp.headers().get(reqwest::header::DATE) else {
+            return;
+        };
+        let Ok(text) = value.to_str() else { return };
+        let Ok(system_time) = httpdate::parse_http_date(text) else {
+            return;
+        };
+        let Ok(since_epoch) = system_time.duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        self.last_server_time = studge_core::crypto::signing::Timestamp::from_unix_seconds(
+            since_epoch.as_secs() as i64,
+        )
+        .ok();
+    }
+
+    /// S2-C.5: maps an HTTP 429 to `SyncError::RateLimited`, carrying the
+    /// relay's `Retry-After` header (seconds) so the caller waits instead
+    /// of retrying blindly. A missing or unparsable header yields None.
+    fn rate_limited(resp: &reqwest::blocking::Response) -> SyncError {
+        let retry_after_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        SyncError::RateLimited { retry_after_secs }
     }
 
     /// Reads a response body with the size cap enforced three ways: the
@@ -201,6 +241,7 @@ impl HttpRelayTransport {
             .header("Accept", "application/cbor")
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -243,13 +284,24 @@ impl HttpRelayTransport {
             .header("Accept", "application/cbor")
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
 
         let not_found = resp.status().as_u16() == 404;
         if not_found {
             return Ok((Vec::new(), None, true, 0));
         }
         if !resp.status().is_success() {
-            return Err(SyncError::Io(format!("pull: HTTP {}", resp.status())));
+            // A.4: a cursor the relay does not know carries its own error
+            // code so the engine can retry once without a cursor.
+            let status = resp.status();
+            let body = Self::read_body(resp).unwrap_or_default();
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+            if code.as_deref() == Some("unknown_cursor") {
+                return Err(SyncError::UnknownCursor);
+            }
+            return Err(SyncError::Io(format!("pull: HTTP {status}")));
         }
         // A present `next-cursor` header that is not valid text or not a
         // 32-byte hex hash is an error, never a silent "end of list".
@@ -323,6 +375,7 @@ impl Transport for HttpRelayTransport {
             encoded.push(op.to_cbor().map_err(|_| SyncError::MalformedPayload)?);
         }
         let mut total = 0usize;
+        self.last_push_accepted = 0;
         let mut start = 0usize;
         while start < encoded.len() {
             let mut end = start;
@@ -360,9 +413,36 @@ impl Transport for HttpRelayTransport {
                 .body(payload)
                 .send()
                 .map_err(|e| SyncError::Io(e.to_string()))?;
+            self.note_server_time(&resp);
 
             if !resp.status().is_success() {
-                return Err(SyncError::Io(format!("push: HTTP {}", resp.status())));
+                // S2-B.5: a batch containing ops dated too far in the future
+                // is refused whole, with the refused op hashes named in the
+                // error body so the engine can hold back exactly those ops
+                // and their dependents. Any other failure stays a plain
+                // status error.
+                let status = resp.status();
+                if status.as_u16() == 429 {
+                    return Err(Self::rate_limited(&resp));
+                }
+                let body = Self::read_body(resp).unwrap_or_default();
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if json.get("error").and_then(|e| e.as_str()) == Some("op_too_far_in_future") {
+                        let hashes = json
+                            .get("ops")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(hex_decode_32)
+                                    .collect::<Result<Vec<_>, _>>()
+                            })
+                            .transpose()?
+                            .unwrap_or_default();
+                        return Err(SyncError::OpsTooFarInFuture(hashes));
+                    }
+                }
+                return Err(SyncError::Io(format!("push: HTTP {status}")));
             }
             let body = Self::read_body(resp)?;
             let body: serde_json::Value =
@@ -378,6 +458,7 @@ impl Transport for HttpRelayTransport {
                 return Err(SyncError::MalformedPayload);
             }
             total += accepted;
+            self.last_push_accepted = total;
             start = end;
         }
         Ok(total)
@@ -504,12 +585,22 @@ impl Transport for HttpRelayTransport {
             .body(head_bytes)
             .send()
             .map_err(|e| SyncError::Io(e.to_string()))?;
+        self.note_server_time(&resp);
 
         match resp.status().as_u16() {
             200 => Ok(()),
             409 => Err(SyncError::ForkDetected),
+            429 => Err(Self::rate_limited(&resp)),
             s => Err(SyncError::Io(format!("put_head: HTTP {s}"))),
         }
+    }
+
+    fn server_time(&self) -> Option<studge_core::crypto::signing::Timestamp> {
+        self.last_server_time.clone()
+    }
+
+    fn push_accepted(&self) -> usize {
+        self.last_push_accepted
     }
 }
 

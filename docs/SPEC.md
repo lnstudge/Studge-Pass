@@ -341,9 +341,19 @@ protocol covers a digest (D-0207), matching the op hash in §6.3. **PROPOSED**
 (D-0107).
 
 A client MUST verify, before trusting any device-signed object: the certificate
-signature against the pinned identity key, that `account_id` matches, that the
-device is not revoked, and that `created_at` is not in the future beyond a small
-skew allowance (5 minutes).
+signature against the pinned identity key, that `account_id` matches, and that
+the device is not revoked. The future-date check (`created_at` not more than
+5 minutes ahead of the local clock) applies **only when a device approves a NEW
+certificate** (S2-B.3, 2026-12-24). Certificates read back from our own
+encrypted bundle are verified for signature, account and revocation but **not**
+against the local clock: opening the vault must never depend on it, because a
+computer whose clock is behind a certificate's date must still unlock.
+
+`created_at` on certificates, ops and heads is **advisory** (S2-B.1,
+2026-12-24): a client never rejects, delays or reorders an object because its
+date is in the future or the past. The revocation cut-off (§4.8) compares the
+object's own `created_at` with the revocation's `revoked_at` — two signed
+values — never with the local clock.
 
 ### 4.8 Device revocation
 
@@ -664,7 +674,30 @@ before using any field of the op, including its `parents`.
 Two item versions conflict when neither is an ancestor of the other. The winner
 is the op with the highest `(lamport, device_id)` tuple, comparing `device_id` as
 16 raw bytes. The rule is total, deterministic and identical on every client, so
-all devices converge without coordination.
+all devices converge without coordination. The winner only decides which version
+the plain item list shows; it never ends a conflict (below).
+
+**Conflicts are reported, never silently resolved.** An item is conflicted when
+the tips of its own op subgraph (its latest ops) are not ancestors of each
+other. Every competing version is reported to the user, including a delete (a
+version with no item), and nothing disappears while the conflict is open.
+
+**Only an explicit `resolve` op may end a conflict.** An op *joins branches*
+of an item when two or more of its parents are ops of the same item and are
+not ancestors of each other. A non-`resolve` op that joins branches is an
+illegal join: it does not end the conflict and it does not supersede the
+versions it was built on; a later non-`resolve` op does not supersede those
+versions through it either. The illegal join's own edit is itself shown as a
+competing version, so no edit is ever hidden. A `resolve` op ends the
+conflict for every version in its own history — even when the path passes
+through an illegal join, so a conflict can never become impossible to
+resolve — and only for those: a competing version that arrives later is
+still shown, and two concurrent resolves conflict with each other. Clients
+MUST refuse a plain `update` or `delete` on a conflicted item with a clear
+error until the user resolves the conflict. Ops of other items never affect
+this rule: a linear history that routes through another item's ops is not a
+conflict. The computation is purely structural, so every device reaches the
+same result whatever order the ops arrived in.
 
 ### 6.7 History
 
@@ -740,7 +773,13 @@ add a second way to reconstruct history and a second way to get it wrong
 | Parents per op | 16 |
 | Op payload (plaintext) | 1 MiB |
 | Head size | 16 KiB |
-| `created_at` skew accepted | ±5 minutes |
+| `created_at` skew accepted | 5 minutes, **NEW certificate approval only** (S2-B.1/B.3, 2026-12-24) |
+
+Received ops and heads are never rejected, delayed or reordered because of
+their `created_at` (advisory, S2-B.1). The relay keeps its own 24 h future
+sanity limit (§7.6); a client whose clock disagrees with the relay's `Date`
+header by more than 5 minutes reports a clock warning (S2-B.4) but never
+changes any date from the relay's value.
 
 ## 7. Relay API
 
@@ -908,8 +947,16 @@ and nothing else:
 - `parents` ≤ 16, sorted, no duplicates; `lamport` ≥ 1 and ≤ 2^63−1;
 - `created_at` parseable RFC 3339, **not more than 24 h in the future** of
   server time. The past limit was removed (2026-12-24, sync S1) so existing
-  vaults and long-offline devices can upload old ops; clients apply the
-  stricter ±5 min rule where it matters, §6.11;
+  vaults and long-offline devices can upload old ops. Clients treat
+  `created_at` as advisory and never reject ops or heads for their date
+  (S2-B.1, 2026-12-24); the old "clients apply the stricter ±5 min rule"
+  sentence is withdrawn — a device whose clock is fast must not make every
+  other device reject its ops (§6.11). A batch containing ops dated more
+  than 24 h ahead is refused whole with `op_too_far_in_future` naming the
+  refused op hashes (S2-B.5, §7.8); the client keeps every op queued, sends
+  the healthy ops that do not depend on the refused ones, and reports them
+  as saved locally but not synced until the clock is corrected and the ops
+  are rebuilt.
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.
@@ -945,7 +992,22 @@ for abuse analysis.
 
 Closed set of codes: `invalid_request`, `unauthorized`, `forbidden`,
 `not_found`, `conflict`, `too_large`, `quota_exceeded`, `rate_limited`,
-`unavailable`. No field explains *why* authentication failed, no account
+`gone`, `unknown_cursor`, `op_too_far_in_future`, `unavailable`.
+`unknown_cursor` (400) means the
+`since` cursor names an op this relay does not have (e.g. after a restore
+from backup); clients retry once without a cursor and let the head checks
+report a rollback (S2, 2026-12-24). `op_too_far_in_future` (400, S2-B.5,
+2026-12-24) means the push batch contained ops dated more than 24 h ahead
+of server time; the whole batch is refused and the body carries an `ops`
+array naming the refused op hashes so the client can hold back exactly
+those ops and their dependents while syncing the healthy ones:
+
+```json
+{ "error": "op_too_far_in_future", "ops": ["<op hash hex>", ...] }
+```
+
+Op hashes are not secret (the relay stores them; they appear in cursors).
+No other code carries extra fields. No field explains *why* authentication failed, no account
 identifiers are echoed, no stack traces, no internal ids. `401` for both “bad
 token” and “unknown account”; `404` for both “no such vault” and “not yours”.
 

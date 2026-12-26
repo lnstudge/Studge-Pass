@@ -5,6 +5,10 @@
 //! { "error": "invalid_request" }
 //! ```
 //!
+//! The single exception (S2-B.5): `op_too_far_in_future` carries an `ops`
+//! array naming the refused op hashes, so the client can hold back exactly
+//! those ops and their dependents. Op hashes are not secret.
+//!
 //! No stack traces, no account identifiers, no internal ids. A `401` covers
 //! both "bad token" and "unknown account"; a `404` covers both "no such vault"
 //! and "not yours".
@@ -15,7 +19,7 @@ use axum::Json;
 use serde::Serialize;
 
 /// Every error the relay can answer with (SPEC §7.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     /// Malformed input: unknown field, wrong type, bad id, bad media type.
     InvalidRequest,
@@ -35,13 +39,22 @@ pub enum ApiError {
     RateLimited,
     /// The resource is gone (expired or consumed invite, SPEC §9.6).
     Gone,
+    /// The pull cursor (`since`) names an op this relay does not have, e.g.
+    /// after a restore from backup (S2 review fix A.4).
+    UnknownCursor,
+    /// One or more ops are dated more than 24 h in the future of server
+    /// time (S2-B.5). The whole batch is refused; the hashes of the refused
+    /// ops are named so the client can hold back exactly those ops and
+    /// their dependents while syncing the healthy ones. Op hashes are not
+    /// secret — the relay already stores them and they appear in cursors.
+    OpTooFarInFuture(Vec<String>),
     /// Something failed on our side. Details go to the log, never the client.
     Unavailable,
 }
 
 impl ApiError {
     /// The machine-readable code.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::Unauthorized => "unauthorized",
@@ -52,12 +65,14 @@ impl ApiError {
             Self::QuotaExceeded => "quota_exceeded",
             Self::RateLimited => "rate_limited",
             Self::Gone => "gone",
+            Self::UnknownCursor => "unknown_cursor",
+            Self::OpTooFarInFuture(_) => "op_too_far_in_future",
             Self::Unavailable => "unavailable",
         }
     }
 
     /// The HTTP status that goes with the code (SPEC §7.2, §7.7, §7.8).
-    pub fn status(self) -> StatusCode {
+    pub fn status(&self) -> StatusCode {
         match self {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
@@ -68,27 +83,40 @@ impl ApiError {
             Self::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Gone => StatusCode::GONE,
+            Self::UnknownCursor => StatusCode::BAD_REQUEST,
+            Self::OpTooFarInFuture(_) => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
     /// The response body.
-    pub fn body(self) -> ErrorBody {
-        ErrorBody { error: self.code() }
+    pub fn body(&self) -> ErrorBody {
+        let ops = match self {
+            Self::OpTooFarInFuture(hashes) => Some(hashes.clone()),
+            _ => None,
+        };
+        ErrorBody {
+            error: self.code(),
+            ops,
+        }
     }
 }
 
-/// The only error shape the relay answers with.
+/// The only error shape the relay answers with. `ops` appears only on
+/// `op_too_far_in_future` (S2-B.5) and names the refused op hashes.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ErrorBody {
     error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ops: Option<Vec<String>>,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let rate_limited = matches!(self, Self::RateLimited);
         let status = self.status();
         let mut response = (status, Json(self.body())).into_response();
-        if self == Self::RateLimited {
+        if rate_limited {
             // §7.7: Retry-After where meaningful. One minute is a safe floor
             // for every limited operation in v1.
             if let Ok(value) = "60".parse() {

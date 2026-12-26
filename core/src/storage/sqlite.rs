@@ -11,7 +11,10 @@ use crate::crypto::aead::Envelope;
 use crate::error::{CoreError, CoreResult};
 use crate::oplog::head::VaultHead;
 use crate::oplog::op::{OpHash, StoredOp};
-use crate::storage::{check_schema, LocalStore, META_SCHEMA_VERSION, SCHEMA_VERSION};
+use crate::storage::{
+    check_schema, LocalStore, META_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION,
+};
+use crate::sync::SyncStateRecord;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -39,6 +42,15 @@ CREATE TABLE IF NOT EXISTS bundles (
 CREATE TABLE IF NOT EXISTS vault_keys (
     vault_id BLOB PRIMARY KEY,
     envelope BLOB NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS sync_state (
+    vault_id BLOB PRIMARY KEY,
+    body     BLOB NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS accepted_ops (
+    vault_id BLOB NOT NULL,
+    hash     BLOB NOT NULL,
+    PRIMARY KEY (vault_id, hash)
 ) STRICT;
 ";
 
@@ -70,34 +82,75 @@ impl SqliteStore {
         connection
             .execute_batch("PRAGMA secure_delete = ON;")
             .map_err(|_| CoreError::StorageFailure)?;
-        connection
-            .execute_batch(SCHEMA)
-            .map_err(|_| CoreError::StorageFailure)?;
-        let store = Self { connection };
-        let existing: Option<Vec<u8>> = store
-            .connection
+        // Read the recorded schema version WITHOUT modifying the database
+        // first: a store written by a newer build must be refused untouched
+        // (no CREATE TABLE may run against it).
+        let has_meta: bool = connection
             .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![META_SCHEMA_VERSION],
-                |row| row.get(0),
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                [],
+                |row| row.get::<_, i64>(0),
             )
-            .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
-        match existing {
-            Some(raw) => {
-                if raw.len() != 4 {
-                    return Err(CoreError::UnsupportedSchemaVersion);
+            .map_err(|_| CoreError::StorageFailure)?
+            > 0;
+        let existing: Option<u32> = if has_meta {
+            let raw: Option<Vec<u8>> = connection
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![META_SCHEMA_VERSION],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| CoreError::StorageFailure)?;
+            match raw {
+                Some(bytes) => {
+                    if bytes.len() != 4 {
+                        return Err(CoreError::UnsupportedSchemaVersion);
+                    }
+                    let mut word = [0u8; 4];
+                    word.copy_from_slice(&bytes);
+                    Some(u32::from_be_bytes(word))
                 }
-                let mut bytes = [0u8; 4];
-                bytes.copy_from_slice(&raw);
-                check_schema(u32::from_be_bytes(bytes))?;
+                None => None,
             }
+        } else {
+            None
+        };
+        match existing {
+            // A fresh database: create the full current schema.
             None => {
-                let mut store = store;
+                connection
+                    .execute_batch(SCHEMA)
+                    .map_err(|_| CoreError::StorageFailure)?;
+                let mut store = Self { connection };
                 store.put_meta_raw(SCHEMA_VERSION.to_be_bytes().to_vec())?;
                 return Ok(store);
             }
+            // S2-C.1 migration: a v1 database gains the sync_state and
+            // accepted_ops tables and is stamped v2. All v1 data is kept.
+            Some(PREVIOUS_SCHEMA_VERSION) => {
+                connection
+                    .execute_batch(SCHEMA)
+                    .map_err(|_| CoreError::StorageFailure)?;
+                connection
+                    .execute(
+                        "UPDATE meta SET value = ?1 WHERE key = ?2",
+                        params![SCHEMA_VERSION.to_be_bytes().to_vec(), META_SCHEMA_VERSION],
+                    )
+                    .map_err(|_| CoreError::StorageFailure)?;
+            }
+            // The current version: SCHEMA is all IF NOT EXISTS, a no-op.
+            Some(version) if version == SCHEMA_VERSION => {
+                connection
+                    .execute_batch(SCHEMA)
+                    .map_err(|_| CoreError::StorageFailure)?;
+            }
+            // Anything else — older than the migration source or newer
+            // than this build — is refused clearly, without touching it.
+            Some(_) => return Err(CoreError::UnsupportedSchemaVersion),
         }
+        let store = Self { connection };
+        check_schema(store.schema_version()?)?;
         Ok(store)
     }
 
@@ -326,7 +379,7 @@ impl LocalStore for SqliteStore {
     }
 
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()> {
-        for table in ["ops", "heads", "vault_keys"] {
+        for table in ["ops", "heads", "vault_keys", "sync_state", "accepted_ops"] {
             self.connection
                 .execute(
                     &format!("DELETE FROM {table} WHERE vault_id = ?1"),
@@ -334,6 +387,193 @@ impl LocalStore for SqliteStore {
                 )
                 .map_err(|_| CoreError::StorageFailure)?;
         }
+        Ok(())
+    }
+
+    fn put_sync_state(&mut self, vault_id: &[u8; 16], record: &SyncStateRecord) -> CoreResult<()> {
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
+                params![vault_id.to_vec(), record.to_cbor()?],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
+
+    fn get_sync_state(&self, vault_id: &[u8; 16]) -> CoreResult<Option<SyncStateRecord>> {
+        let body: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT body FROM sync_state WHERE vault_id = ?1",
+                params![vault_id.to_vec()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| CoreError::StorageFailure)?;
+        match body {
+            Some(bytes) => Ok(Some(SyncStateRecord::from_cbor(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn mark_op_accepted(&mut self, vault_id: &[u8; 16], hash: &OpHash) -> CoreResult<()> {
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
+                params![vault_id.to_vec(), hash.to_vec()],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
+
+    fn list_accepted_ops(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<OpHash>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT hash FROM accepted_ops WHERE vault_id = ?1")
+            .map_err(|_| CoreError::StorageFailure)?;
+        let rows = statement
+            .query_map(params![vault_id.to_vec()], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|_| CoreError::StorageFailure)?;
+        let mut hashes = Vec::new();
+        for row in rows {
+            let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+            let hash: OpHash = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::StorageFailure)?;
+            hashes.push(hash);
+        }
+        Ok(hashes)
+    }
+
+    fn commit_sync_point(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+        newly_accepted: &[OpHash],
+    ) -> CoreResult<()> {
+        // One transaction: a crash between the writes leaves either all of
+        // them or none of them on disk (S2-C.1).
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        for op in ops {
+            let hash = op.hash()?;
+            let body = op.to_cbor()?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        vault_id.to_vec(),
+                        hash.to_vec(),
+                        op.op().lamport() as i64,
+                        body
+                    ],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(head) = head {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), head.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(record) = record {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), record.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        for hash in newly_accepted {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
+
+    fn replace_rebuilt_ops(
+        &mut self,
+        vault_id: &[u8; 16],
+        replaced: &[OpHash],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+    ) -> CoreResult<()> {
+        // S2 review 1.2: one transaction. A failure anywhere rolls back,
+        // so the old state (old ops, old marks, old head, old record)
+        // stays complete.
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        for hash in replaced {
+            transaction
+                .execute(
+                    "DELETE FROM ops WHERE vault_id = ?1 AND hash = ?2",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+            transaction
+                .execute(
+                    "DELETE FROM accepted_ops WHERE vault_id = ?1 AND hash = ?2",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        for op in ops {
+            let hash = op.hash()?;
+            let body = op.to_cbor()?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        vault_id.to_vec(),
+                        hash.to_vec(),
+                        op.op().lamport() as i64,
+                        body
+                    ],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(head) = head {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), head.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        if let Some(record) = record {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), record.to_cbor()?],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
         Ok(())
     }
 }
@@ -408,7 +648,7 @@ mod tests {
         let device = SigningKeyPair::from_seed([2u8; 32]);
         let vk = VaultKey::from_bytes([3u8; 32]);
         let mut store = SqliteStore::open_in_memory().expect("store");
-        assert_eq!(store.schema_version().expect("schema"), 1);
+        assert_eq!(store.schema_version().expect("schema"), SCHEMA_VERSION);
 
         let op = demo_op(&device, &vk);
         store.put_op(&op).expect("put");
@@ -486,19 +726,149 @@ mod tests {
             let store = SqliteStore::open(&path).expect("open");
             drop(store);
         }
-        // Rewrite the recorded version to v2.
+        // Rewrite the recorded version to one NEWER than this build: an
+        // older app must refuse a newer database clearly (no downgrade).
         {
             let connection = Connection::open(&path).expect("reopen");
             connection
                 .execute(
                     "UPDATE meta SET value = ?1 WHERE key = ?2",
-                    params![2u32.to_be_bytes().to_vec(), META_SCHEMA_VERSION],
+                    params![
+                        (SCHEMA_VERSION + 1).to_be_bytes().to_vec(),
+                        META_SCHEMA_VERSION
+                    ],
                 )
                 .expect("update");
         }
         let result = SqliteStore::open(&path);
         let _ = std::fs::remove_file(&path);
         assert!(matches!(result, Err(CoreError::UnsupportedSchemaVersion)));
+    }
+
+    #[test]
+    fn a_v1_database_is_migrated_and_keeps_its_data() {
+        // S2-C.1: build a v1-shaped database by hand (the v1 tables plus a
+        // v1 schema stamp), then open it with this build: the sync_state
+        // and accepted_ops tables appear, the stamp becomes v2, and the
+        // existing ops and heads are still there.
+        let path = temp_path("migrate");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let op = demo_op(&device, &vk);
+        let head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![op.hash().expect("hash")],
+            1,
+            1,
+            at("2026-11-05T10:05:00Z"),
+        )
+        .expect("head");
+        {
+            let connection = Connection::open(&path).expect("create");
+            connection
+                .execute_batch(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
+                     CREATE TABLE ops (vault_id BLOB NOT NULL, hash BLOB NOT NULL, lamport INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (vault_id, hash)) STRICT;
+                     CREATE TABLE heads (vault_id BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT;
+                     CREATE TABLE bundles (account_id BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT;
+                     CREATE TABLE vault_keys (vault_id BLOB PRIMARY KEY, envelope BLOB NOT NULL) STRICT;",
+                )
+                .expect("v1 schema");
+            connection
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                    params![META_SCHEMA_VERSION, 1u32.to_be_bytes().to_vec()],
+                )
+                .expect("stamp");
+            connection
+                .execute(
+                    "INSERT INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        VAULT.to_vec(),
+                        op.hash().expect("hash").to_vec(),
+                        1i64,
+                        op.to_cbor().expect("cbor")
+                    ],
+                )
+                .expect("op");
+            connection
+                .execute(
+                    "INSERT INTO heads (vault_id, body) VALUES (?1, ?2)",
+                    params![VAULT.to_vec(), head.to_cbor().expect("cbor")],
+                )
+                .expect("head");
+        }
+        {
+            let mut store = SqliteStore::open(&path).expect("migrated open");
+            assert_eq!(store.schema_version().expect("schema"), SCHEMA_VERSION);
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+            assert!(store.get_head(&VAULT).expect("head").is_some());
+            // The new tables exist and are usable.
+            assert!(store.get_sync_state(&VAULT).expect("sync").is_none());
+            store
+                .mark_op_accepted(&VAULT, &op.hash().expect("hash"))
+                .expect("mark");
+            assert_eq!(store.list_accepted_ops(&VAULT).expect("list").len(), 1);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_state_and_acceptance_survive_reopen() {
+        // S2-C.1/C.6: the record and the accepted-op set are on disk, not
+        // in memory — a reopen reads back exactly what was written.
+        let path = temp_path("syncstate");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let op = demo_op(&device, &vk);
+        let hash = op.hash().expect("hash");
+        let record = SyncStateRecord {
+            pending: vec![op.clone()],
+            clock_held: vec![],
+            last_pull_cursor: Some([9u8; 32]),
+            is_tofu: true,
+            pinned_head: None,
+            head_unpublished: true,
+        };
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store
+                .commit_sync_point(
+                    &VAULT,
+                    std::slice::from_ref(&op),
+                    None,
+                    Some(&record),
+                    &[hash],
+                )
+                .expect("commit");
+        }
+        {
+            let store = SqliteStore::open(&path).expect("reopen");
+            let loaded = store
+                .get_sync_state(&VAULT)
+                .expect("sync")
+                .expect("present");
+            assert_eq!(loaded.pending.len(), 1);
+            assert_eq!(loaded.last_pull_cursor, Some([9u8; 32]));
+            assert!(loaded.is_tofu);
+            assert!(loaded.head_unpublished);
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+            assert_eq!(
+                store.list_accepted_ops(&VAULT).expect("accepted"),
+                vec![hash]
+            );
+            // delete_vault removes the new records too.
+            let mut store = store;
+            store.delete_vault(&VAULT).expect("delete");
+            assert!(store.get_sync_state(&VAULT).expect("sync").is_none());
+            assert!(store
+                .list_accepted_ops(&VAULT)
+                .expect("accepted")
+                .is_empty());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
