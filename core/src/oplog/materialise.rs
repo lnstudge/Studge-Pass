@@ -182,6 +182,12 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             continue;
         }
         let plaintext = op.open_payload(vk, dag.vault_id())?;
+        // 1.6: a resolve op with an EMPTY payload is an explicit
+        // resolve-to-delete — the user chose "keep it deleted". Any other
+        // resolve payload must parse strictly as an item snapshot (below).
+        if op.kind() == OpKind::Resolve && plaintext.is_empty() {
+            continue;
+        }
         let item = Item::from_payload_bytes(*dag.vault_id(), item_id, &plaintext)?;
         if !hash_eq(&winner.hash, &stored.hash()?) {
             return Err(CoreError::OpVerificationFailed);
@@ -297,11 +303,16 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
                 None
             } else {
                 let plaintext = op.open_payload(vk, dag.vault_id())?;
-                Some(Item::from_payload_bytes(
-                    *dag.vault_id(),
-                    *item_id,
-                    &plaintext,
-                )?)
+                if op.kind() == OpKind::Resolve && plaintext.is_empty() {
+                    // 1.6: resolve-to-delete is a version with no item.
+                    None
+                } else {
+                    Some(Item::from_payload_bytes(
+                        *dag.vault_id(),
+                        *item_id,
+                        &plaintext,
+                    )?)
+                }
             };
             versions.push(ConflictVersion { op_hash: tip, item });
         }
@@ -1561,6 +1572,140 @@ mod tests {
                 .field("password")
                 .expect("pw"),
             pw_h.as_str()
+        );
+    }
+
+    /// 1.6: an edit-vs-delete conflict can end as DELETED: a resolve op with
+    /// an empty payload is an explicit resolve-to-delete ("keep it deleted").
+    #[test]
+    fn a_resolve_to_delete_ends_an_edit_against_delete_conflict_as_deleted() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_edit = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_edit),
+        );
+        let delete = fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
+        assert_eq!(
+            materialise(&fixture.dag, &fixture.vk)
+                .expect("m")
+                .conflicts()
+                .len(),
+            1
+        );
+
+        // The user chooses "keep it deleted": a resolve with an EMPTY payload.
+        fixture.op(4, vec![edit, delete], 3, false, OpKind::Resolve, b"");
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert!(
+            state.conflicts().is_empty(),
+            "the resolve ends the conflict"
+        );
+        assert!(state.item(&ITEM).is_none(), "the item stays deleted");
+    }
+
+    /// 1.6: the same edit-vs-delete conflict can end as EDITED: a resolve op
+    /// carrying the chosen snapshot.
+    #[test]
+    fn a_resolve_with_a_snapshot_ends_an_edit_against_delete_conflict_as_edited() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_edit = demo_password();
+        let pw_chosen = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_edit),
+        );
+        let delete = fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
+        assert_eq!(
+            materialise(&fixture.dag, &fixture.vk)
+                .expect("m")
+                .conflicts()
+                .len(),
+            1
+        );
+
+        fixture.op(
+            4,
+            vec![edit, delete],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes("Demo", &pw_chosen),
+        );
+
+        let state = materialise(&fixture.dag, &fixture.vk).expect("materialise");
+        assert!(state.conflicts().is_empty());
+        let item = state.item(&ITEM).expect("item kept");
+        assert_eq!(
+            item.field("password").expect("password"),
+            pw_chosen.as_str(),
+            "the chosen snapshot wins"
+        );
+    }
+
+    /// 1.6 strict parsing: a resolve payload that is neither empty nor a
+    /// valid item snapshot is a hard error, never a silent delete.
+    #[test]
+    fn a_resolve_payload_that_is_not_a_valid_item_is_a_hard_error() {
+        let mut fixture = Fixture::new();
+        let pw_parent = demo_password();
+        let pw_edit = demo_password();
+        let parent = fixture.op(
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes("Demo", &pw_parent),
+        );
+        let edit = fixture.op(
+            2,
+            vec![parent],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes("Demo", &pw_edit),
+        );
+        let delete = fixture.op(3, vec![parent], 2, true, OpKind::Delete, b"");
+        fixture.op(
+            4,
+            vec![edit, delete],
+            3,
+            false,
+            OpKind::Resolve,
+            b"\x00\x01\x02garbage",
+        );
+
+        assert!(
+            materialise(&fixture.dag, &fixture.vk).is_err(),
+            "a malformed resolve payload is a hard error"
         );
     }
 }

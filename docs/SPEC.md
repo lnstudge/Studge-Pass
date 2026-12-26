@@ -690,7 +690,13 @@ built on, and no later op supersedes those versions through it. A `resolve` op
 ends the conflict only for the versions in its own history; a competing version
 that arrives later is still shown, and two concurrent resolves conflict with
 each other. Clients MUST refuse a plain `update` or `delete` on a conflicted
-item with a clear error until the user resolves the conflict. Ops of other items
+item with a clear error until the user resolves the conflict.
+
+**Resolve-to-delete.** A `resolve` op carries the chosen snapshot as its
+payload. An EMPTY payload is an explicit resolve-to-delete: the user chose
+“keep it deleted” and the item stays deleted. Any other payload MUST parse
+strictly as an item snapshot; a resolve payload that is neither empty nor a
+valid snapshot is a hard error, never a silent delete. Ops of other items
 never affect this rule: a linear history that routes through another item's ops
 is not a conflict. The computation is purely structural, so every device reaches
 the same result whatever order the ops arrived in.
