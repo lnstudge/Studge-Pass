@@ -2528,7 +2528,11 @@ data class StatusView (
     var `unlocked`: kotlin.Boolean, 
     var `accountId`: kotlin.String?, 
     var `vaultId`: kotlin.String?, 
-    var `itemCount`: kotlin.UInt
+    var `itemCount`: kotlin.UInt, 
+    /**
+     * 1.7: ops that failed verification on load (kept on disk).
+     */
+    var `rejectedOps`: kotlin.UInt
 ) {
     
     companion object
@@ -2545,6 +2549,7 @@ public object FfiConverterTypeStatusView: FfiConverterRustBuffer<StatusView> {
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -2553,7 +2558,8 @@ public object FfiConverterTypeStatusView: FfiConverterRustBuffer<StatusView> {
             FfiConverterBoolean.allocationSize(value.`unlocked`) +
             FfiConverterOptionalString.allocationSize(value.`accountId`) +
             FfiConverterOptionalString.allocationSize(value.`vaultId`) +
-            FfiConverterUInt.allocationSize(value.`itemCount`)
+            FfiConverterUInt.allocationSize(value.`itemCount`) +
+            FfiConverterUInt.allocationSize(value.`rejectedOps`)
     )
 
     override fun write(value: StatusView, buf: ByteBuffer) {
@@ -2562,6 +2568,7 @@ public object FfiConverterTypeStatusView: FfiConverterRustBuffer<StatusView> {
             FfiConverterOptionalString.write(value.`accountId`, buf)
             FfiConverterOptionalString.write(value.`vaultId`, buf)
             FfiConverterUInt.write(value.`itemCount`, buf)
+            FfiConverterUInt.write(value.`rejectedOps`, buf)
     }
 }
 
@@ -2685,6 +2692,25 @@ sealed class FfiException: kotlin.Exception() {
             get() = ""
     }
     
+    /**
+     * 1.5: the item has unresolved conflicting versions; only an explicit
+     * resolve op may end the conflict, so plain edits are refused.
+     */
+    class ItemConflicted(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+    
+    /**
+     * 1.7: an op failed DAG verification — never stored, never silent.
+     */
+    class OpRejected(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+    
     class Internal(
         ) : FfiException() {
         override val message
@@ -2713,7 +2739,9 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             4 -> FfiException.WrongCredentials()
             5 -> FfiException.NoItem()
             6 -> FfiException.NoField()
-            7 -> FfiException.Internal()
+            7 -> FfiException.ItemConflicted()
+            8 -> FfiException.OpRejected()
+            9 -> FfiException.Internal()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -2741,6 +2769,14 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 4UL
             )
             is FfiException.NoField -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.ItemConflicted -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.OpRejected -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -2777,8 +2813,16 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 buf.putInt(6)
                 Unit
             }
-            is FfiException.Internal -> {
+            is FfiException.ItemConflicted -> {
                 buf.putInt(7)
+                Unit
+            }
+            is FfiException.OpRejected -> {
+                buf.putInt(8)
+                Unit
+            }
+            is FfiException.Internal -> {
+                buf.putInt(9)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
