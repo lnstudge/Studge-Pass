@@ -3556,4 +3556,176 @@ mod tests {
         assert_eq!(state.pending_len(), 0, "the queued copy was discarded");
         assert!(state.dag().has(&op1_hash));
     }
+
+    /// Founder item 6: editing beside a rejected op is safe. A rejected op
+    /// stays on disk and is counted at load; an edit built on the VERIFIED
+    /// heads only, then reopen, then sync, then a second device sync — the
+    /// head counter and the history stay valid on both devices and the
+    /// rejected op never reaches the relay or either DAG.
+    #[test]
+    fn editing_beside_a_rejected_op_stays_valid_through_reopen_and_sync() {
+        let fix = Fixture::new();
+        let engine = SyncEngine::new(fix.registry.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::SqliteStore::open(&dir.path().join("desk.db")).unwrap();
+        let mut backend = MemoryTransport::new();
+
+        // Tolerant load, like the client load paths (1.7): rejected ops are
+        // counted, valid ops load, acceptance marks are honoured.
+        fn load_tolerant(
+            store: &crate::storage::SqliteStore,
+            fix: &Fixture,
+            vault_id: [u8; 16],
+        ) -> (Dag, usize, std::collections::BTreeSet<OpHash>) {
+            let accepted: std::collections::BTreeSet<OpHash> = store
+                .list_accepted_ops(&vault_id)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let mut dag = Dag::new(vault_id);
+            let mut rejected = 0usize;
+            for op in store.list_ops(&vault_id).unwrap() {
+                let h = op.hash().unwrap();
+                let r = if accepted.contains(&h) {
+                    dag.add_accepted(op, &fix.registry)
+                } else {
+                    dag.add(op, &fix.registry)
+                };
+                if r.is_err() {
+                    rejected += 1;
+                }
+            }
+            (dag, rejected, accepted)
+        }
+
+        // op1: valid genesis from DEV1, synced and persisted (server has it).
+        let mut state = VaultSyncState::new(VAULT);
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let op1_hash = op1.hash().unwrap();
+        state.enqueue(op1.clone());
+        sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        let record = state.to_record();
+        let head1 = state.pinned_head().unwrap().clone();
+        store
+            .commit_sync_point(
+                &VAULT,
+                std::slice::from_ref(&op1),
+                Some(&head1),
+                Some(&record),
+                &[op1_hash],
+            )
+            .unwrap();
+
+        // A REJECTED op on disk: signed by a device the registry does not
+        // know. It fails verification on load and stays on disk.
+        let dev3_key = SigningKeyPair::from_seed([9u8; 32]);
+        let bad = fix.make_op(
+            2,
+            [9u8; 16],
+            &dev3_key,
+            vec![op1_hash],
+            2,
+            OpKind::Update,
+            b"bad",
+        );
+        let bad_hash = bad.hash().unwrap();
+        store.put_op(&bad).unwrap();
+
+        // Reopen #1: the bad op is rejected and counted; op1 loads.
+        let (dag, rejected, accepted) = load_tolerant(&store, &fix, VAULT);
+        assert_eq!(rejected, 1, "the bad op is counted, not silently dropped");
+        assert_eq!(dag.len(), 1, "only the valid op loads");
+        let record = store.get_sync_state(&VAULT).unwrap().unwrap_or_default();
+        let restored = VaultSyncState::from_record(record, dag, accepted);
+
+        // Edit beside the rejected op: parents are the VERIFIED heads only.
+        let op3 = fix.make_op(
+            3,
+            DEV1,
+            &fix.dev1_key,
+            restored.dag().heads().to_vec(),
+            restored.dag().lamport_max() + 1,
+            OpKind::Update,
+            b"v2",
+        );
+        let op3_hash = op3.hash().unwrap();
+        let mut edit_dag = Dag::new(VAULT);
+        edit_dag.add(op1.clone(), &fix.registry).unwrap();
+        edit_dag.add(op3.clone(), &fix.registry).unwrap();
+        store.put_op(&op3).unwrap();
+        let local_head = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            edit_dag.heads(),
+            edit_dag.len() as u64,
+            edit_dag.lamport_max(),
+            now(),
+        )
+        .unwrap();
+        store.put_head(&local_head).unwrap();
+
+        // Reopen #2: bad op still rejected; op1 + the edit load.
+        let (dag2, rejected2, accepted2) = load_tolerant(&store, &fix, VAULT);
+        assert_eq!(rejected2, 1, "the bad op is still counted after reopen");
+        assert_eq!(dag2.len(), 2, "the edit loads beside the rejected op");
+        assert!(!dag2.has(&bad_hash), "the rejected op never enters the DAG");
+        let record2 = store.get_sync_state(&VAULT).unwrap().unwrap_or_default();
+        let mut restored2 = VaultSyncState::from_record(record2, dag2, accepted2);
+
+        // Sync device 1: only the edit is pushed; the head names op1+op3.
+        let result = sync(
+            &engine,
+            VAULT,
+            &mut restored2,
+            &mut backend,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap();
+        assert_eq!(
+            result.pushed, 1,
+            "only the edit is pushed, never the bad op"
+        );
+        assert!(result.head_advanced);
+        assert_eq!(restored2.dag().len(), 2);
+        assert!(!restored2.dag().has(&bad_hash));
+
+        // Sync device 2: converges on exactly the valid history.
+        let engine_b = SyncEngine::new(fix.registry.clone());
+        let mut state_b = VaultSyncState::new(VAULT);
+        sync(
+            &engine_b,
+            VAULT,
+            &mut state_b,
+            &mut backend,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("second device syncs");
+        assert!(state_b.dag().has(&op1_hash));
+        assert!(state_b.dag().has(&op3_hash), "B got the edit");
+        assert!(
+            !state_b.dag().has(&bad_hash),
+            "B never sees the rejected op"
+        );
+        assert_eq!(
+            state_b.dag().len(),
+            2,
+            "head counter and history agree on B"
+        );
+        assert_eq!(
+            state_b.dag().heads(),
+            restored2.dag().heads(),
+            "both devices end with identical heads"
+        );
+    }
 }

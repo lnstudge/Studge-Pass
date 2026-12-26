@@ -3236,3 +3236,108 @@ mod sync17_tests {
         assert_eq!(before, after, "a refused op is never stored");
     }
 }
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod sync17c_tests {
+    use super::*;
+    use studge_core::crypto::keys::VaultKey;
+    use studge_core::crypto::signing::{
+        DeviceCertificate, DeviceRevocation, SigningKeyPair, Timestamp,
+    };
+    use studge_core::oplog::devices::DeviceRegistry;
+    use studge_core::oplog::op::{Op, OpHash, OpKind};
+    use studge_core::storage::{LocalStore, MemoryStore};
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_unix_seconds(secs).expect("ts")
+    }
+
+    /// Founder item 5: a removed device's already accepted ops are still
+    /// visible after a reopen; rejected ops are counted and stay on disk.
+    #[test]
+    fn accepted_ops_survive_device_removal_and_reopen() {
+        let identity = SigningKeyPair::from_seed([1u8; 32]);
+        let device_a = SigningKeyPair::from_seed([2u8; 32]);
+        let device_b = SigningKeyPair::from_seed([3u8; 32]); // unknown to the registry
+        let account = [0xA1u8; 16];
+        let vault = [0x22u8; 16];
+        let item = [0x33u8; 16];
+        let id_a = [0x0Au8; 16];
+        let id_b = [0x0Bu8; 16];
+        let vk = VaultKey::from_bytes([3u8; 32]);
+
+        let mut registry = DeviceRegistry::new(account, identity.public_bytes());
+        let cert =
+            DeviceCertificate::create(&identity, account, id_a, device_a.public_bytes(), ts(500))
+                .expect("cert");
+        registry.certify(&cert, &ts(600)).expect("certify");
+
+        let mk = |op_id: u8,
+                  parents: Vec<OpHash>,
+                  lamport: u64,
+                  signer: &SigningKeyPair,
+                  dev: [u8; 16]| {
+            let env = Op::seal_payload(&vk, &vault, &item, OpKind::Create, b"").expect("seal");
+            Op::new(
+                vault,
+                [op_id; 16],
+                parents,
+                lamport,
+                dev,
+                ts(1000),
+                OpKind::Create,
+                Some(item),
+                env,
+            )
+            .expect("op")
+            .sign(signer)
+            .expect("sign")
+        };
+        let genesis = mk(1, vec![], 1, &device_a, id_a);
+        let genesis_hash = genesis.hash().expect("hash");
+        let bad = mk(2, vec![genesis_hash], 2, &device_b, id_b);
+        let mut store = MemoryStore::new();
+        store.put_op(&genesis).expect("put");
+        store.put_op(&bad).expect("put");
+
+        // First load: bad op counted, valid op loads and is marked accepted.
+        let (dag, rejected) = load_dag(&mut store, vault, &registry).expect("load");
+        assert_eq!(rejected, 1, "the bad op is counted, not silently dropped");
+        assert_eq!(dag.len(), 1);
+        assert_eq!(
+            store.list_ops(&vault).expect("list").len(),
+            2,
+            "the bad op stays on disk"
+        );
+        assert_eq!(store.list_accepted_ops(&vault).expect("marks").len(), 1);
+
+        // The device is removed (revoked) — key_at now refuses its ops.
+        let mut removed = DeviceRegistry::new(account, identity.public_bytes());
+        removed.certify(&cert, &ts(600)).expect("certify");
+        let revocation =
+            DeviceRevocation::create(&identity, account, id_a, ts(500), "test removal")
+                .expect("rev");
+        removed.revoke(&revocation).expect("revoke");
+        let late = mk(3, vec![genesis_hash], 2, &device_a, id_a); // never accepted
+        store.put_op(&late).expect("put late");
+
+        // REOPEN after removal: the accepted op is still visible.
+        let (dag2, rejected2) = load_dag(&mut store, vault, &removed).expect("reopen");
+        assert_eq!(
+            dag2.len(),
+            1,
+            "the removed device's accepted op is still visible after reopen"
+        );
+        assert!(dag2.has(&genesis_hash));
+        assert_eq!(
+            rejected2, 2,
+            "the bad op and the never-accepted op stay refused"
+        );
+
+        // And once more, to prove stability across repeated reopens.
+        let (dag3, rejected3) = load_dag(&mut store, vault, &removed).expect("reopen2");
+        assert_eq!(dag3.len(), 1);
+        assert_eq!(rejected3, 2);
+    }
+}

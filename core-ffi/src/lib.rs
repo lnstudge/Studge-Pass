@@ -1753,5 +1753,19 @@ mod tests {
             rejected3, 2,
             "the bad op and the never-accepted late op are both refused"
         );
+
+        // Founder item 5: REOPEN after the device was removed — the accepted
+        // op is still visible, the unaccepted ones are still refused.
+        let (dag4, rejected4) = load_dag(&mut store, vault, &later).expect("load4 reopen");
+        assert_eq!(
+            dag4.len(),
+            1,
+            "after reopen post-removal the accepted op is still visible"
+        );
+        assert_eq!(rejected4, 2, "the refused ops stay refused after reopen");
+        assert!(
+            dag4.has(&genesis_hash),
+            "the removed device's accepted op survived the reopen"
+        );
     }
 }

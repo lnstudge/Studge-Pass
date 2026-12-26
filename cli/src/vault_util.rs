@@ -265,5 +265,19 @@ mod tests {
             "an accepted op is not re-judged after its device is revoked"
         );
         assert_eq!(rejected3, 2, "unaccepted ops are still refused");
+
+        // Founder item 5: REOPEN after the device was removed.
+        let (dag4, rejected4) =
+            load_dag_counted(&mut store, f.vault, &f.later).expect("load4 reopen");
+        assert_eq!(
+            dag4.len(),
+            1,
+            "after reopen post-removal the accepted op is still visible"
+        );
+        assert_eq!(rejected4, 2);
+        assert!(
+            dag4.has(&genesis_hash),
+            "the removed device's accepted op survived the reopen"
+        );
     }
 }
