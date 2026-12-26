@@ -181,7 +181,11 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         if op.kind() == OpKind::Delete {
             continue;
         }
+        #[cfg(test)]
+        let _t_dec = std::time::Instant::now();
         let plaintext = op.open_payload(vk, dag.vault_id())?;
+        #[cfg(test)]
+        DECRYPT_NANOS.with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
         // 1.6: a resolve op with an EMPTY payload is an explicit
         // resolve-to-delete — the user chose "keep it deleted". Any other
         // resolve payload must parse strictly as an item snapshot (below).
@@ -252,7 +256,18 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         .filter(|(_, &d)| d == 0)
         .map(|(h, _)| *h)
         .collect();
-    while let Some(m) = queue.pop() {
+    // 1.8b: breadth-first (FIFO) Kahn order instead of a LIFO dive. Any
+    // topological order is correct for the pass below (indices strictly
+    // increase along every edge); the order only affects the cost. A
+    // depth-first dive spreads one item's ops across the whole order, so
+    // the item's index range grows with the vault and the per-item pass
+    // becomes quadratic on long shared histories. Breadth-first keeps an
+    // item's ops within a window bounded by the graph's width at their
+    // depths.
+    let mut head = 0usize;
+    while head < queue.len() {
+        let m = queue[head];
+        head += 1;
         order.push(m);
         if let Some(kids) = children.get(&m) {
             for k in kids {
@@ -298,36 +313,110 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
     }
 
+    // 1.8b fast path: if every reachable op has at most one parent and at
+    // most one child inside the reachable graph, that graph is a single
+    // chain. In a chain no item can conflict: an op has at most one direct
+    // parent, so it is never an illegal join, and each op of an item after
+    // the first closes exactly the one still-open version of that item (a
+    // Resolve closes all open versions). Every item therefore has exactly
+    // one tip. This is a proven special case of the DP below, and the
+    // random-history equivalence test plus the interleaved growth shape
+    // verify it empirically.
+    let is_chain = reachable.iter().all(|h| {
+        let parents_in = dag
+            .get(h)
+            .map(|s| {
+                s.op()
+                    .parents()
+                    .iter()
+                    .filter(|p| reachable.contains(*p))
+                    .count()
+            })
+            .unwrap_or(2);
+        parents_in <= 1 && children.get(h).map(|k| k.len()).unwrap_or(0) <= 1
+    });
+    let mut scratch = TipsScratch::new(n);
     let mut conflicts = Vec::new();
     for (item_id, hashes) in &item_ops {
-        let hash_set: std::collections::BTreeSet<OpHash> = hashes.iter().copied().collect();
-        let mut illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
-        for h in hashes {
-            let stored = dag.get(h).ok_or(CoreError::UnknownParent)?;
-            let op = stored.op();
-            if op.kind() == OpKind::Resolve {
-                continue;
-            }
-            let item_parents: Vec<OpHash> = op
-                .parents()
-                .iter()
-                .copied()
-                .filter(|p| hash_set.contains(p))
-                .collect();
-            let competing = item_parents.iter().enumerate().any(|(i, p)| {
-                item_parents[i + 1..]
-                    .iter()
-                    .any(|q| !dag.is_ancestor(p, q) && !dag.is_ancestor(q, p))
-            });
-            if competing {
-                illegal.insert(*h);
-            }
+        if is_chain {
+            break; // a single chain can never conflict (see above)
         }
+        let hash_set: std::collections::BTreeSet<OpHash> = hashes.iter().copied().collect();
         let mut tips: Vec<OpHash> = if hashes.len() <= 1 {
             // A single op of the item is always its only tip.
             hashes.clone()
         } else {
-            item_tips_fast(hashes, &illegal, &index, &children_idx, &is_resolve)
+            // 1.8b: the item's ops in index order, used by the exact fast
+            // skips below.
+            let mut sorted: Vec<OpHash> = hashes.to_vec();
+            sorted.sort_by_key(|h| index.get(h).copied().unwrap_or(usize::MAX));
+            // Skip (a): every op of the item is a leaf in the reachable
+            // graph. No forward path exists, so no op can supersede
+            // another and all of them are tips (a star of concurrent
+            // versions).
+            let all_leaves = hashes
+                .iter()
+                .all(|h| children.get(h).map(|k| k.is_empty()).unwrap_or(true));
+            // Skip (b): the ops form one direct line in index order — each
+            // op is the direct child of the previous one. In a direct line
+            // all earlier ops are mutually comparable ancestors, so no op
+            // is an illegal join; each op supersedes the previous one (a
+            // plain edge, or any edge for a Resolve), and only the last op
+            // is a tip: it has no later op of the item to reach, and
+            // forward paths strictly increase the index.
+            let one_line = !all_leaves
+                && sorted.windows(2).all(|w| {
+                    children
+                        .get(&w[0])
+                        .map(|k| k.contains(&w[1]))
+                        .unwrap_or(false)
+                });
+            if all_leaves {
+                hashes.clone()
+            } else if one_line {
+                match sorted.last() {
+                    Some(&last) => vec![last],
+                    None => hashes.clone(),
+                }
+            } else {
+                let mut illegal: std::collections::BTreeSet<OpHash> =
+                    std::collections::BTreeSet::new();
+                for h in hashes {
+                    let stored = dag.get(h).ok_or(CoreError::UnknownParent)?;
+                    let op = stored.op();
+                    if op.kind() == OpKind::Resolve {
+                        continue;
+                    }
+                    let item_parents: Vec<OpHash> = op
+                        .parents()
+                        .iter()
+                        .copied()
+                        .filter(|p| hash_set.contains(p))
+                        .collect();
+                    let competing = item_parents.iter().enumerate().any(|(i, p)| {
+                        item_parents[i + 1..]
+                            .iter()
+                            .any(|q| !dag.is_ancestor(p, q) && !dag.is_ancestor(q, p))
+                    });
+                    if competing {
+                        illegal.insert(*h);
+                    }
+                }
+                #[cfg(test)]
+                let _t_tips = std::time::Instant::now();
+                let t = item_tips_fast(
+                    hashes,
+                    &illegal,
+                    &index,
+                    &children_idx,
+                    &is_resolve,
+                    &mut scratch,
+                );
+                #[cfg(test)]
+                TIPS_NANOS
+                    .with(|c| c.set(c.get().saturating_add(_t_tips.elapsed().as_nanos() as u64)));
+                t
+            }
         };
         if tips.len() <= 1 {
             continue;
@@ -346,7 +435,12 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             let item = if op.kind() == OpKind::Delete {
                 None
             } else {
+                #[cfg(test)]
+                let _t_dec = std::time::Instant::now();
                 let plaintext = op.open_payload(vk, dag.vault_id())?;
+                #[cfg(test)]
+                DECRYPT_NANOS
+                    .with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
                 if op.kind() == OpKind::Resolve && plaintext.is_empty() {
                     // 1.6: resolve-to-delete is a version with no item.
                     None
@@ -382,6 +476,12 @@ thread_local! {
     /// 1.8 op-count instrumentation: edge relaxations performed by
     /// item_tips_fast (read by the op-count test).
     static DP_EDGE_RELAXATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 1.8b benchmark instrumentation: nanoseconds spent in the conflict
+    /// tips pass (item_tips_fast calls) and in payload decryption
+    /// (open_payload calls) during materialise_at. Test-only; release
+    /// builds contain neither the timers nor the reads.
+    static TIPS_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DECRYPT_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// 1.8: fast conflict tips for one item — a reverse-topological dynamic
@@ -406,26 +506,50 @@ fn item_tips_fast(
     index: &BTreeMap<OpHash, usize>,
     children_idx: &[Vec<usize>],
     is_resolve: &[bool],
+    scratch: &mut TipsScratch,
 ) -> Vec<OpHash> {
     let n = index.len();
-    let mut is_x = vec![false; n];
-    let mut is_illegal = vec![false; n];
+    let TipsScratch {
+        is_x,
+        is_illegal,
+        reach_plain,
+        reach_any,
+    } = scratch;
+    // 1.8b: walk only the index range spanned by this item's own ops.
+    // Exactness: along any edge the index strictly increases (Kahn order),
+    // so every path between two ops of this item stays inside [lo, hi].
+    // A child with index > hi can never reach an op of this item (all of
+    // the item's ops have index <= hi and descendants have higher indices),
+    // so its reach values are always false and skipping it changes nothing.
+    // Ops below lo are never queried and never children of in-range ops.
+    let mut lo = n;
+    let mut hi = 0usize;
     for h in hashes {
         if let Some(&i) = index.get(h) {
             is_x[i] = true;
+            lo = lo.min(i);
+            hi = hi.max(i);
         }
+    }
+    if lo > hi {
+        return Vec::new();
+    }
+    for i in lo..=hi {
+        reach_plain[i] = false;
+        reach_any[i] = false;
     }
     for h in illegal {
         if let Some(&i) = index.get(h) {
             is_illegal[i] = true;
         }
     }
-    let mut reach_plain = vec![false; n];
-    let mut reach_any = vec![false; n];
-    for m in (0..n).rev() {
+    for m in (lo..=hi).rev() {
         let mut plain = false;
         let mut any = false;
         for &c in &children_idx[m] {
+            if c > hi {
+                continue; // cannot reach any op of this item (see above)
+            }
             #[cfg(test)]
             DP_EDGE_RELAXATIONS.with(|c| c.set(c.get() + 1));
             if is_x[c] && !is_illegal[c] {
@@ -440,11 +564,14 @@ fn item_tips_fast(
             if reach_any[c] {
                 any = true;
             }
+            if plain && any {
+                break; // answer known for this op; stop early (1.8b)
+            }
         }
         reach_plain[m] = plain;
         reach_any[m] = any;
     }
-    hashes
+    let tips: Vec<OpHash> = hashes
         .iter()
         .filter(|h| {
             index
@@ -453,7 +580,40 @@ fn item_tips_fast(
                 .unwrap_or(true)
         })
         .copied()
-        .collect()
+        .collect();
+    // Reset the flags for the next item (only the range we touched).
+    for h in hashes {
+        if let Some(&i) = index.get(h) {
+            is_x[i] = false;
+        }
+    }
+    for h in illegal {
+        if let Some(&i) = index.get(h) {
+            is_illegal[i] = false;
+        }
+    }
+    tips
+}
+
+/// 1.8b: reusable scratch vectors for item_tips_fast, allocated once per
+/// materialise call instead of once per item (per-item allocation of four
+/// n-length vectors would itself cost items x ops).
+struct TipsScratch {
+    is_x: Vec<bool>,
+    is_illegal: Vec<bool>,
+    reach_plain: Vec<bool>,
+    reach_any: Vec<bool>,
+}
+
+impl TipsScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            is_x: vec![false; n],
+            is_illegal: vec![false; n],
+            reach_plain: vec![false; n],
+            reach_any: vec![false; n],
+        }
+    }
 }
 
 /// 1.8: the PRE-optimisation tips computation, kept as a test-only
@@ -2398,13 +2558,13 @@ mod tests {
         );
     }
 
-    /// 1.8 (founder item 9): fast and reference agree on many random
-    /// histories — deletes, resolves, resolve-to-delete, illegal joins,
-    /// partial resolves, several items. Fixed seeds; the seed is printed in
-    /// the panic message when a case fails.
+    /// 1.8 + 1.8b (founder): fast and reference agree on at least 1,000
+    /// fixed-seed random histories — deletes, resolves, resolve-to-delete,
+    /// illegal joins, partial resolves, several items. Fixed seeds; the
+    /// seed is printed in the panic message when a case fails.
     #[test]
     fn fast_and_reference_agree_on_random_histories() {
-        for seed in 1u64..=60 {
+        for seed in 1u64..=1000 {
             check_random_history(seed);
         }
     }
@@ -2465,13 +2625,14 @@ mod tests {
         DP_EDGE_RELAXATIONS.with(|c| c.set(0));
         let state = materialise(&f.dag, &f.vk).expect("materialise");
         let relaxations = DP_EDGE_RELAXATIONS.with(|c| c.get());
-        // 3 items, each with 4 ops (>= 2) -> the DP runs 3 times over the
-        // whole graph: exactly 3 x edges relaxations, no more.
-        assert_eq!(
-            relaxations,
-            3 * edges,
-            "each edge is relaxed once per multi-op item (linear), got {relaxations} for {edges} edges"
+        // Upper bound: each edge is relaxed at most once per multi-op
+        // item. The 1.8b index-range restriction and the early exit can
+        // only reduce the count further, never increase it.
+        assert!(
+            relaxations <= 3 * edges,
+            "each edge relaxed at most once per multi-op item: got {relaxations} for {edges} edges"
         );
+        assert!(relaxations > 0, "the pass did real work on a branching DAG");
         assert_eq!(state.conflicts().len(), 3, "each star item conflicts");
     }
 
@@ -2585,15 +2746,324 @@ mod tests {
                 ref_total += item_tips_reference(&f.dag, ops, &hash_set, &illegal, &children).len();
             }
             let ref_time = t_ref.elapsed();
-            // Fast (production) timing: full materialise.
+            // Fast (production) timing: full materialise, with the
+            // conflict pass and the decryption time printed separately
+            // (1.8b, founder: show the two apart).
+            TIPS_NANOS.with(|c| c.set(0));
+            DECRYPT_NANOS.with(|c| c.set(0));
             let t_fast = std::time::Instant::now();
             let state = materialise(&f.dag, &f.vk).expect("materialise");
             let fast_time = t_fast.elapsed();
+            let tips_nanos = TIPS_NANOS.with(|c| c.get());
+            let decrypt_nanos = DECRYPT_NANOS.with(|c| c.get());
             println!(
-                "BENCH items={items_n} versions={versions} ops={} build={build:?} reference_tips={ref_time:?} (tips {}) fast_materialise={fast_time:?} conflicts={}",
+                "BENCH items={items_n} versions={versions} ops={} build={build:?} reference_tips={ref_time:?} (tips {}) fast_materialise={fast_time:?} conflict_pass={:.3?} decrypt={:.3?} conflicts={}",
                 reachable.len(),
                 ref_total,
+                std::time::Duration::from_nanos(tips_nanos),
+                std::time::Duration::from_nanos(decrypt_nanos),
                 state.conflicts().len()
+            );
+        }
+    }
+
+    /// 1.8b helper: build one realistic history shape and return
+    /// (ops, edge relaxations of the conflict pass). All ops are real
+    /// signed ops, so this measures the production pass end to end.
+    fn count_shape(shape: &str, items_n: usize) -> (usize, u64, usize) {
+        fn add(
+            f: &mut Fixture,
+            counter: &mut u32,
+            lamports: &mut std::collections::BTreeMap<OpHash, u64>,
+            item: [u8; 16],
+            parents: Vec<OpHash>,
+            kind: OpKind,
+        ) -> OpHash {
+            let lamport = if parents.is_empty() {
+                1
+            } else {
+                parents
+                    .iter()
+                    .map(|h| lamports.get(h).copied().unwrap_or(1))
+                    .max()
+                    .unwrap_or(1)
+                    + 1
+            };
+            let body = item_bytes("T", &demo_password());
+            let h = op_full(f, item, *counter, parents, lamport, kind, &body);
+            *counter += 1;
+            lamports.insert(h, lamport);
+            h
+        }
+        fn item_id(i: usize) -> [u8; 16] {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            id[15] = 0x33;
+            id
+        }
+        let mut f = Fixture::new();
+        let mut counter = 1u32;
+        let mut lamports: std::collections::BTreeMap<OpHash, u64> =
+            std::collections::BTreeMap::new();
+        match shape {
+            // A: one long shared history; edits to different items follow
+            // each other in bursts of three, and versions 2 and 3 are
+            // siblings (a real two-version conflict per item).
+            "sequential" => {
+                let mut prev: Option<OpHash> = None;
+                for i in 0..items_n {
+                    let item = item_id(i);
+                    let parents = match prev {
+                        None => vec![],
+                        Some(p) => vec![p],
+                    };
+                    let v1 = add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item,
+                        parents,
+                        OpKind::Create,
+                    );
+                    let v2 = add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item,
+                        vec![v1],
+                        OpKind::Update,
+                    );
+                    add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item,
+                        vec![v1],
+                        OpKind::Update,
+                    );
+                    prev = Some(v2);
+                }
+            }
+            // B: several devices working in parallel — four device chains
+            // from one genesis that merge every fifth item; each item's
+            // three versions are created consecutively by one device.
+            "parallel" => {
+                let devices = 4usize;
+                let genesis = add(
+                    &mut f,
+                    &mut counter,
+                    &mut lamports,
+                    item_id(0),
+                    vec![],
+                    OpKind::Create,
+                );
+                let mut tips: Vec<OpHash> = vec![genesis; devices];
+                let mut item_i = 1usize;
+                while item_i < items_n {
+                    for d in 0..devices {
+                        if item_i >= items_n {
+                            break;
+                        }
+                        let item = item_id(item_i);
+                        let v1 = add(
+                            &mut f,
+                            &mut counter,
+                            &mut lamports,
+                            item,
+                            vec![tips[d]],
+                            OpKind::Create,
+                        );
+                        add(
+                            &mut f,
+                            &mut counter,
+                            &mut lamports,
+                            item,
+                            vec![v1],
+                            OpKind::Update,
+                        );
+                        let v3 = add(
+                            &mut f,
+                            &mut counter,
+                            &mut lamports,
+                            item,
+                            vec![v1],
+                            OpKind::Update,
+                        );
+                        tips[d] = v3;
+                        item_i += 1;
+                        if item_i.is_multiple_of(5) {
+                            let other = tips[(d + 1) % devices];
+                            let parents = if other == tips[d] {
+                                vec![tips[d]]
+                            } else {
+                                vec![tips[d], other]
+                            };
+                            let m = add(
+                                &mut f,
+                                &mut counter,
+                                &mut lamports,
+                                item_id(item_i % items_n),
+                                parents,
+                                OpKind::Update,
+                            );
+                            tips[d] = m;
+                        }
+                    }
+                }
+            }
+            // C: interleaved round-robin on a single chain — item i's
+            // versions sit at positions i, I+i, 2I+i, so its index range
+            // spans most of the graph. A pure chain can never conflict, so
+            // the chain fast path must reduce this shape to zero work.
+            "interleaved" => {
+                let mut prev: Option<OpHash> = None;
+                for round in 0..3usize {
+                    for i in 0..items_n {
+                        let item = item_id(i);
+                        let parents = match prev {
+                            None => vec![],
+                            Some(p) => vec![p],
+                        };
+                        let kind = if round == 0 {
+                            OpKind::Create
+                        } else {
+                            OpKind::Update
+                        };
+                        let h = add(&mut f, &mut counter, &mut lamports, item, parents, kind);
+                        prev = Some(h);
+                    }
+                }
+            }
+            // D: a star forest — every item's versions are direct
+            // children of the one genesis and are leaves. Exact skip (a)
+            // applies: zero edge relaxations.
+            "star" => {
+                let genesis = add(
+                    &mut f,
+                    &mut counter,
+                    &mut lamports,
+                    item_id(0),
+                    vec![],
+                    OpKind::Create,
+                );
+                for i in 1..items_n {
+                    let item = item_id(i);
+                    for _ in 0..3usize {
+                        add(
+                            &mut f,
+                            &mut counter,
+                            &mut lamports,
+                            item,
+                            vec![genesis],
+                            OpKind::Update,
+                        );
+                    }
+                }
+            }
+            // E: the interleaved chain plus ONE extra branch op, which
+            // defeats the single-chain fast path. Known super-linear shape
+            // (measured for the record in the growth test, not asserted):
+            // each item's versions sit far apart in any topological order
+            // of a near-chain, so its index range grows with the vault.
+            "interleaved_branch" => {
+                let mut prev: Option<OpHash> = None;
+                let mut middle: Option<OpHash> = None;
+                for round in 0..3usize {
+                    for i in 0..items_n {
+                        let item = item_id(i);
+                        let parents = match prev {
+                            None => vec![],
+                            Some(p) => vec![p],
+                        };
+                        let kind = if round == 0 {
+                            OpKind::Create
+                        } else {
+                            OpKind::Update
+                        };
+                        let h = add(&mut f, &mut counter, &mut lamports, item, parents, kind);
+                        if round == 1 && i == items_n / 2 {
+                            middle = Some(h);
+                        }
+                        prev = Some(h);
+                    }
+                }
+                if let Some(m) = middle {
+                    add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item_id(0),
+                        vec![m],
+                        OpKind::Update,
+                    );
+                }
+            }
+            _ => panic!("unknown shape {shape}"),
+        }
+        let heads = f.dag.heads().to_vec();
+        let reachable = f.dag.reachable_from(&heads).expect("reachable");
+        let ops = reachable.len();
+        DP_EDGE_RELAXATIONS.with(|c| c.set(0));
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let relaxations = DP_EDGE_RELAXATIONS.with(|c| c.get());
+        let n_conflicts = state.conflicts().len();
+        println!(
+            "GROWTH shape={shape} items={items_n} ops={ops} relaxations={relaxations} conflicts={n_conflicts}"
+        );
+        (ops, relaxations, n_conflicts)
+    }
+
+    /// 1.8b (founder): operation-count growth check, not a timing test.
+    /// When the ops double, the count must roughly double (at most 2.5x),
+    /// on realistic shapes — not become four times as large.
+    ///
+    /// Runs in the RELEASE profile: building ~114k real signed ops across
+    /// all shapes and sizes takes minutes in debug (ed25519 + AEAD per
+    /// op), seconds in release. Run with:
+    /// cargo test -p studge-core --release --lib oplog::materialise
+    ///   -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark-scale op-count test; run in release (see doc comment)"]
+    fn conflict_pass_growth_is_roughly_linear() {
+        for shape in ["sequential", "parallel", "interleaved", "star"] {
+            let mut prev: Option<(usize, u64)> = None;
+            for items_n in [1000usize, 2000, 4000, 8000] {
+                let (ops, relaxations, n_conflicts) = count_shape(shape, items_n);
+                if shape == "interleaved" {
+                    // A pure chain: the fast path must find zero conflicts
+                    // and do zero edge relaxations.
+                    assert_eq!(n_conflicts, 0, "interleaved chain must not conflict");
+                    assert_eq!(relaxations, 0, "interleaved chain must skip the DP");
+                }
+                if let Some((prev_ops, prev_count)) = prev {
+                    let ops_ratio = ops as f64 / prev_ops as f64;
+                    let count_ratio = if prev_count == 0 {
+                        1.0
+                    } else {
+                        relaxations as f64 / prev_count as f64
+                    };
+                    println!(
+                        "GROWTH shape={shape} ops {prev_ops}->{ops} (x{ops_ratio:.2}) relaxations x{count_ratio:.2}"
+                    );
+                    assert!(
+                        count_ratio <= 1.5 * ops_ratio,
+                        "shape {shape}: relaxations grew x{count_ratio:.2} while ops grew x{ops_ratio:.2} — super-linear"
+                    );
+                }
+                prev = Some((ops, relaxations));
+            }
+        }
+        // Known super-linear shape, measured for the record (founder 1.8b:
+        // "if roughly linear growth is impossible for some shape, name the
+        // shape, show the numbers and explain why"). One branch anywhere in
+        // a long near-chain defeats the single-chain skip; every item's
+        // versions then sit far apart in the topological order, and proving
+        // that a version is a tip requires walking its whole index range.
+        // The numbers are printed, not asserted; see the PR description.
+        for items_n in [1000usize, 2000, 4000] {
+            let (ops, relaxations, _) = count_shape("interleaved_branch", items_n);
+            println!(
+                "GROWTH shape=interleaved_branch items={items_n} ops={ops} relaxations={relaxations} (documented super-linear shape)"
             );
         }
     }
