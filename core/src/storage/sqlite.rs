@@ -165,6 +165,35 @@ impl SqliteStore {
     }
 }
 
+/// 1.9 (founder): fault injection for the sync-point transactions.
+/// Test-only — release builds contain neither this counter nor the
+/// `fault_write_point()` calls, so the hook does not exist in release.
+#[cfg(test)]
+thread_local! {
+    /// Countdown of writes before the next one fails; usize::MAX disables
+    /// the hook. Set to k to make write k+1 fail (0-based countdown).
+    static FAIL_WRITE_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// 1.9 fault injection (test-only): called immediately before every write
+/// inside commit_sync_point and replace_rebuilt_ops. When the countdown
+/// reaches zero the call fails, so the surrounding transaction rolls back
+/// and the on-disk state stays completely old.
+#[cfg(test)]
+fn fault_write_point() -> CoreResult<()> {
+    FAIL_WRITE_IN.with(|c| {
+        let v = c.get();
+        if v == usize::MAX {
+            return Ok(());
+        }
+        if v == 0 {
+            return Err(CoreError::StorageFailure);
+        }
+        c.set(v - 1);
+        Ok(())
+    })
+}
+
 impl LocalStore for SqliteStore {
     fn schema_version(&self) -> CoreResult<u32> {
         let raw: Vec<u8> = self
@@ -463,6 +492,8 @@ impl LocalStore for SqliteStore {
         for op in ops {
             let hash = op.hash()?;
             let body = op.to_cbor()?;
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
@@ -476,6 +507,8 @@ impl LocalStore for SqliteStore {
                 .map_err(|_| CoreError::StorageFailure)?;
         }
         if let Some(head) = head {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
@@ -484,6 +517,8 @@ impl LocalStore for SqliteStore {
                 .map_err(|_| CoreError::StorageFailure)?;
         }
         if let Some(record) = record {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
@@ -492,6 +527,8 @@ impl LocalStore for SqliteStore {
                 .map_err(|_| CoreError::StorageFailure)?;
         }
         for hash in newly_accepted {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
@@ -521,12 +558,16 @@ impl LocalStore for SqliteStore {
             .transaction()
             .map_err(|_| CoreError::StorageFailure)?;
         for hash in replaced {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "DELETE FROM ops WHERE vault_id = ?1 AND hash = ?2",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
                 .map_err(|_| CoreError::StorageFailure)?;
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "DELETE FROM accepted_ops WHERE vault_id = ?1 AND hash = ?2",
@@ -537,6 +578,8 @@ impl LocalStore for SqliteStore {
         for op in ops {
             let hash = op.hash()?;
             let body = op.to_cbor()?;
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
@@ -548,6 +591,8 @@ impl LocalStore for SqliteStore {
                     ],
                 )
                 .map_err(|_| CoreError::StorageFailure)?;
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
@@ -556,6 +601,8 @@ impl LocalStore for SqliteStore {
                 .map_err(|_| CoreError::StorageFailure)?;
         }
         if let Some(head) = head {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
@@ -564,6 +611,8 @@ impl LocalStore for SqliteStore {
                 .map_err(|_| CoreError::StorageFailure)?;
         }
         if let Some(record) = record {
+            #[cfg(test)]
+            fault_write_point()?;
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
@@ -882,5 +931,235 @@ mod tests {
         assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
         store.delete_vault(&VAULT).expect("delete");
         assert_eq!(store.count_ops(&VAULT).expect("count"), 0);
+    }
+
+    /// 1.9 (founder): fault injection at every write of the two sync-point
+    /// transactions. After each induced failure the database is reopened
+    /// and must be completely old; with the hook disabled the same call
+    /// must leave it completely new. The hook is cfg(test)-only and does
+    /// not exist in release builds.
+    #[test]
+    fn fault_injection_at_every_write_leaves_state_completely_old_or_new() {
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let old_op = demo_op(&device, &vk);
+        let old_hash = old_op.hash().expect("hash");
+        let old_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![old_hash],
+            1,
+            1,
+            at("2026-11-05T10:05:00Z"),
+        )
+        .expect("head");
+        // A second, distinct op (different op id, child of the first).
+        let new_op = {
+            let mut item =
+                Item::new(ITEM, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
+            item.set_field("title", "Demo Two", &at("2026-11-05T09:00:00Z"))
+                .expect("title");
+            let payload = item.to_payload_bytes().expect("payload");
+            let sealed =
+                Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, &payload).expect("seal");
+            Op::new(
+                VAULT,
+                [2u8; 16],
+                vec![old_hash],
+                2,
+                DEVICE,
+                at("2026-11-05T10:10:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                sealed,
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        let new_hash = new_op.hash().expect("hash");
+        let new_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![new_hash],
+            2,
+            2,
+            at("2026-11-05T10:15:00Z"),
+        )
+        .expect("head");
+        let record = SyncStateRecord {
+            pending: vec![new_op.clone()],
+            clock_held: vec![],
+            last_pull_cursor: Some([9u8; 32]),
+            is_tofu: false,
+            pinned_head: None,
+            head_unpublished: true,
+        };
+        let old_head_hash = old_head.hash().expect("hash");
+        let new_head_hash = new_head.hash().expect("hash");
+
+        let establish_old = |path: &std::path::Path| {
+            let mut store = SqliteStore::open(path).expect("open");
+            store.put_op(&old_op).expect("put old");
+            store.put_head(&old_head).expect("put old head");
+            store.mark_op_accepted(&VAULT, &old_hash).expect("mark old");
+        };
+        let assert_old = |store: &SqliteStore| {
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 1, "old ops kept");
+            assert!(
+                store.get_op(&VAULT, &old_hash).expect("get").is_some(),
+                "old op present"
+            );
+            assert!(
+                store.get_op(&VAULT, &new_hash).expect("get").is_none(),
+                "new op absent"
+            );
+            assert_eq!(
+                store
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                old_head_hash,
+                "old head kept"
+            );
+            assert!(
+                store.get_sync_state(&VAULT).expect("sync").is_none(),
+                "no sync record"
+            );
+            assert_eq!(
+                store.list_accepted_ops(&VAULT).expect("accepted"),
+                vec![old_hash],
+                "old marks kept"
+            );
+        };
+
+        // Phase 1: commit_sync_point — writes = 1 op + 1 head + 1 record +
+        // 1 acceptance mark = 4.
+        let path_a = temp_path("faultA");
+        establish_old(&path_a);
+        for fail_at in 1..=4usize {
+            let mut store = SqliteStore::open(&path_a).expect("open");
+            FAIL_WRITE_IN.with(|c| c.set(fail_at - 1));
+            let r = store.commit_sync_point(
+                &VAULT,
+                std::slice::from_ref(&new_op),
+                Some(&new_head),
+                Some(&record),
+                &[new_hash],
+            );
+            FAIL_WRITE_IN.with(|c| c.set(usize::MAX));
+            assert!(r.is_err(), "commit_sync_point write {fail_at} must fail");
+            drop(store);
+            let store = SqliteStore::open(&path_a).expect("reopen");
+            assert_old(&store);
+        }
+        {
+            let mut store = SqliteStore::open(&path_a).expect("open");
+            store
+                .commit_sync_point(
+                    &VAULT,
+                    std::slice::from_ref(&new_op),
+                    Some(&new_head),
+                    Some(&record),
+                    &[new_hash],
+                )
+                .expect("commit with hook disabled");
+        }
+        {
+            let store = SqliteStore::open(&path_a).expect("reopen");
+            assert_eq!(
+                store.count_ops(&VAULT).expect("count"),
+                2,
+                "both ops present"
+            );
+            assert!(store.get_op(&VAULT, &new_hash).expect("get").is_some());
+            assert_eq!(
+                store
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                new_head_hash,
+                "new head published"
+            );
+            assert!(
+                store.get_sync_state(&VAULT).expect("sync").is_some(),
+                "sync record written"
+            );
+            let mut accepted = store.list_accepted_ops(&VAULT).expect("accepted");
+            accepted.sort();
+            let mut expected = vec![old_hash, new_hash];
+            expected.sort();
+            assert_eq!(accepted, expected, "both marks present");
+        }
+        let _ = std::fs::remove_file(&path_a);
+
+        // Phase 2: replace_rebuilt_ops — writes = 2 deletes (op + mark) +
+        // 2 inserts (op + mark) + 1 head + 1 record = 6.
+        let path_b = temp_path("faultB");
+        establish_old(&path_b);
+        for fail_at in 1..=6usize {
+            let mut store = SqliteStore::open(&path_b).expect("open");
+            FAIL_WRITE_IN.with(|c| c.set(fail_at - 1));
+            let r = store.replace_rebuilt_ops(
+                &VAULT,
+                &[old_hash],
+                std::slice::from_ref(&new_op),
+                Some(&new_head),
+                Some(&record),
+            );
+            FAIL_WRITE_IN.with(|c| c.set(usize::MAX));
+            assert!(r.is_err(), "replace_rebuilt_ops write {fail_at} must fail");
+            drop(store);
+            let store = SqliteStore::open(&path_b).expect("reopen");
+            assert_old(&store);
+        }
+        {
+            let mut store = SqliteStore::open(&path_b).expect("open");
+            store
+                .replace_rebuilt_ops(
+                    &VAULT,
+                    &[old_hash],
+                    std::slice::from_ref(&new_op),
+                    Some(&new_head),
+                    Some(&record),
+                )
+                .expect("replace with hook disabled");
+        }
+        {
+            let store = SqliteStore::open(&path_b).expect("reopen");
+            assert_eq!(
+                store.count_ops(&VAULT).expect("count"),
+                1,
+                "only the new op"
+            );
+            assert!(
+                store.get_op(&VAULT, &old_hash).expect("get").is_none(),
+                "old op removed"
+            );
+            assert!(store.get_op(&VAULT, &new_hash).expect("get").is_some());
+            assert_eq!(
+                store
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                new_head_hash,
+                "new head published"
+            );
+            assert!(store.get_sync_state(&VAULT).expect("sync").is_some());
+            assert_eq!(
+                store.list_accepted_ops(&VAULT).expect("accepted"),
+                vec![new_hash],
+                "old mark removed, new mark present"
+            );
+        }
+        let _ = std::fs::remove_file(&path_b);
     }
 }
