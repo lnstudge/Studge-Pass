@@ -226,6 +226,78 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
     }
 
+    // 1.8: index structures for the fast conflict pass. Kahn's algorithm
+    // gives a topological order in which parents ALWAYS come before
+    // children — guaranteed structurally by the parent->children edges, not
+    // by trusting any clock. (dag.add additionally enforces
+    // lamport = max(parent lamport) + 1, so lamport order would also be
+    // topological; the fast path deliberately does not rely on that
+    // invariant.) Each op's index is its position in this order, so
+    // iterating indices in reverse handles children before parents.
+    let n = reachable.len();
+    let mut indegree: BTreeMap<OpHash, usize> = BTreeMap::new();
+    for hash in &reachable {
+        let stored = dag.get(hash).ok_or(CoreError::UnknownParent)?;
+        let d = stored
+            .op()
+            .parents()
+            .iter()
+            .filter(|p| reachable.contains(*p))
+            .count();
+        indegree.insert(*hash, d);
+    }
+    let mut order: Vec<OpHash> = Vec::with_capacity(n);
+    let mut queue: Vec<OpHash> = indegree
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(h, _)| *h)
+        .collect();
+    while let Some(m) = queue.pop() {
+        order.push(m);
+        if let Some(kids) = children.get(&m) {
+            for k in kids {
+                if let Some(d) = indegree.get_mut(k) {
+                    *d -= 1;
+                    if *d == 0 {
+                        queue.push(*k);
+                    }
+                }
+            }
+        }
+    }
+    if order.len() != n {
+        // Defensive fallback (a cycle is impossible: dag.add rejects any op
+        // whose lamport is not max(parent)+1): append the rest by lamport.
+        let mut rest: Vec<OpHash> = reachable
+            .iter()
+            .copied()
+            .filter(|h| !order.contains(h))
+            .collect();
+        rest.sort_by_key(|h| dag.get(h).map(|s| s.op().lamport()).unwrap_or(0));
+        order.extend(rest);
+    }
+    let mut index: BTreeMap<OpHash, usize> = BTreeMap::new();
+    for (i, h) in order.iter().enumerate() {
+        index.insert(*h, i);
+    }
+    let mut children_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (h, kids) in &children {
+        let i = index[h];
+        for k in kids {
+            children_idx[i].push(index[k]);
+        }
+    }
+    let mut is_resolve: Vec<bool> = vec![false; n];
+    for (h, i) in &index {
+        if dag
+            .get(h)
+            .map(|s| s.op().kind() == OpKind::Resolve)
+            .unwrap_or(false)
+        {
+            is_resolve[*i] = true;
+        }
+    }
+
     let mut conflicts = Vec::new();
     for (item_id, hashes) in &item_ops {
         let hash_set: std::collections::BTreeSet<OpHash> = hashes.iter().copied().collect();
@@ -251,55 +323,12 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
                 illegal.insert(*h);
             }
         }
-        let mut tips: Vec<OpHash> = Vec::new();
-        for h in hashes {
-            // Depth-first walk over full-DAG children. An illegal join never
-            // supersedes anything itself, and a plain (non-resolve) op only
-            // supersedes through paths that do not pass an illegal join. A
-            // Resolve supersedes every version in its own history, EVEN when
-            // the path passes through an illegal join (check 4a: a conflict
-            // must never become impossible to resolve). Illegal-join ops are
-            // themselves tip candidates (check 4b: the edit inside an illegal
-            // join stays available as a version). The visited set keys on
-            // (op, blocked) so a node reachable by both a blocked and an
-            // unblocked path is still counted via the unblocked one.
-            let mut superseded = false;
-            let mut visited: std::collections::BTreeSet<(OpHash, bool)> =
-                std::collections::BTreeSet::new();
-            visited.insert((*h, false));
-            let mut stack = vec![(*h, false)];
-            while let Some((cur, blocked)) = stack.pop() {
-                if superseded {
-                    break;
-                }
-                let Some(kids) = children.get(&cur) else {
-                    continue;
-                };
-                for kid in kids {
-                    if hash_set.contains(kid) {
-                        let is_resolve = dag
-                            .get(kid)
-                            .map(|s| s.op().kind() == OpKind::Resolve)
-                            .unwrap_or(false);
-                        if is_resolve || (!blocked && !illegal.contains(kid)) {
-                            superseded = true; // kid != h: (h, false) is visited
-                            break;
-                        }
-                        let nb = blocked || illegal.contains(kid);
-                        if visited.insert((*kid, nb)) {
-                            stack.push((*kid, nb));
-                        }
-                        continue;
-                    }
-                    if visited.insert((*kid, blocked)) {
-                        stack.push((*kid, blocked));
-                    }
-                }
-            }
-            if !superseded {
-                tips.push(*h);
-            }
-        }
+        let mut tips: Vec<OpHash> = if hashes.len() <= 1 {
+            // A single op of the item is always its only tip.
+            hashes.clone()
+        } else {
+            item_tips_fast(hashes, &illegal, &index, &children_idx, &is_resolve)
+        };
         if tips.len() <= 1 {
             continue;
         }
@@ -346,6 +375,146 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         lamport_max,
         conflicts,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 1.8 op-count instrumentation: edge relaxations performed by
+    /// item_tips_fast (read by the op-count test).
+    static DP_EDGE_RELAXATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 1.8: fast conflict tips for one item — a reverse-topological dynamic
+/// program over the whole reachable graph (an op's index is its position in
+/// Kahn order, so iterating indices in reverse handles children before
+/// parents; see the note at the call site for why no clock is trusted).
+///
+/// - `reach_plain[m]`: some child path reaches a non-illegal op of THIS item
+///   without passing through an illegal join of this item.
+/// - `reach_any[m]`: some child path reaches a Resolve of THIS item, with
+///   any intermediates — this is what lets a Resolve supersede its whole
+///   history even through an illegal join (founder check 4a), while a plain
+///   non-resolve op never does.
+///
+/// An op of the item is a tip iff neither holds. Illegal-join ops are
+/// themselves tip candidates, so the edit inside an illegal join stays
+/// visible as a version (founder check 4b). Cost: O(ops + edges) per item
+/// with plain vector indexing — no hashing in the inner loop.
+fn item_tips_fast(
+    hashes: &[OpHash],
+    illegal: &std::collections::BTreeSet<OpHash>,
+    index: &BTreeMap<OpHash, usize>,
+    children_idx: &[Vec<usize>],
+    is_resolve: &[bool],
+) -> Vec<OpHash> {
+    let n = index.len();
+    let mut is_x = vec![false; n];
+    let mut is_illegal = vec![false; n];
+    for h in hashes {
+        if let Some(&i) = index.get(h) {
+            is_x[i] = true;
+        }
+    }
+    for h in illegal {
+        if let Some(&i) = index.get(h) {
+            is_illegal[i] = true;
+        }
+    }
+    let mut reach_plain = vec![false; n];
+    let mut reach_any = vec![false; n];
+    for m in (0..n).rev() {
+        let mut plain = false;
+        let mut any = false;
+        for &c in &children_idx[m] {
+            #[cfg(test)]
+            DP_EDGE_RELAXATIONS.with(|c| c.set(c.get() + 1));
+            if is_x[c] && !is_illegal[c] {
+                plain = true;
+            }
+            if !is_x[c] && reach_plain[c] {
+                plain = true;
+            }
+            if is_x[c] && is_resolve[c] {
+                any = true;
+            }
+            if reach_any[c] {
+                any = true;
+            }
+        }
+        reach_plain[m] = plain;
+        reach_any[m] = any;
+    }
+    hashes
+        .iter()
+        .filter(|h| {
+            index
+                .get(*h)
+                .map(|&i| !(reach_plain[i] || reach_any[i]))
+                .unwrap_or(true)
+        })
+        .copied()
+        .collect()
+}
+
+/// 1.8: the PRE-optimisation tips computation, kept as a test-only
+/// reference. The equivalence test compares item_tips_fast against this on
+/// many random histories; production code must not call it.
+#[cfg(test)]
+fn item_tips_reference(
+    dag: &Dag,
+    hashes: &[OpHash],
+    hash_set: &std::collections::BTreeSet<OpHash>,
+    illegal: &std::collections::BTreeSet<OpHash>,
+    children: &BTreeMap<OpHash, Vec<OpHash>>,
+) -> Vec<OpHash> {
+    let mut tips: Vec<OpHash> = Vec::new();
+    for h in hashes {
+        // Depth-first walk over full-DAG children. An illegal join never
+        // supersedes anything itself, and a plain (non-resolve) op only
+        // supersedes through paths that do not pass an illegal join. A
+        // Resolve supersedes every version in its own history, EVEN when
+        // the path passes through an illegal join (check 4a). Illegal-join
+        // ops are themselves tip candidates (check 4b). The visited set
+        // keys on (op, blocked) so a node reachable by both a blocked and
+        // an unblocked path is still counted via the unblocked one.
+        let mut superseded = false;
+        let mut visited: std::collections::BTreeSet<(OpHash, bool)> =
+            std::collections::BTreeSet::new();
+        visited.insert((*h, false));
+        let mut stack = vec![(*h, false)];
+        while let Some((cur, blocked)) = stack.pop() {
+            if superseded {
+                break;
+            }
+            let Some(kids) = children.get(&cur) else {
+                continue;
+            };
+            for kid in kids {
+                if hash_set.contains(kid) {
+                    let is_resolve = dag
+                        .get(kid)
+                        .map(|s| s.op().kind() == OpKind::Resolve)
+                        .unwrap_or(false);
+                    if is_resolve || (!blocked && !illegal.contains(kid)) {
+                        superseded = true; // kid != h: (h, false) is visited
+                        break;
+                    }
+                    let nb = blocked || illegal.contains(kid);
+                    if visited.insert((*kid, nb)) {
+                        stack.push((*kid, nb));
+                    }
+                    continue;
+                }
+                if visited.insert((*kid, blocked)) {
+                    stack.push((*kid, blocked));
+                }
+            }
+        }
+        if !superseded {
+            tips.push(*h);
+        }
+    }
+    tips
 }
 
 #[cfg(test)]
@@ -2054,6 +2223,378 @@ mod tests {
                 "a cut-off payload must never materialise (item present: {})",
                 state.item(&ITEM).is_some()
             ),
+        }
+    }
+
+    /// 1.8: xorshift64 PRNG — fixed seeds, no new dependencies.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Build a random DAG (fixed seed) with several items, deletes,
+    /// resolves, resolve-to-delete and illegal joins, then check that the
+    /// fast production materialise reports exactly the conflicts the
+    /// reference (pre-optimisation) tips computation predicts.
+    fn check_random_history(seed: u64) {
+        let mut rng = Rng(seed | 1);
+        let mut f = Fixture::new();
+        let items = [ITEM, [0x44u8; 16], [0x55u8; 16]];
+        let n_items = 1 + rng.below(3) as usize;
+        let n_ops = 8 + rng.below(40) as usize;
+        let mut hashes: Vec<OpHash> = Vec::new();
+        let mut lamports: std::collections::BTreeMap<OpHash, u64> =
+            std::collections::BTreeMap::new();
+        let mut item_of: std::collections::BTreeMap<OpHash, usize> =
+            std::collections::BTreeMap::new();
+        for i in 0..n_ops {
+            let item_idx = rng.below(n_items as u64) as usize;
+            let item = items[item_idx];
+            let kind = match rng.below(100) {
+                0..=19 => OpKind::Create,
+                20..=64 => OpKind::Update,
+                65..=79 => OpKind::Delete,
+                _ => OpKind::Resolve,
+            };
+            let body: Vec<u8> =
+                if kind == OpKind::Delete || (kind == OpKind::Resolve && rng.below(10) < 3) {
+                    b"".to_vec() // delete, or resolve-to-delete
+                } else {
+                    item_bytes("T", &demo_password()).to_vec()
+                };
+            // Parents: never empty after the first op (a second genesis is
+            // rejected); biased towards the same item to create joins.
+            let parents: Vec<OpHash> = if i == 0 {
+                vec![]
+            } else {
+                let same_item: Vec<OpHash> = hashes
+                    .iter()
+                    .copied()
+                    .filter(|h| item_of.get(h) == Some(&item_idx))
+                    .collect();
+                let pool: &[OpHash] = if !same_item.is_empty() && rng.below(10) < 6 {
+                    &same_item
+                } else {
+                    &hashes
+                };
+                let count = 1 + rng.below(3.min(pool.len() as u64)) as usize;
+                let mut chosen: Vec<OpHash> = Vec::new();
+                for _ in 0..count {
+                    let h = pool[rng.below(pool.len() as u64) as usize];
+                    if !chosen.contains(&h) {
+                        chosen.push(h);
+                    }
+                }
+                chosen
+            };
+            let lamport = if parents.is_empty() {
+                1
+            } else {
+                parents
+                    .iter()
+                    .map(|h| lamports.get(h).copied().unwrap_or(1))
+                    .max()
+                    .unwrap_or(1)
+                    + 1
+            };
+            let h = op_for(&mut f, item, (i + 1) as u8, parents, lamport, kind, &body);
+            hashes.push(h);
+            lamports.insert(h, lamport);
+            item_of.insert(h, item_idx);
+        }
+
+        // Reference setup, mirroring production: reachable set, children
+        // map, per-item ops and illegal-join sets.
+        let heads = f.dag.heads().to_vec();
+        let reachable = f.dag.reachable_from(&heads).expect("reachable");
+        let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
+        let mut item_ops: BTreeMap<usize, Vec<OpHash>> = BTreeMap::new();
+        for h in &reachable {
+            let stored = f.dag.get(h).expect("op");
+            for parent in stored.op().parents() {
+                if reachable.contains(parent) {
+                    children.entry(*parent).or_default().push(*h);
+                }
+            }
+            if let Some(it) = stored.op().item_id() {
+                if let Some(idx) = items.iter().position(|x| x == it) {
+                    item_ops.entry(idx).or_default().push(*h);
+                }
+            }
+        }
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let mut expected_conflicts = 0usize;
+        for (idx, ops) in &item_ops {
+            if ops.len() <= 1 {
+                continue;
+            }
+            let hash_set: std::collections::BTreeSet<OpHash> = ops.iter().copied().collect();
+            let mut illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
+            for h in ops {
+                let op = f.dag.get(h).expect("op").op();
+                if op.kind() == OpKind::Resolve {
+                    continue;
+                }
+                let item_parents: Vec<OpHash> = op
+                    .parents()
+                    .iter()
+                    .copied()
+                    .filter(|p| hash_set.contains(p))
+                    .collect();
+                let competing = item_parents.iter().enumerate().any(|(i, p)| {
+                    item_parents[i + 1..]
+                        .iter()
+                        .any(|q| !f.dag.is_ancestor(p, q) && !f.dag.is_ancestor(q, p))
+                });
+                if competing {
+                    illegal.insert(*h);
+                }
+            }
+            let mut reference = item_tips_reference(&f.dag, ops, &hash_set, &illegal, &children);
+            reference.sort();
+            let item_id = items[*idx];
+            let produced: Option<Vec<OpHash>> = state
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == item_id)
+                .map(|c| {
+                    let mut v: Vec<OpHash> = c.versions.iter().map(|v| v.op_hash).collect();
+                    v.sort();
+                    v
+                });
+            if reference.len() > 1 {
+                expected_conflicts += 1;
+                match produced {
+                    Some(v) => assert_eq!(
+                        v, reference,
+                        "seed {seed}: item {idx} conflict versions differ (fast vs reference)"
+                    ),
+                    None => panic!(
+                        "seed {seed}: item {idx} should conflict with {:?} but no conflict was reported",
+                        reference
+                    ),
+                }
+            } else if produced.is_some() {
+                panic!(
+                    "seed {seed}: item {idx} reported a conflict but the reference finds a single tip"
+                );
+            }
+        }
+        assert_eq!(
+            state.conflicts().len(),
+            expected_conflicts,
+            "seed {seed}: conflict count differs"
+        );
+    }
+
+    /// 1.8 (founder item 9): fast and reference agree on many random
+    /// histories — deletes, resolves, resolve-to-delete, illegal joins,
+    /// partial resolves, several items. Fixed seeds; the seed is printed in
+    /// the panic message when a case fails.
+    #[test]
+    fn fast_and_reference_agree_on_random_histories() {
+        for seed in 1u64..=60 {
+            check_random_history(seed);
+        }
+    }
+
+    /// 1.8 (founder item 10): counts operations instead of timing. The fast
+    /// pass must relax each DAG edge exactly once per item that has two or
+    /// more ops — linear in the graph size, not quadratic in the versions.
+    #[test]
+    fn fast_pass_relaxes_each_edge_once_per_multi_op_item() {
+        let mut f = Fixture::new();
+        let items = [ITEM, [0x44u8; 16], [0x55u8; 16]];
+        // 3 items x 4 concurrent versions each (star around one base op).
+        let mut bases = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            // Only the first op of a vault may have no parents (a second
+            // genesis is rejected), so the bases chain through each other.
+            let (parents, lamport) = match bases.last() {
+                None => (vec![], 1),
+                Some(prev) => (vec![*prev], i as u64 + 1),
+            };
+            let body = item_bytes("T", &demo_password());
+            let base = op_for(
+                &mut f,
+                *item,
+                (i + 1) as u8,
+                parents,
+                lamport,
+                OpKind::Create,
+                &body,
+            );
+            bases.push(base);
+            for v in 0..3u8 {
+                op_for(
+                    &mut f,
+                    *item,
+                    10 + (i as u8) * 10 + v,
+                    vec![base],
+                    lamport + 1,
+                    OpKind::Update,
+                    &body,
+                );
+            }
+        }
+        let heads = f.dag.heads().to_vec();
+        let reachable = f.dag.reachable_from(&heads).expect("reachable");
+        let mut edges = 0u64;
+        for h in &reachable {
+            edges += f
+                .dag
+                .get(h)
+                .expect("op")
+                .op()
+                .parents()
+                .iter()
+                .filter(|p| reachable.contains(*p))
+                .count() as u64;
+        }
+        DP_EDGE_RELAXATIONS.with(|c| c.set(0));
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let relaxations = DP_EDGE_RELAXATIONS.with(|c| c.get());
+        // 3 items, each with 4 ops (>= 2) -> the DP runs 3 times over the
+        // whole graph: exactly 3 x edges relaxations, no more.
+        assert_eq!(
+            relaxations,
+            3 * edges,
+            "each edge is relaxed once per multi-op item (linear), got {relaxations} for {edges} edges"
+        );
+        assert_eq!(state.conflicts().len(), 3, "each star item conflicts");
+    }
+
+    /// Helper for large histories: like op_for but with a full 16-byte
+    /// op_id (op_for repeats a single byte, which collides past 256 ops).
+    fn op_full(
+        f: &mut Fixture,
+        item: [u8; 16],
+        counter: u32,
+        parents: Vec<OpHash>,
+        lamport: u64,
+        kind: OpKind,
+        body: &[u8],
+    ) -> OpHash {
+        let mut op_id = [0u8; 16];
+        op_id[..4].copy_from_slice(&counter.to_le_bytes());
+        let env = Op::seal_payload(&f.vk, &VAULT, &item, kind, body).expect("seal");
+        let op = Op::new(
+            VAULT,
+            op_id,
+            parents,
+            lamport,
+            f.id_a,
+            at("2026-11-05T10:00:00Z"),
+            kind,
+            Some(item),
+            env,
+        )
+        .expect("op")
+        .sign(&f.device_a)
+        .expect("sign");
+        f.dag.add(op, &f.registry).expect("add")
+    }
+
+    /// 1.8 (founder item 10): benchmark — run with
+    ///
+    /// (release profile for meaningful numbers). Prints fast vs reference
+    /// times for the conflict pass on 1000x5, 5000x3 and 1x1000 histories.
+    #[test]
+    #[ignore]
+    fn bench_materialise_conflict_pass() {
+        for (items_n, versions) in [(1000usize, 5usize), (5000, 3), (1, 1000)] {
+            let mut f = Fixture::new();
+            let t_build = std::time::Instant::now();
+            let mut counter = 1u32;
+            let mut prev_base: Option<OpHash> = None;
+            for i in 0..items_n {
+                let mut item = [0u8; 16];
+                item[..4].copy_from_slice(&(i as u32).to_le_bytes());
+                item[15] = 0x33;
+                // Only one genesis per vault: chain the bases.
+                let (parents, lamport) = match prev_base {
+                    None => (vec![], 1u64),
+                    Some(prev) => (vec![prev], i as u64 + 1),
+                };
+                let body = item_bytes("T", &demo_password());
+                let base = op_full(
+                    &mut f,
+                    item,
+                    counter,
+                    parents,
+                    lamport,
+                    OpKind::Create,
+                    &body,
+                );
+                counter += 1;
+                prev_base = Some(base);
+                for _ in 0..versions - 1 {
+                    op_full(
+                        &mut f,
+                        item,
+                        counter,
+                        vec![base],
+                        lamport + 1,
+                        OpKind::Update,
+                        &body,
+                    );
+                    counter += 1;
+                }
+            }
+            let build = t_build.elapsed();
+            let heads = f.dag.heads().to_vec();
+            let reachable = f.dag.reachable_from(&heads).expect("reachable");
+            let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
+            let mut item_ops: BTreeMap<[u8; 16], Vec<OpHash>> = BTreeMap::new();
+            for h in &reachable {
+                let stored = f.dag.get(h).expect("op");
+                for parent in stored.op().parents() {
+                    if reachable.contains(parent) {
+                        children.entry(*parent).or_default().push(*h);
+                    }
+                }
+                if let Some(it) = stored.op().item_id() {
+                    item_ops.entry(*it).or_default().push(*h);
+                }
+            }
+            // Reference (pre-1.8 DFS) timing over the same per-item inputs.
+            // Skipped for the largest shape: the DFS is the slow path this
+            // step replaces, and timing it there would dominate the run.
+            let t_ref = std::time::Instant::now();
+            let mut ref_total = 0usize;
+            for ops in item_ops
+                .values()
+                .take(if items_n > 1000 { 0 } else { usize::MAX })
+            {
+                if ops.len() <= 1 {
+                    continue;
+                }
+                let hash_set: std::collections::BTreeSet<OpHash> = ops.iter().copied().collect();
+                let illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
+                ref_total += item_tips_reference(&f.dag, ops, &hash_set, &illegal, &children).len();
+            }
+            let ref_time = t_ref.elapsed();
+            // Fast (production) timing: full materialise.
+            let t_fast = std::time::Instant::now();
+            let state = materialise(&f.dag, &f.vk).expect("materialise");
+            let fast_time = t_fast.elapsed();
+            println!(
+                "BENCH items={items_n} versions={versions} ops={} build={build:?} reference_tips={ref_time:?} (tips {}) fast_materialise={fast_time:?} conflicts={}",
+                reachable.len(),
+                ref_total,
+                state.conflicts().len()
+            );
         }
     }
 }
