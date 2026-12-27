@@ -1,7 +1,10 @@
 package com.studge.pass
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.service.autofill.FillResponse
+import android.view.autofill.AutofillManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.autofill.AutofillId
@@ -28,7 +31,9 @@ import com.studge.pass.vault.SharedVaultSession
 import com.studge.pass.vault.StoreFile
 import com.studge.pass.vault.SecretsStore
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -354,6 +359,41 @@ class AutofillAuthFlowTest {
             // Debuggable build: the shell launch may have opened the activity.
             // Dismiss anything it left so later tests see a clean window stack.
             instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        }
+    }
+
+    /**
+     * 3.2 (founder, 2026-12-27): the SUCCESS path is tested, not only
+     * cancel and fail-closed. With the vault already unlocked and valid
+     * extras for the one item's origin, AutofillAuthActivity must return
+     * RESULT_OK with a FillResponse that holds at least one dataset.
+     */
+    @Test
+    fun unlockedWithValidExtrasReturnsOkWithDataset() {
+        createAccount()
+        // Unlock outside the activity so it starts in the unlocked state
+        // and delivers immediately.
+        runBlocking {
+            AndroidVaultRepository(context, BiometricGate(gateActivity!!)).unlock(testPassword())
+        }
+        assertTrue("vault must be unlocked for this test", SharedVaultSession.isUnlocked())
+        val autofillId = realAutofillId()
+        launchAuth {
+            putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://bank.example/login")
+            putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
+            putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
+        }.use { scenario ->
+            waitDestroyed(scenario)
+            val result = scenario.result
+            assertEquals("success must be RESULT_OK", Activity.RESULT_OK, result.resultCode)
+            @Suppress("DEPRECATION")
+            val response = result.resultData
+                ?.getParcelableExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT) as? FillResponse
+            assertNotNull("RESULT_OK must carry the FillResponse", response)
+            assertTrue(
+                "the FillResponse must hold at least one dataset for the origin",
+                (response!!.datasets?.size ?: 0) >= 1,
+            )
         }
     }
 }

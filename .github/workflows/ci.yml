@@ -300,22 +300,81 @@ jobs:
       # is recorded and listed separately — it is not a test failure.
       - name: Probe the keyboard outside our app (bounded, one restart)
         run: |
+          # 3.1 (founder, 2026-12-27): evidence is saved on PASSING runs too,
+          # so a passing and a failing probe can be compared; and it is saved
+          # BEFORE anything that could wipe it (an emulator restart).
+          save_probe_evidence() {
+            local tag="$1"
+            local dir="/tmp/kb-probe-$tag"
+            mkdir -p "$dir"
+            adb shell logcat -d > "$dir/logcat.txt" 2>/dev/null || true
+            adb exec-out screencap -p > "$dir/screenshot.png" 2>/dev/null || true
+            adb shell dumpsys input_method > "$dir/input_method.txt" 2>/dev/null || true
+            adb shell dumpsys window > "$dir/window.txt" 2>/dev/null || true
+            adb shell dumpsys autofill > "$dir/autofill.txt" 2>/dev/null || true
+            adb shell uiautomator dump /sdcard/kb-probe-hierarchy.xml >/dev/null 2>&1 || true
+            adb pull /sdcard/kb-probe-hierarchy.xml "$dir/hierarchy.xml" >/dev/null 2>&1 || true
+            echo "probe evidence ($tag) saved to $dir: $(ls "$dir" 2>/dev/null | tr '\n' ' ')"
+          }
           probe_keyboard() {
-            adb shell am start -a android.intent.action.DIAL >/dev/null 2>&1 || true
-            sleep 3
-            if adb shell dumpsys input_method | grep -q "mInputShown=true"; then return 0; fi
+            # Settings (not the dialer) and its search field, found by
+            # resource-id or class — never by text (3.1).
+            adb shell am start -a android.settings.SETTINGS >/dev/null 2>&1 || true
+            # Bounded wait for the Settings window instead of a fixed sleep.
+            end=$((SECONDS+20))
+            while true; do
+              adb shell dumpsys window 2>/dev/null | grep -q "mCurrentFocus=.*[Ss]ettings" && break
+              if [ "$SECONDS" -ge "$end" ]; then break; fi
+              sleep 1
+            done
+            if adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+              save_probe_evidence "already-shown"
+              return 0
+            fi
             adb shell uiautomator dump /sdcard/kb-probe.xml >/dev/null 2>&1 || true
-            line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | tr '>' '>\n' | grep -m1 'class="android.widget.EditText"')
+            # sed split (3.1): tr '>' '>\n' read the wrong bounds.
+            line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'resource-id="[^"]*[Ss]earch[^"]*"')
+            if [ -z "$line" ]; then
+              line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'class="android.widget.EditText"')
+            fi
             coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
             if [ -n "$coords" ]; then
               set -- $coords
               adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+            else
+              echo "probe: no search field / EditText found in the hierarchy"
             fi
             end=$((SECONDS+45))
             while true; do
-              if adb shell dumpsys input_method | grep -q "mInputShown=true"; then return 0; fi
-              if [ "$SECONDS" -ge "$end" ]; then return 1; fi
+              if adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+                save_probe_evidence "shown"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                save_probe_evidence "timeout"
+                return 1
+              fi
               sleep 2
+            done
+          }
+          close_settings_and_confirm_hidden() {
+            # 3.1: after the probe, close Settings and confirm the keyboard
+            # is hidden BEFORE the tests start.
+            adb shell input keyevent 4 >/dev/null 2>&1 || true
+            adb shell input keyevent 4 >/dev/null 2>&1 || true
+            adb shell am force-stop com.android.settings >/dev/null 2>&1 || true
+            end=$((SECONDS+15))
+            while true; do
+              if ! adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+                echo "keyboard hidden after probe: yes"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                echo "::warning::keyboard still shown after closing Settings"
+                save_probe_evidence "still-shown"
+                return 1
+              fi
+              sleep 1
             done
           }
           restart_emulator() {
@@ -346,7 +405,8 @@ jobs:
           if probe_keyboard; then
             echo "keyboard probe: IME shown on first attempt"
           else
-            echo "keyboard probe failed once; restarting the emulator once"
+            echo "keyboard probe failed once; evidence already saved; restarting the emulator once"
+            save_probe_evidence "before-restart"
             restart_emulator
             if probe_keyboard; then
               echo "keyboard probe: IME shown after one restart"
@@ -355,6 +415,7 @@ jobs:
               exit 1
             fi
           fi
+          close_settings_and_confirm_hidden || true
           echo "selected keyboard after probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
       # Record free memory, emulator RAM/CPU settings and the selected
       # keyboard before and after the class.
@@ -368,6 +429,11 @@ jobs:
         run: |
           cd android
           adb shell pm clear com.studge.pass || true
+          # 3.2: verbose autofill logging for the test run, so a phase-5
+          # timeout leaves framework evidence in logcat.
+          adb shell setprop log.tag.AutofillManager VERBOSE || true
+          adb shell setprop log.tag.AutofillService VERBOSE || true
+          adb shell setprop log.tag.AutofillSession VERBOSE || true
           ./gradlew --no-daemon connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
       - name: Record environment (after class)
@@ -385,6 +451,13 @@ jobs:
           adb logcat -d > /tmp/evidence/logcat.txt 2>&1 || true
           cp /tmp/emulator.log /tmp/evidence/emulator.log 2>/dev/null || true
           adb exec-out screencap -p > /tmp/evidence/screenshot.png 2>/dev/null || true
+          # 3.2: on a timeout (or any failure) save dumpsys autofill,
+          # input_method and window plus the full view hierarchy.
+          adb shell dumpsys autofill > /tmp/evidence/dumpsys-autofill.txt 2>&1 || true
+          adb shell dumpsys input_method > /tmp/evidence/dumpsys-input_method.txt 2>&1 || true
+          adb shell dumpsys window > /tmp/evidence/dumpsys-window.txt 2>&1 || true
+          adb shell uiautomator dump /sdcard/failure-hierarchy.xml >/dev/null 2>&1 || true
+          adb pull /sdcard/failure-hierarchy.xml /tmp/evidence/hierarchy.xml >/dev/null 2>&1 || true
           cp -r android/app/build/outputs/androidTest-results /tmp/evidence/androidTest-results 2>/dev/null || true
           cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
           ls -la /tmp/evidence || true

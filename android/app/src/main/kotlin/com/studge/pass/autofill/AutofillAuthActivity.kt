@@ -2,6 +2,7 @@ package com.studge.pass.autofill
 
 import android.app.Activity
 import android.content.Intent
+import android.util.Log
 import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
@@ -32,6 +33,7 @@ import com.studge.pass.ui.theme.StudgeTheme
 import com.studge.pass.vault.AndroidVaultRepository
 import com.studge.pass.vault.SharedVaultSession
 import com.studge.pass.vault.VaultError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -56,9 +58,32 @@ import kotlinx.coroutines.launch
  * FillResponse, which the framework routes to the autofill session
  * without delivering it to the filled app's own callbacks.
  */
+/** Why an auth result was delivered as RESULT_CANCELED (3.2). Logged with
+ *  the result code, the dataset count and the inline flag — never origins,
+ *  account ids or any secret. */
+enum class AuthCancelReason {
+    NONE,
+    USER_CANCELLED,
+    MISSING_ORIGIN,
+    ORIGIN_NOT_ALLOWED,
+    MISSING_FIELD_IDS,
+    NO_MATCHES,
+    BUILD_ERROR,
+}
+
+/** The outcome of building the fill response (3.2): the response itself plus
+ *  the evidence the phase-5 investigation needs. */
+private data class BuildOutcome(
+    val response: FillResponse?,
+    val reason: AuthCancelReason,
+    val datasets: Int,
+    val inline: Boolean,
+)
+
 class AutofillAuthActivity : FragmentActivity() {
 
     companion object {
+        private const val TAG = "AutofillAuth"
         const val EXTRA_AUTH_ORIGIN = "com.studge.pass.extra.AUTH_ORIGIN"
         const val EXTRA_AUTH_USERNAME_ID = "com.studge.pass.extra.AUTH_USERNAME_ID"
         const val EXTRA_AUTH_PASSWORD_ID = "com.studge.pass.extra.AUTH_PASSWORD_ID"
@@ -92,8 +117,7 @@ class AutofillAuthActivity : FragmentActivity() {
         var error by remember { mutableStateOf<String?>(null) }
 
         fun cancel() {
-            setResult(Activity.RESULT_CANCELED)
-            finish()
+            deliverResult(BuildOutcome(null, AuthCancelReason.USER_CANCELLED, 0, false))
         }
 
         // Once the vault is unlocked (here or already), build the real
@@ -103,12 +127,16 @@ class AutofillAuthActivity : FragmentActivity() {
         // never a crash in the filled app's session.
         LaunchedEffect(unlocked) {
             if (unlocked) {
-                val response = try {
+                val outcome = try {
                     buildResponse()
+                } catch (e: CancellationException) {
+                    // Never swallow cancellation (3.2): it must propagate so
+                    // the coroutine machinery can do its job.
+                    throw e
                 } catch (_: Exception) {
-                    null
+                    BuildOutcome(null, AuthCancelReason.BUILD_ERROR, 0, false)
                 }
-                deliverResult(response)
+                deliverResult(outcome)
             }
         }
 
@@ -128,6 +156,7 @@ class AutofillAuthActivity : FragmentActivity() {
                             repository.unlock(password)
                             unlocked = SharedVaultSession.isUnlocked()
                         } catch (_: VaultError) {
+                            Log.i(TAG, "unlock rejected (VaultError)")
                             error = getString(R.string.unlock_failed)
                         } finally {
                             busy = false
@@ -142,11 +171,19 @@ class AutofillAuthActivity : FragmentActivity() {
         }
     }
 
-    private fun deliverResult(response: FillResponse?) {
-        if (response != null) {
+    private fun deliverResult(outcome: BuildOutcome) {
+        val ok = outcome.response != null
+        // 3.2 evidence: result code, reason enum, dataset count, inline
+        // flag. No origin, no account id, no secret — ever.
+        Log.i(
+            TAG,
+            "auth result: code=${if (ok) "RESULT_OK" else "RESULT_CANCELED"}" +
+                " reason=${outcome.reason} datasets=${outcome.datasets} inline=${outcome.inline}",
+        )
+        if (ok) {
             setResult(
                 Activity.RESULT_OK,
-                Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response),
+                Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, outcome.response),
             )
         } else {
             setResult(Activity.RESULT_CANCELED)
@@ -159,21 +196,35 @@ class AutofillAuthActivity : FragmentActivity() {
      * passed in. Fail closed on every missing or invalid input; matching
      * and reveal run through the same bridge and factory as the service.
      */
-    private suspend fun buildResponse(): FillResponse? {
-        val origin = intent.getStringExtra(EXTRA_AUTH_ORIGIN) ?: return null
-        if (!isAllowedOriginUrl(origin)) return null
-        val usernameId = parcelableExtra<AutofillId>(EXTRA_AUTH_USERNAME_ID) ?: return null
-        val passwordId = parcelableExtra<AutofillId>(EXTRA_AUTH_PASSWORD_ID) ?: return null
+    private suspend fun buildResponse(): BuildOutcome {
+        val origin = intent.getStringExtra(EXTRA_AUTH_ORIGIN)
+            ?: return BuildOutcome(null, AuthCancelReason.MISSING_ORIGIN, 0, false)
+        if (!isAllowedOriginUrl(origin)) {
+            return BuildOutcome(null, AuthCancelReason.ORIGIN_NOT_ALLOWED, 0, false)
+        }
+        val usernameId = parcelableExtra<AutofillId>(EXTRA_AUTH_USERNAME_ID)
+            ?: return BuildOutcome(null, AuthCancelReason.MISSING_FIELD_IDS, 0, false)
+        val passwordId = parcelableExtra<AutofillId>(EXTRA_AUTH_PASSWORD_ID)
+            ?: return BuildOutcome(null, AuthCancelReason.MISSING_FIELD_IDS, 0, false)
         val bridge = AutofillVaultBridge()
         val matches = fillableMatches(bridge.matchesForUrl(origin))
-        if (matches.isEmpty()) return null
-        return AutofillResponseFactory.buildFillResponse(
+        if (matches.isEmpty()) {
+            return BuildOutcome(null, AuthCancelReason.NO_MATCHES, 0, false)
+        }
+        val inline = readInlineConfig()
+        val response = AutofillResponseFactory.buildFillResponse(
             context = this,
             bridge = bridge,
             matches = matches,
             usernameId = usernameId,
             passwordId = passwordId,
-            inline = readInlineConfig(),
+            inline = inline,
+        )
+        return BuildOutcome(
+            response = response,
+            reason = AuthCancelReason.NONE,
+            datasets = response.datasets?.size ?: 0,
+            inline = inline != null,
         )
     }
 

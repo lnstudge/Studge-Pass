@@ -54,7 +54,7 @@
                 android:resource="@xml/autofill_service" />
         </service>
 
-        ><!--
+        <!--
           Save-confirmation UI (13b). Not exported: only the system launches
           it, via the PendingIntent the service hands to SaveCallback. The
           window sets FLAG_SECURE in code like MainActivity (R-1303).

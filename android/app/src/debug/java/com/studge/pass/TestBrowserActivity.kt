@@ -31,10 +31,13 @@ class TestBrowserActivity : Activity() {
             private set
     }
 
+    private var ownWebView: WebView? = null
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val webView = WebView(this)
+        ownWebView = webView
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
         webView.webViewClient = WebViewClient()
@@ -60,7 +63,13 @@ class TestBrowserActivity : Activity() {
     }
 
     override fun onDestroy() {
-        activeWebView = null
+        // Only clear the shared reference if it is still OUR view: a second
+        // TestBrowserActivity may already have replaced it, and the old
+        // instance's destruction must not blank the new one (3.4).
+        if (activeWebView === ownWebView) {
+            activeWebView = null
+        }
+        ownWebView = null
         super.onDestroy()
     }
 }
