@@ -14,6 +14,14 @@ pub struct VaultOps {
     pub ops: Vec<StoredOp>,
     /// The head the backend claims is current, if any.
     pub head: Option<VaultHead>,
+    /// True when the pull stopped early because of the client's own
+    /// per-pull limits (pages, ops, bytes) while the backend still had
+    /// more ops. The returned ops are verified and the caller's cursor
+    /// advances to the last op returned, so the NEXT pull continues
+    /// where this one stopped — limits bound the work per call, they
+    /// never discard ops. When `more` is set, `head` is None and the
+    /// engine defers all head checks until a pull completes.
+    pub more: bool,
 }
 
 /// Everything that can go wrong in the sync layer.
@@ -114,6 +122,10 @@ pub trait Transport {
     /// `cursor = None` means "give me everything".  The backend returns ops in
     /// topological order (each parent before its children); clients re-verify
     /// this by running them through the DAG.
+    ///
+    /// A backend MAY stop early at its own per-call limits and set
+    /// [`VaultOps::more`]; the caller then continues from the advanced cursor
+    /// on the next pull. When `more` is set, `head` must be None.
     fn pull(&mut self, vault_id: [u8; 16], cursor: Option<[u8; 32]>)
         -> Result<VaultOps, SyncError>;
 

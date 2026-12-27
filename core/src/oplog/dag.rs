@@ -403,6 +403,55 @@ mod tests {
     }
 
     #[test]
+    fn a_backdated_op_from_a_revoked_device_still_verifies() {
+        // Documents today's behaviour (R-0107, corrected 2026-12-24): the
+        // revocation check compares the op's created_at with revoked_at, so
+        // an op backdated before the revocation still verifies and enters
+        // the DAG — no matter how far back it is dated. An honest relay
+        // blocks the revoked device's session, but a stolen device together
+        // with a dishonest relay can add such ops. The client-side control
+        // (a revocation record pinning the last accepted head of the revoked
+        // device, so its later ops are refused regardless of created_at) is
+        // REQUIRED before real users and is designed with S5/S9; it is
+        // deliberately NOT built here.
+        let mut fixture = Fixture::new();
+        let first = fixture.genesis();
+        let revocation = crate::crypto::signing::DeviceRevocation::create(
+            &fixture.identity,
+            ACCOUNT,
+            DEVICE,
+            at("2026-11-05T09:45:00Z"),
+            "lost",
+        )
+        .expect("revocation");
+        fixture.registry.revoke(&revocation).expect("revoke");
+        // Backdated 48 h before the revocation, signed with the revoked
+        // device's key.
+        let payload =
+            Op::seal_payload(&fixture.vk, &VAULT, &ITEM, OpKind::Update, b"x").expect("seal");
+        let op = Op::new(
+            VAULT,
+            [2u8; 16],
+            vec![first],
+            2,
+            DEVICE,
+            at("2026-11-03T09:45:00Z"),
+            OpKind::Update,
+            Some(ITEM),
+            payload,
+        )
+        .expect("op")
+        .sign(&fixture.device)
+        .expect("sign");
+        // Today this is ACCEPTED — that is the gap R-0107 records.
+        let hash = fixture
+            .dag
+            .add(op, &fixture.registry)
+            .expect("backdated op from a revoked device still verifies today");
+        assert!(fixture.dag.has(&hash));
+    }
+
+    #[test]
     fn a_second_genesis_is_rejected() {
         let mut fixture = Fixture::new();
         fixture.genesis();

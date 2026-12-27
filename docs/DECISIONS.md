@@ -1402,6 +1402,54 @@ with the approved SPEC; the founder approves them by merging PR #47.
   rebuild-from-scratch semantics silently dropped data on every edit.
 - **Status:** Approved by founder (13a M2, during implementation).
 
+## D-1317 — Mockup gap-closure tokens: scrim replaces the hard-coded overlay; additive type sizes and radii; coal/olive mapped to ink/green (design tokens PR)
+
+- **Decision:** (1) The dialog overlay scrim is the token `color.scrim`
+  (`brand.scrim` = `#0A0A0D` at 55% alpha, the value the approved mockup
+  uses in both themes) instead of the hard-coded `rgb(0 0 0 / 0.45)` that
+  `.sd-overlay` carried — components must not hold literal colours.
+  (2) Additive type sizes the 109 ready designs really use, named by use:
+  `overline` 11px, `meta` 13px, `body` 15px, `bodyLarge` 17px, `input`
+  18px, `title` 22px, `screenTitle` 27px, `code` 48px. Existing steps
+  (12/14/16/20/25/31/39/49) are unchanged. Merged values (founder rule:
+  values 1px apart become one unless the difference is visible): 21→22
+  (`title`), 26 and 28→27 (`screenTitle`), 15.96→16 (existing `md`, float
+  artifact), 23.56→24→25 (existing `xl`), 30→31 (existing `2xl`),
+  32→27 (`screenTitle`, same role), 36→39 (existing `3xl`, same role:
+  secret display). Not added: 34px (2 uses, one-off onboarding headline —
+  propose a token when that screen is built). (3) Additive corner radii:
+  `field` 16px (merges 15/16.6/17/17.2→16), `button` 18px, `sheet` 40px;
+  existing 8/14/20/26/pill unchanged. Mapped, not added: 21→`l` 20 (1px
+  apart), 22/23/29→`pill` (badges and FABs are circles), 3/4 = the
+  Android home indicator drawn in the mockups (system UI, not app UI),
+  and the third-party brand-icon tile / spot-illustration radii (11.3–15,
+  19.x, 21.9, 24, 25, 32, 39, 41, 42) — the app renders locally generated
+  monogram avatars and one icon set, so those mockup radii have no
+  counterpart. (4) `coal` `#111111` and `olive` `#49640F` are NOT added
+  (founder decision): they map to the existing `ink` `#101112` and
+  `green` `#465D0F`. Contrast re-checked in both themes: ink on paper
+  17.29:1 (coal was 17.28:1), green on paper 6.78:1 (olive 6.17:1), green
+  on mint 6.35:1 (olive 5.78:1), white on green 7.09:1 (olive 6.45:1) —
+  the mapping is equal or better in every pairing; as text on dark
+  backgrounds both fail (2.55–2.8:1) and the dark theme uses `lime`
+  `#D0FA68` (15.8:1) as the accent instead. `graphite`, `dusk`, `lilac`
+  and `scrim` remain additive; no existing token value changed.
+- **Why:** the design bar forbids hard-coded colours in components and
+  requires proposing a token when a mockup value is missing; the mockup is
+  the approved design source (D-0605 line). Numbering note: D-1314..D-1316
+  are reserved for the unmerged autofill PR (#109), so this entry takes
+  D-1317 to avoid duplicate decision numbers at merge time.
+- **Flagged for the founder (not applied):** `graphite` `#161614` is
+  within rounding of the existing `base` `#141517`, and `lilac` `#C5B8FF`
+  of `iris` `#C2BAFF` — near-duplicates that could also be mapped to the
+  existing tokens; awaiting his decision before the components PR uses
+  them.
+- **Affects:** `design/tokens/base.json`, `design/tokens/light.json`,
+  `design/tokens/dark.json`, `design/src/styles/components.css`
+  (`.sd-overlay`), generated `design/src/styles/tokens.css`,
+  `design/src/generated/tokens.ts`, `design/compose/Colors*.kt`.
+- **Status:** Proposed (design tokens PR; founder reviews before merge).
+
 ## D-0605 — Studge Pass shares the Studge 2FA look
 
 - **Decision:** the palette, type, corners and flat surfaces follow Studge 2FA.

@@ -21,7 +21,11 @@
     "edge": { "$value": "#DEDFDB" },
     "muted": { "$value": "#EAEAE6" },
     "mint": { "$value": "#E5F3C9" },
-    "pure": { "$value": "#FFFFFF" }
+    "pure": { "$value": "#FFFFFF" },
+    "graphite": { "$value": "#161614" },
+    "dusk": { "$value": "#302C42" },
+    "lilac": { "$value": "#C5B8FF" },
+    "scrim": { "$value": "#0A0A0D8C" }
   },
   "font": {
     "family": {
@@ -38,7 +42,15 @@
       "xl": { "$value": "25px" },
       "2xl": { "$value": "31px" },
       "3xl": { "$value": "39px" },
-      "4xl": { "$value": "49px" }
+      "4xl": { "$value": "49px" },
+      "overline": { "$value": "11px" },
+      "meta": { "$value": "13px" },
+      "body": { "$value": "15px" },
+      "bodyLarge": { "$value": "17px" },
+      "input": { "$value": "18px" },
+      "title": { "$value": "22px" },
+      "screenTitle": { "$value": "27px" },
+      "code": { "$value": "48px" }
     },
     "weight": {
       "$type": "fontWeight",
@@ -78,6 +90,9 @@
     "m": { "$value": "14px" },
     "l": { "$value": "20px" },
     "xl": { "$value": "26px" },
+    "field": { "$value": "16px" },
+    "button": { "$value": "18px" },
+    "sheet": { "$value": "40px" },
     "pill": { "$value": "999px" }
   },
   "elevation": {

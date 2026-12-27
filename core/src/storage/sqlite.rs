@@ -245,6 +245,26 @@ impl LocalStore for SqliteStore {
         }
     }
 
+    fn list_account_ids(&self) -> CoreResult<Vec<[u8; 16]>> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT account_id FROM bundles")
+            .map_err(|_| CoreError::StorageFailure)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|_| CoreError::StorageFailure)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+            let id: [u8; 16] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::StorageFailure)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()> {
         self.connection
             .execute(

@@ -173,7 +173,9 @@
 .sd-overlay {
   position: fixed;
   inset: 0;
-  background: rgb(0 0 0 / 0.45);
+  /* Mockup scrim #0A0A0D at 55% (D-1317); replaces the hard-coded
+     rgb(0 0 0 / 0.45) — components must not carry literal colours. */
+  background: var(--color-scrim);
   z-index: var(--z-overlay);
 }
 .sd-dialog {

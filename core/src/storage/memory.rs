@@ -89,6 +89,10 @@ impl LocalStore for MemoryStore {
         Ok(self.bundles.get(account_id).cloned())
     }
 
+    fn list_account_ids(&self) -> CoreResult<Vec<[u8; 16]>> {
+        Ok(self.bundles.keys().copied().collect())
+    }
+
     fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()> {
         self.vault_keys.insert(*vault_id, envelope.clone());
         Ok(())

@@ -22,6 +22,7 @@
     "warningFg": { "$value": "{brand.pure}" },
     "critical": { "$value": "{brand.brick}" },
     "criticalFg": { "$value": "{brand.pure}" },
-    "focusRing": { "$value": "{brand.violet}" }
+    "focusRing": { "$value": "{brand.violet}" },
+    "scrim": { "$value": "{brand.scrim}" }
   }
 }

@@ -69,11 +69,24 @@ for (const id of all) {
         animations: "disabled",
       });
 
-      const results = await new AxeBuilder({ page })
-        // color-contrast is covered exactly by tests/contrast.test.ts;
-        // document-title is meaningless inside Storybook's iframe.html.
-        .disableRules(["color-contrast", "document-title"])
-        .analyze();
+      // The Storybook a11y addon runs its own axe pass on story render; run
+      // ours after it finishes instead of racing it ("Axe is already
+      // running" — issue #119). Same retry as flows.spec.ts/health.spec.ts;
+      // no rule is removed or loosened.
+      let results;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          results = await new AxeBuilder({ page })
+            // color-contrast is covered exactly by tests/contrast.test.ts;
+            // document-title is meaningless inside Storybook's iframe.html.
+            .disableRules(["color-contrast", "document-title"])
+            .analyze();
+          break;
+        } catch (err) {
+          if (attempt >= 2 || !String(err).includes("already running")) throw err;
+          await page.waitForTimeout(500);
+        }
+      }
       const blocking = results.violations.filter((v) => v.impact === "critical" || v.impact === "serious");
       expect(blocking, JSON.stringify(blocking, null, 2)).toEqual([]);
     });

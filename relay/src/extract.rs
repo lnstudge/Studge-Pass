@@ -266,7 +266,7 @@ pub fn parse_ops(body: &[u8], max_ops: usize) -> Result<Vec<OpIn>, ApiError> {
         let stored = StoredOp::from_cbor(bytes).map_err(|_| ApiError::InvalidRequest)?;
         let op = stored.op();
         // §7.6: parents ≤ 16, sorted, no duplicates; lamport in range;
-        // created_at parseable and within ±24 h.
+        // created_at parseable and not more than 24 h in the future.
         if op.parents().len() > 16
             || op.lamport() == 0
             || op.lamport() > i64::MAX as u64
@@ -277,9 +277,11 @@ pub fn parse_ops(body: &[u8], max_ops: usize) -> Result<Vec<OpIn>, ApiError> {
         let created_at = op.created_at();
         let now = Timestamp::now().map_err(|_| ApiError::Unavailable)?;
         let skew = 24 * 3600;
-        if created_at.unix_seconds() > now.unix_seconds() + skew
-            || created_at.unix_seconds() < now.unix_seconds() - skew
-        {
+        // Future limit only (S1, 2026-12-24): the past limit was removed
+        // because existing vaults and long-offline devices must be able to
+        // upload ops older than 24 h. The future limit stays, and a live,
+        // non-revoked session is still required by the route.
+        if created_at.unix_seconds() > now.unix_seconds() + skew {
             return Err(ApiError::InvalidRequest);
         }
         ops.push(OpIn {

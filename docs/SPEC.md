@@ -810,7 +810,7 @@ Token rules:
 | `POST /v1/devices` | token | `{certificate, device_pubkey, enrolment_proof}` | `201` |
 | `DELETE /v1/devices/:device_id` | token | `{revocation_record}` | `200` |
 | `POST /v1/vaults/:vault_id/ops` | token | CBOR array of ops (≤ 100) | `{accepted, rejected:[{op_id, reason}], head}` |
-| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR array + `next_cursor` header |
+| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR map `{"ops": [...]}` + `next-cursor` header (pages bounded by count and bytes) |
 | `GET /v1/vaults/:vault_id/head` | token | — | `{head, head_hash}` |
 | `PUT /v1/vaults/:vault_id/head` | token | head + `If-Match: <head_hash>` | `200` or `409` |
 | `DELETE /v1/account` | token | `{confirmation: "delete"}` | `202` |
@@ -854,9 +854,13 @@ Semantics that matter:
   the whole account is deleted. `(vault_id, op_id)` is unique; re-sending the
   same bytes is idempotent (`accepted`), re-sending different bytes under the
   same `op_id` is `409`.
-- **Ordering.** `GET ops` returns ops in an order where every parent precedes its
-  children. The cursor is the last returned `op_hash`; a client that loses its
-  cursor re-fetches from the beginning and re-verifies — correctness never
+- **Ordering.** `GET ops` returns ops ordered by `(lamport, op_hash)` — every
+  parent precedes its children because a parent always has a strictly smaller
+  lamport. The cursor is the last returned `op_hash`, i.e. a position in that
+  order, not an insertion position: an op that arrives late with a low lamport
+  sorts *before* a cursor that has already passed it, so a cursored pull can
+  miss it. Clients detect the gap through the head check (the head references
+  an op they do not have) and re-fetch from the beginning — correctness never
   depends on the cursor.
 - **Head compare-and-swap.** `PUT head` requires `If-Match` with the hash of the
   head it replaces (`*` only for the first head). A mismatch is `409` and the
@@ -902,8 +906,10 @@ and nothing else:
 - media type, JSON/CBOR well-formedness, exact field sets, id lengths, enum
   values, array bounds, integer ranges;
 - `parents` ≤ 16, sorted, no duplicates; `lamport` ≥ 1 and ≤ 2^63−1;
-- `created_at` parseable RFC 3339, within ±24 h of server time (clients apply the
-  stricter ±5 min rule where it matters, §6.11);
+- `created_at` parseable RFC 3339, **not more than 24 h in the future** of
+  server time. The past limit was removed (2026-12-24, sync S1) so existing
+  vaults and long-offline devices can upload old ops; clients apply the
+  stricter ±5 min rule where it matters, §6.11;
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.
