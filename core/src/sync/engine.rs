@@ -426,6 +426,7 @@ impl SyncEngine {
     ///   next sync publishes a head naming them.
     /// - Ops that could not be pushed stay in the pending queue; ops
     ///   staged but not yet verified are discarded.
+    ///
     /// The caller MUST persist the state (commit_sync_point) after every
     /// sync call, whether it succeeded or failed.
     pub fn sync(
