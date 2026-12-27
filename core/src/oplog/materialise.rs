@@ -317,6 +317,19 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
     }
 
+    // A6 (founder): segment compression for the conflict pass. When the
+    // closure cap is exceeded (hostile many-join history) or a test forces
+    // it, items fall back to the range-walk algorithm, which is correct for
+    // every shape — only slower.
+    let seg_index = SegmentIndex::build(n, &parents_idx, SEGMENT_ENTRY_CAP);
+    #[cfg(test)]
+    PEAK_SEGMENT_BYTES.with(|c| c.set(c.get().max(seg_index.memory_bytes())));
+    #[cfg(test)]
+    let force_range_walk = FORCE_RANGE_WALK.with(|c| c.get());
+    #[cfg(not(test))]
+    let force_range_walk = false;
+    let use_segments = !seg_index.capped && !force_range_walk;
+
     // 1.8b fast path: if every reachable op has at most one parent and at
     // most one child inside the reachable graph, that graph is a single
     // chain. In a chain no item can conflict: an op has at most one direct
@@ -383,14 +396,43 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             } else {
                 #[cfg(test)]
                 let _t_tips = std::time::Instant::now();
-                let t = item_tips_fast(
-                    &sorted,
-                    &index,
-                    &parents_idx,
-                    &is_resolve,
-                    &order,
-                    &mut scratch,
-                );
+                // A6 cost choice between the two proven-equivalent paths:
+                // the segmented path costs ~k^2 ancestry queries, the
+                // range-walk ~range x words word-ops. Pick the cheaper;
+                // for one item with very many versions (k^2 > range) the
+                // range-walk wins, for many items in a shared history the
+                // segmented path wins by orders of magnitude.
+                let k = sorted.len() as u64;
+                let lo = sorted
+                    .iter()
+                    .map(|h| index.get(h).copied().unwrap_or(usize::MAX))
+                    .min()
+                    .unwrap_or(0);
+                let hi = sorted
+                    .iter()
+                    .map(|h| index.get(h).copied().unwrap_or(usize::MAX))
+                    .max()
+                    .unwrap_or(0);
+                let range = hi.saturating_sub(lo).saturating_add(1) as u64;
+                #[cfg(test)]
+                let force_segmented = FORCE_SEGMENTED.with(|c| c.get());
+                #[cfg(not(test))]
+                let force_segmented = false;
+                let pick_segmented = use_segments && (force_segmented || k * k <= range);
+                let t = if pick_segmented {
+                    item_tips_segmented(&sorted, &index, &is_resolve, &seg_index)
+                } else {
+                    #[cfg(test)]
+                    RANGE_WALK_USED.with(|c| c.set(c.get() + 1));
+                    item_tips_fast(
+                        &sorted,
+                        &index,
+                        &parents_idx,
+                        &is_resolve,
+                        &order,
+                        &mut scratch,
+                    )
+                };
                 #[cfg(test)]
                 TIPS_NANOS
                     .with(|c| c.set(c.get().saturating_add(_t_tips.elapsed().as_nanos() as u64)));
@@ -465,6 +507,23 @@ thread_local! {
     /// builds contain neither the timers nor the reads.
     static TIPS_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DECRYPT_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A6: ancestry queries and word-operations of the segmented conflict
+    /// path, and closure-merge operations of the segment build (read by
+    /// the op-count tests). Test-only.
+    static ANCESTRY_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SEG_WORD_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SEG_BUILD_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A6: peak bytes held by the segment index. Test-only.
+    static PEAK_SEGMENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A6 test hook: force the range-walk path so both fast paths can be
+    /// compared on the same history. Test-only.
+    static FORCE_RANGE_WALK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A6 test hook: force the segmented path (cost choice overridden).
+    /// Test-only.
+    static FORCE_SEGMENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A6: how many items took the range-walk path (cap exceeded or
+    /// forced). Test-only.
+    static RANGE_WALK_USED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A1 (founder, 2026-12-27): fast conflict tips for one item under the
@@ -675,6 +734,208 @@ impl TipsScratch {
     }
 }
 
+/// A6 (founder): segment compression of the DAG for the conflict pass.
+///
+/// The Kahn order is split into straight segments: op `i` continues the
+/// previous segment iff its ONLY parent is the immediately previous op in
+/// the order (`parents_idx[i] == [i-1]`); otherwise it starts a new
+/// segment. Within a segment the ops form a chain, so every ancestor-closed
+/// subset of a segment is a prefix — which is what makes the per-segment
+/// history summary exact.
+///
+/// For each segment S, `closure[S]` is the transitively closed history of
+/// S's first op as a sorted list of (segment, max offset) pairs: every op
+/// of that segment up to max offset is an ancestor of S's first op. Built
+/// in first-op order from the parents' closures (parents always have a
+/// smaller Kahn index, so their segments are already built). All merges
+/// happen at segment starts, so every external ancestry path enters a
+/// segment through its first op and the closure captures it.
+///
+/// "Is op x an ancestor of op y" is then: same segment -> offset compare;
+/// otherwise binary-search x's segment in closure[seg(y)] and compare
+/// offsets. O(log |closure|) per query, no walk of the history.
+///
+/// MEMORY CAP (founder requirement): the total number of closure entries
+/// is capped at SEGMENT_ENTRY_CAP. A hostile history with very many joins
+/// makes the closures quadratic in the segment count; above the cap the
+/// build stops and the caller falls back to the range-walk algorithm
+/// (item_tips_fast), which is correct for every shape — only slower.
+pub const SEGMENT_ENTRY_CAP: usize = 1_000_000;
+
+pub struct SegmentIndex {
+    seg_of: Vec<u32>,
+    offset_of: Vec<u32>,
+    closure: Vec<Vec<(u32, u32)>>,
+    capped: bool,
+}
+
+impl SegmentIndex {
+    fn build(n: usize, parents_idx: &[Vec<usize>], cap: usize) -> SegmentIndex {
+        let mut seg_of = vec![0u32; n];
+        let mut offset_of = vec![0u32; n];
+        let mut seg_first: Vec<usize> = Vec::new();
+        for i in 0..n {
+            #[cfg(test)]
+            SEG_BUILD_OPS.with(|c| c.set(c.get() + 1));
+            let continues = i > 0 && parents_idx[i].len() == 1 && parents_idx[i][0] == i - 1;
+            if !continues {
+                seg_first.push(i);
+            }
+            seg_of[i] = seg_first.len() as u32 - 1;
+            offset_of[i] = if continues { offset_of[i - 1] + 1 } else { 0 };
+        }
+        let nseg = seg_first.len();
+        let mut closure: Vec<Vec<(u32, u32)>> = Vec::with_capacity(nseg);
+        let mut total = 0usize;
+        let mut capped = false;
+        for (s, &f) in seg_first.iter().enumerate() {
+            let mut map: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+            map.insert(s as u32, 0);
+            for &p in &parents_idx[f] {
+                let ps = seg_of[p];
+                let po = offset_of[p];
+                for &(cs, co) in &closure[ps as usize] {
+                    #[cfg(test)]
+                    SEG_BUILD_OPS.with(|c| c.set(c.get() + 1));
+                    let e = map.entry(cs).or_insert(0);
+                    *e = (*e).max(co);
+                }
+                let e = map.entry(ps).or_insert(0);
+                *e = (*e).max(po);
+                if map.len() > cap {
+                    capped = true;
+                    break;
+                }
+            }
+            if capped {
+                break;
+            }
+            total += map.len();
+            if total > cap {
+                capped = true;
+                break;
+            }
+            closure.push(map.into_iter().collect());
+        }
+        SegmentIndex {
+            seg_of,
+            offset_of,
+            closure,
+            capped,
+        }
+    }
+
+    /// Is op `x` an ancestor of (or equal to) op `y`? Both are Kahn
+    /// indices. Only call when the build was not capped.
+    fn is_ancestor(&self, x: usize, y: usize) -> bool {
+        let sx = self.seg_of[x];
+        let sy = self.seg_of[y];
+        if sx == sy {
+            return self.offset_of[x] <= self.offset_of[y];
+        }
+        let ox = self.offset_of[x];
+        let cl = &self.closure[sy as usize];
+        match cl.binary_search_by_key(&sx, |&(s, _)| s) {
+            Ok(i) => ox <= cl[i].1,
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn memory_bytes(&self) -> usize {
+        self.seg_of.len() * 4
+            + self.offset_of.len() * 4
+            + self.closure.iter().map(|c| c.len() * 8 + 24).sum::<usize>()
+            + 24
+    }
+}
+
+/// A6 (founder): conflict tips for one item via the segment index — the
+/// per-item recurrence over the item's OWN ops, equivalent to the
+/// range-walk DP in item_tips_fast (kept below as the cap fallback).
+///
+/// Equivalence argument: bad() flows down every edge in all cases (for a
+/// non-X op bad(M) is the union of its parents' bad; for an X op it is a
+/// superset of each parent's bad), so s(M) = a(M) minus the union of
+/// bad(l) over the X-op ancestors l of M — only X-op ancestors' bad
+/// matters. The recurrence below computes exactly that with ancestry
+/// queries instead of walking the index range:
+///   anc_i  = { xj : j < i, xj in H(xi) }        (k ancestry queries)
+///   S_i    = anc_i minus OR of bad_l over l in anc_i
+///   Resolve or |S_i| = 1 -> sup = (Resolve ? anc_i : S_i), bad_i = anc_i
+///   otherwise           -> sup = {},           bad_i = anc_i minus S_i
+///   tips   = ops of the item in no sup_l
+/// Cost per item: O(k^2 log|closure| + k^2 x words) instead of
+/// O(range x parents x words) — on a long shared history the range is the
+/// whole vault while k is the item's own version count.
+fn item_tips_segmented(
+    sorted: &[OpHash],
+    index: &BTreeMap<OpHash, usize>,
+    is_resolve: &[bool],
+    seg: &SegmentIndex,
+) -> Vec<OpHash> {
+    let k = sorted.len();
+    let words = k.div_ceil(64);
+    let idx: Vec<usize> = sorted.iter().map(|h| index[h]).collect();
+    let mut anc: Vec<u64> = vec![0; k * words];
+    let mut bad: Vec<u64> = vec![0; k * words];
+    let mut sup_acc: Vec<u64> = vec![0; words];
+    for i in 0..k {
+        let row = i * words;
+        for j in 0..i {
+            #[cfg(test)]
+            ANCESTRY_QUERIES.with(|c| c.set(c.get() + 1));
+            if seg.is_ancestor(idx[j], idx[i]) {
+                anc[row + j / 64] |= 1u64 << (j % 64);
+            }
+        }
+        // S_i = anc_i minus OR of bad_l over the ancestors l.
+        let mut s: Vec<u64> = anc[row..row + words].to_vec();
+        for l in 0..i {
+            if anc[row + l / 64] & (1u64 << (l % 64)) != 0 {
+                let lrow = l * words;
+                for w in 0..words {
+                    s[w] &= !bad[lrow + w];
+                    #[cfg(test)]
+                    SEG_WORD_OPS.with(|c| c.set(c.get() + 1));
+                }
+            }
+        }
+        let cnt: u32 = s.iter().map(|w| w.count_ones()).sum();
+        if is_resolve[idx[i]] || cnt == 1 {
+            // Supersede: a Resolve supersedes every version in its own
+            // history; exactly one open version -> supersede that one.
+            // O_i = {i}, so bad_i = anc_i.
+            for w in 0..words {
+                let add = if is_resolve[idx[i]] {
+                    anc[row + w]
+                } else {
+                    s[w]
+                };
+                sup_acc[w] |= add;
+                #[cfg(test)]
+                SEG_WORD_OPS.with(|c| c.set(c.get() + 1));
+            }
+            bad[row..row + words].copy_from_slice(&anc[row..row + words]);
+        } else {
+            // Two or more open versions: supersede NOTHING; O_i = S_i + {i},
+            // so bad_i = anc_i minus S_i.
+            for w in 0..words {
+                bad[row + w] = anc[row + w] & !s[w];
+                #[cfg(test)]
+                SEG_WORD_OPS.with(|c| c.set(c.get() + 1));
+            }
+        }
+    }
+    let mut tips = Vec::new();
+    for j in 0..k {
+        if sup_acc[j / 64] & (1u64 << (j % 64)) == 0 {
+            tips.push(sorted[j]);
+        }
+    }
+    tips
+}
+
 /// A1: the reference tips computation, written DIRECTLY from the SPEC 6.6
 /// definition and sharing no helper with the fast pass. Test-only; the
 /// equivalence test compares the fast pass against this on many fixed-seed
@@ -815,6 +1076,7 @@ mod tests {
     }
 
     struct Fixture {
+        identity: SigningKeyPair,
         registry: DeviceRegistry,
         vk: VaultKey,
         dag: Dag,
@@ -846,6 +1108,7 @@ mod tests {
                     .expect("certify");
             }
             Self {
+                identity,
                 registry,
                 vk: VaultKey::from_bytes([3u8; 32]),
                 dag: Dag::new(VAULT),
@@ -3448,6 +3711,30 @@ mod tests {
                 }
             }
         }
+        // A6: the two fast paths must agree with each other (and through
+        // the comparison above with the reference) on every random history.
+        FORCE_RANGE_WALK.with(|c| c.set(true));
+        let state_rw = materialise(&f.dag, &f.vk).expect("materialise rw");
+        FORCE_RANGE_WALK.with(|c| c.set(false));
+        let proj = |st: &VaultState| -> Vec<([u8; 16], Vec<OpHash>)> {
+            let mut v: Vec<([u8; 16], Vec<OpHash>)> = st
+                .conflicts()
+                .iter()
+                .map(|c| {
+                    let mut hs: Vec<OpHash> = c.versions.iter().map(|v| v.op_hash).collect();
+                    hs.sort();
+                    (c.item_id, hs)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            proj(&state),
+            proj(&state_rw),
+            "seed {seed}: segmented and range-walk fast paths disagree"
+        );
+
         (between, join)
     }
 
@@ -3533,18 +3820,57 @@ mod tests {
                 .filter(|p| reachable.contains(*p))
                 .count() as u64;
         }
+        // A6: the work counter is path-dependent; both paths are tested.
+        // Range-walk path (forced): each edge relaxed at most once per
+        // multi-op item — the 1.8 property, unchanged.
+        FORCE_RANGE_WALK.with(|c| c.set(true));
         DP_EDGE_RELAXATIONS.with(|c| c.set(0));
-        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let state_rw = materialise(&f.dag, &f.vk).expect("materialise rw");
+        FORCE_RANGE_WALK.with(|c| c.set(false));
         let relaxations = DP_EDGE_RELAXATIONS.with(|c| c.get());
-        // Upper bound: each edge is relaxed at most once per multi-op
-        // item. The 1.8b index-range restriction and the early exit can
-        // only reduce the count further, never increase it.
         assert!(
             relaxations <= 3 * edges,
             "each edge relaxed at most once per multi-op item: got {relaxations} for {edges} edges"
         );
         assert!(relaxations > 0, "the pass did real work on a branching DAG");
+
+        // Segmented path: each pair of an item's ops is ancestry-queried at
+        // most once (k^2 per item) and the word-ops stay bounded by
+        // pairs x words plus the per-op supersede loops.
+        FORCE_SEGMENTED.with(|c| c.set(true));
+        ANCESTRY_QUERIES.with(|c| c.set(0));
+        SEG_WORD_OPS.with(|c| c.set(0));
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        FORCE_SEGMENTED.with(|c| c.set(false));
+        let queries = ANCESTRY_QUERIES.with(|c| c.get());
+        let word_ops = SEG_WORD_OPS.with(|c| c.get());
+        // 3 items x k=4 ops: k^2 = 16 pairs per item, words = 1.
+        let pair_bound: u64 = 3 * 16;
+        let word_bound: u64 = 3 * (16 + 2 * 4);
+        assert!(
+            queries > 0 && queries <= pair_bound,
+            "each pair queried at most once: got {queries} for bound {pair_bound}"
+        );
+        assert!(
+            word_ops <= word_bound,
+            "word ops bounded: got {word_ops} for bound {word_bound}"
+        );
         assert_eq!(state.conflicts().len(), 3, "each star item conflicts");
+        // Both fast paths agree on this branching DAG.
+        let proj = |st: &VaultState| -> Vec<([u8; 16], Vec<OpHash>)> {
+            let mut v: Vec<([u8; 16], Vec<OpHash>)> = st
+                .conflicts()
+                .iter()
+                .map(|c| {
+                    let mut hs: Vec<OpHash> = c.versions.iter().map(|v| v.op_hash).collect();
+                    hs.sort();
+                    (c.item_id, hs)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(proj(&state), proj(&state_rw), "fast paths disagree");
     }
 
     /// Helper for large histories: like op_for but with a full 16-byte
@@ -3674,7 +4000,7 @@ mod tests {
     /// 1.8b helper: build one realistic history shape and return
     /// (ops, edge relaxations of the conflict pass). All ops are real
     /// signed ops, so this measures the production pass end to end.
-    fn count_shape(shape: &str, items_n: usize) -> (usize, u64, usize) {
+    fn count_shape(shape: &str, items_n: usize) -> (usize, u64, u64, usize) {
         fn add(
             f: &mut Fixture,
             counter: &mut u32,
@@ -3908,13 +4234,152 @@ mod tests {
         let reachable = f.dag.reachable_from(&heads).expect("reachable");
         let ops = reachable.len();
         DP_EDGE_RELAXATIONS.with(|c| c.set(0));
+        ANCESTRY_QUERIES.with(|c| c.set(0));
+        SEG_WORD_OPS.with(|c| c.set(0));
+        SEG_BUILD_OPS.with(|c| c.set(0));
         let state = materialise(&f.dag, &f.vk).expect("materialise");
-        let relaxations = DP_EDGE_RELAXATIONS.with(|c| c.get());
+        // A6: pass work (range-walk relaxations + segmented queries/word
+        // ops) and the one-time segment build are counted separately.
+        let pass_work = DP_EDGE_RELAXATIONS.with(|c| c.get())
+            + ANCESTRY_QUERIES.with(|c| c.get())
+            + SEG_WORD_OPS.with(|c| c.get());
+        let build_ops = SEG_BUILD_OPS.with(|c| c.get());
         let n_conflicts = state.conflicts().len();
         println!(
-            "GROWTH shape={shape} items={items_n} ops={ops} relaxations={relaxations} conflicts={n_conflicts}"
+            "GROWTH shape={shape} items={items_n} ops={ops} pass_work={pass_work} build_ops={build_ops} conflicts={n_conflicts}"
         );
-        (ops, relaxations, n_conflicts)
+        (ops, pass_work + build_ops, pass_work, n_conflicts)
+    }
+
+    /// Compares a materialise result with the definition-direct reference
+    /// for every multi-op item (A6 cap test helper).
+    fn assert_matches_reference(f: &Fixture, state: &VaultState) {
+        let mut item_ops: BTreeMap<[u8; 16], Vec<OpHash>> = BTreeMap::new();
+        let heads = f.dag.heads().to_vec();
+        for h in f.dag.reachable_from(&heads).expect("reachable") {
+            if let Some(it) = f.dag.get(&h).expect("op").op().item_id() {
+                item_ops.entry(*it).or_default().push(h);
+            }
+        }
+        let mut expected = 0usize;
+        for (item_id, ops) in &item_ops {
+            if ops.len() <= 1 {
+                continue;
+            }
+            let mut reference = item_tips_reference(&f.dag, ops);
+            reference.sort();
+            let produced: Option<Vec<OpHash>> = state
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == *item_id)
+                .map(|c| {
+                    let mut v: Vec<OpHash> = c.versions.iter().map(|v| v.op_hash).collect();
+                    v.sort();
+                    v
+                });
+            if reference.len() > 1 {
+                expected += 1;
+                assert_eq!(
+                    produced.as_ref(),
+                    Some(&reference),
+                    "item conflict versions differ from the reference"
+                );
+            } else {
+                assert!(
+                    produced.is_none(),
+                    "conflict reported but the reference finds a single tip"
+                );
+            }
+        }
+        assert_eq!(
+            state.conflicts().len(),
+            expected,
+            "conflict count differs from the reference"
+        );
+    }
+
+    /// A6 (founder): the segment-closure memory cap, both sides. A ladder
+    /// history where every op joins the two previous ops makes the closures
+    /// quadratic in the segment count (n(n+1)/2 entries). Under the cap the
+    /// segmented path runs; over it the build stops and every item falls
+    /// back to the range-walk path. Both sides must match the reference,
+    /// and a genuinely conflicted item is included so the comparison is
+    /// not vacuous.
+    #[test]
+    fn segment_cap_falls_back_and_both_sides_match_the_reference() {
+        fn ladder(f: &mut Fixture, n: usize, items: usize) -> Vec<OpHash> {
+            let mut hashes: Vec<OpHash> = Vec::with_capacity(n);
+            let mut counter = 1u32;
+            for i in 0..n {
+                let parents: Vec<OpHash> = match i {
+                    0 => vec![],
+                    1 => vec![hashes[0]],
+                    _ => vec![hashes[i - 1], hashes[i - 2]],
+                };
+                let mut item = [0u8; 16];
+                item[..4].copy_from_slice(&((i % items) as u32).to_le_bytes());
+                item[15] = 0x77;
+                let kind = if i == 0 {
+                    OpKind::Create
+                } else {
+                    OpKind::Update
+                };
+                let body = item_bytes("T", &demo_password());
+                let h = op_full(f, item, counter, parents, (i + 1) as u64, kind, &body);
+                counter += 1;
+                hashes.push(h);
+            }
+            // One genuinely conflicted item: two concurrent versions.
+            let mut xid = [0u8; 16];
+            xid[0] = 0xEE;
+            xid[15] = 0x99;
+            let body = item_bytes("T", &demo_password());
+            op_full(f, xid, counter, vec![hashes[5]], 7, OpKind::Update, &body);
+            op_full(
+                f,
+                xid,
+                counter + 1,
+                vec![hashes[10]],
+                12,
+                OpKind::Update,
+                &body,
+            );
+            hashes
+        }
+
+        // Under the cap: n=1200 -> ~720k closure entries < 1_000_000.
+        let mut f = Fixture::new();
+        ladder(&mut f, 1200, 60);
+        RANGE_WALK_USED.with(|c| c.set(0));
+        PEAK_SEGMENT_BYTES.with(|c| c.set(0));
+        let state = materialise(&f.dag, &f.vk).expect("materialise under cap");
+        let used = RANGE_WALK_USED.with(|c| c.get());
+        let peak = PEAK_SEGMENT_BYTES.with(|c| c.get());
+        println!(
+            "CAP under: range_walk_items={used} peak_segment_bytes={peak} conflicts={}",
+            state.conflicts().len()
+        );
+        assert_eq!(used, 0, "under the cap the segmented path must be used");
+        assert!(peak > 0, "segment memory must be measured");
+        assert_eq!(state.conflicts().len(), 1, "the conflicted item conflicts");
+        assert_matches_reference(&f, &state);
+
+        // Over the cap: n=1500 -> ~1.13M entries > 1_000_000 -> fallback.
+        let mut f2 = Fixture::new();
+        ladder(&mut f2, 1500, 60);
+        RANGE_WALK_USED.with(|c| c.set(0));
+        let state2 = materialise(&f2.dag, &f2.vk).expect("materialise over cap");
+        let used2 = RANGE_WALK_USED.with(|c| c.get());
+        println!(
+            "CAP over: range_walk_items={used2} conflicts={}",
+            state2.conflicts().len()
+        );
+        assert!(
+            used2 > 0,
+            "over the cap the range-walk fallback must be used"
+        );
+        assert_eq!(state2.conflicts().len(), 1, "the conflicted item conflicts");
+        assert_matches_reference(&f2, &state2);
     }
 
     /// 1.8b (founder): operation-count growth check, not a timing test.
@@ -3929,46 +4394,47 @@ mod tests {
     #[test]
     #[ignore = "benchmark-scale op-count test; run in release (see doc comment)"]
     fn conflict_pass_growth_is_roughly_linear() {
-        for shape in ["sequential", "parallel", "interleaved", "star"] {
+        // A6 (founder): interleaved_branch (one branch in a long near-chain)
+        // is now ASSERTED, not just printed — the segmented path must keep
+        // it linear so it can no longer grow x4 unnoticed. Before A6 it was
+        // the documented super-linear shape (exactly x4 per doubling).
+        for shape in [
+            "sequential",
+            "parallel",
+            "interleaved",
+            "star",
+            "interleaved_branch",
+        ] {
             let mut prev: Option<(usize, u64)> = None;
             for items_n in [1000usize, 2000, 4000, 8000] {
-                let (ops, relaxations, n_conflicts) = count_shape(shape, items_n);
+                let (ops, work, pass_work, n_conflicts) = count_shape(shape, items_n);
                 if shape == "interleaved" {
                     // A pure chain: the fast path must find zero conflicts
-                    // and do zero edge relaxations.
+                    // and do zero per-item pass work (the one-time segment
+                    // build is O(n) and counted in `work`).
                     assert_eq!(n_conflicts, 0, "interleaved chain must not conflict");
-                    assert_eq!(relaxations, 0, "interleaved chain must skip the DP");
+                    assert_eq!(
+                        pass_work, 0,
+                        "interleaved chain must skip the per-item pass"
+                    );
                 }
                 if let Some((prev_ops, prev_count)) = prev {
                     let ops_ratio = ops as f64 / prev_ops as f64;
                     let count_ratio = if prev_count == 0 {
                         1.0
                     } else {
-                        relaxations as f64 / prev_count as f64
+                        work as f64 / prev_count as f64
                     };
                     println!(
-                        "GROWTH shape={shape} ops {prev_ops}->{ops} (x{ops_ratio:.2}) relaxations x{count_ratio:.2}"
+                        "GROWTH shape={shape} ops {prev_ops}->{ops} (x{ops_ratio:.2}) work x{count_ratio:.2}"
                     );
                     assert!(
                         count_ratio <= 1.5 * ops_ratio,
-                        "shape {shape}: relaxations grew x{count_ratio:.2} while ops grew x{ops_ratio:.2} — super-linear"
+                        "shape {shape}: work grew x{count_ratio:.2} while ops grew x{ops_ratio:.2} — super-linear"
                     );
                 }
-                prev = Some((ops, relaxations));
+                prev = Some((ops, work));
             }
-        }
-        // Known super-linear shape, measured for the record (founder 1.8b:
-        // "if roughly linear growth is impossible for some shape, name the
-        // shape, show the numbers and explain why"). One branch anywhere in
-        // a long near-chain defeats the single-chain skip; every item's
-        // versions then sit far apart in the topological order, and proving
-        // that a version is a tip requires walking its whole index range.
-        // The numbers are printed, not asserted; see the PR description.
-        for items_n in [1000usize, 2000, 4000] {
-            let (ops, relaxations, _) = count_shape("interleaved_branch", items_n);
-            println!(
-                "GROWTH shape=interleaved_branch items={items_n} ops={ops} relaxations={relaxations} (documented super-linear shape)"
-            );
         }
     }
 
@@ -4013,12 +4479,23 @@ mod tests {
             let tips = TIPS_NANOS.with(|c| c.get());
             let decrypt = DECRYPT_NANOS.with(|c| c.get());
             let peak = PEAK_SCRATCH_BYTES.with(|c| c.get());
+            let seg_peak = PEAK_SEGMENT_BYTES.with(|c| c.get());
+            let rw = RANGE_WALK_USED.with(|c| c.get());
             println!(
-                "A1MEASURE shape={label} ops={ops} total={total:?} conflict_pass={}us decrypt={}us peak_scratch={}bytes",
+                "A1MEASURE shape={label} ops={ops} total={total:?} conflict_pass={}us decrypt={}us peak_scratch={}bytes peak_segment={}bytes range_walk_items={rw}",
                 tips / 1000,
                 decrypt / 1000,
-                peak
+                peak,
+                seg_peak
             );
+        }
+
+        fn reset_counters() {
+            PEAK_SCRATCH_BYTES.with(|c| c.set(0));
+            PEAK_SEGMENT_BYTES.with(|c| c.set(0));
+            TIPS_NANOS.with(|c| c.set(0));
+            DECRYPT_NANOS.with(|c| c.set(0));
+            RANGE_WALK_USED.with(|c| c.set(0));
         }
 
         // Shape A: 5,000 items x 6 versions in one long shared chain plus
@@ -4118,6 +4595,195 @@ mod tests {
             let _state = materialise(&f.dag, &f.vk).expect("materialise");
             let total = t.elapsed();
             report(&f, "1x1000+1branch", total);
+        }
+
+        // Shapes C and D (founder): the review's 1,000 x 5 and 5,000 x 3
+        // shapes — a long shared chain plus one branch op.
+        fn chain_shape(items_n: usize, rounds: usize) -> Fixture {
+            let mut f = Fixture::new();
+            let mut counter = 1u32;
+            let mut lamports: BTreeMap<OpHash, u64> = BTreeMap::new();
+            let mut prev: Option<OpHash> = None;
+            let mut middle: Option<OpHash> = None;
+            for round in 0..rounds {
+                for i in 0..items_n {
+                    let parents = match prev {
+                        None => vec![],
+                        Some(p) => vec![p],
+                    };
+                    let kind = if round == 0 {
+                        OpKind::Create
+                    } else {
+                        OpKind::Update
+                    };
+                    let h = add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item_id(i),
+                        parents,
+                        kind,
+                    );
+                    if round == 1 && i == items_n / 2 {
+                        middle = Some(h);
+                    }
+                    prev = Some(h);
+                }
+            }
+            if let Some(m) = middle {
+                add(
+                    &mut f,
+                    &mut counter,
+                    &mut lamports,
+                    item_id(0),
+                    vec![m],
+                    OpKind::Update,
+                );
+            }
+            f
+        }
+        for (items_n, rounds, label) in [
+            (1000usize, 5usize, "1000x5+1branch"),
+            (5000usize, 3usize, "5000x3+1branch"),
+        ] {
+            let f = chain_shape(items_n, rounds);
+            reset_counters();
+            let t = std::time::Instant::now();
+            let _state = materialise(&f.dag, &f.vk).expect("materialise");
+            let total = t.elapsed();
+            report(&f, label, total);
+        }
+
+        // Shape E (founder): 5,000 x 6 with THREE devices that branch and
+        // join 100 times. Chain ops are signed round-robin by three
+        // devices; 100 extra join ops each merge two distant chain points.
+        #[allow(clippy::too_many_arguments)]
+        fn add3(
+            f: &mut Fixture,
+            registry: &DeviceRegistry,
+            keys: &[(SigningKeyPair, [u8; 16])],
+            counter: &mut u32,
+            lamports: &mut BTreeMap<OpHash, u64>,
+            item: [u8; 16],
+            parents: Vec<OpHash>,
+            kind: OpKind,
+            dev: usize,
+        ) -> OpHash {
+            let lamport = if parents.is_empty() {
+                1
+            } else {
+                parents
+                    .iter()
+                    .map(|h| lamports.get(h).copied().unwrap_or(1))
+                    .max()
+                    .unwrap_or(1)
+                    + 1
+            };
+            let body = item_bytes("T", &demo_password());
+            let mut op_id = [0u8; 16];
+            op_id[..4].copy_from_slice(&counter.to_le_bytes());
+            let env = Op::seal_payload(&f.vk, &VAULT, &item, kind, &body).expect("seal");
+            let (key, dev_id) = &keys[dev];
+            let op = Op::new(
+                VAULT,
+                op_id,
+                parents,
+                lamport,
+                *dev_id,
+                at("2026-11-05T10:00:00Z"),
+                kind,
+                Some(item),
+                env,
+            )
+            .expect("op")
+            .sign(key)
+            .expect("sign");
+            *counter += 1;
+            let h = op.hash().expect("hash");
+            lamports.insert(h, lamport);
+            f.dag.add(op, registry).expect("add");
+            h
+        }
+        {
+            let items_n = 5000usize;
+            let rounds = 6usize;
+            let mut f = Fixture::new();
+            let dev_c = SigningKeyPair::from_seed([4u8; 32]);
+            let id_c = [0x0Cu8; 16];
+            let cert_c = DeviceCertificate::create(
+                &f.identity,
+                ACCOUNT,
+                id_c,
+                dev_c.public_bytes(),
+                at("2026-11-05T09:00:00Z"),
+            )
+            .expect("cert c");
+            let mut registry3 = f.registry.clone();
+            registry3
+                .certify(&cert_c, &at("2026-11-05T09:30:00Z"))
+                .expect("certify c");
+            let keys: Vec<(SigningKeyPair, [u8; 16])> = vec![
+                (SigningKeyPair::from_seed([2u8; 32]), f.id_a),
+                (SigningKeyPair::from_seed([3u8; 32]), f.id_b),
+                (dev_c, id_c),
+            ];
+            let mut counter = 1u32;
+            let mut lamports: BTreeMap<OpHash, u64> = BTreeMap::new();
+            let mut chain: Vec<OpHash> = Vec::new();
+            let mut prev: Option<OpHash> = None;
+            for round in 0..rounds {
+                for i in 0..items_n {
+                    let parents = match prev {
+                        None => vec![],
+                        Some(p) => vec![p],
+                    };
+                    let kind = if round == 0 {
+                        OpKind::Create
+                    } else {
+                        OpKind::Update
+                    };
+                    let dev = (round * items_n + i) % 3;
+                    let h = add3(
+                        &mut f,
+                        &registry3,
+                        &keys,
+                        &mut counter,
+                        &mut lamports,
+                        item_id(i),
+                        parents,
+                        kind,
+                        dev,
+                    );
+                    chain.push(h);
+                    prev = Some(h);
+                }
+            }
+            let clen = chain.len();
+            for j in 0..100usize {
+                let p1 = chain[(j * 137 + 11) % clen];
+                let p2 = chain[(j * 271 + 503) % clen];
+                let parents = if p1 == p2 { vec![p1] } else { vec![p1, p2] };
+                add3(
+                    &mut f,
+                    &registry3,
+                    &keys,
+                    &mut counter,
+                    &mut lamports,
+                    item_id(j),
+                    parents,
+                    OpKind::Update,
+                    j % 3,
+                );
+            }
+            reset_counters();
+            let t = std::time::Instant::now();
+            let state = materialise(&f.dag, &f.vk).expect("materialise");
+            let total = t.elapsed();
+            println!(
+                "A1MEASURE shape=5000x6-3dev-100joins conflicts={}",
+                state.conflicts().len()
+            );
+            report(&f, "5000x6-3dev-100joins", total);
         }
     }
 }
