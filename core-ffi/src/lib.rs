@@ -1649,6 +1649,102 @@ mod tests {
         assert_eq!(before, after, "a refused op is never stored");
     }
 
+    /// A2 test helper: fork `item_id` into two sibling Update ops (an open
+    /// conflict), the way two devices editing offline would. Both ops share
+    /// the same parents and Lamport clock; each is signed by this device and
+    /// stored, so a later open_vault loads them and materialise reports the
+    /// conflict.
+    fn fork_item(
+        client: &VaultClient,
+        item_id: [u8; 16],
+        title_a: &str,
+        title_b: &str,
+    ) -> FResult<()> {
+        client.with_app(|app| {
+            let (session, mut ctx) = open_vault(app)?;
+            let parents = ctx.dag.heads();
+            let lamport = ctx.dag.lamport_max() + 1;
+            let now = now_ts()?;
+            let existing = session
+                .items
+                .iter()
+                .find(|i| *i.id() == item_id)
+                .ok_or(FfiError::NoItem)?
+                .clone();
+            for title in [title_a, title_b] {
+                let mut item = existing.clone();
+                item.set_field("title", title, &now)
+                    .map_err(FfiError::from)?;
+                let payload = item.to_payload_bytes().map_err(FfiError::from)?;
+                let envelope =
+                    Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
+                        .map_err(FfiError::from)?;
+                let op_id: [u8; 16] =
+                    studge_core::crypto::random::array().map_err(FfiError::from)?;
+                let stored = Op::new(
+                    ctx.vault_id,
+                    op_id,
+                    parents.clone(),
+                    lamport,
+                    session.device_id,
+                    now.clone(),
+                    OpKind::Update,
+                    Some(item_id),
+                    envelope,
+                )
+                .map_err(FfiError::from)?
+                .sign(&session.device_key())
+                .map_err(FfiError::from)?;
+                ctx.dag
+                    .add(stored.clone(), &ctx.devices)
+                    .map_err(|_| FfiError::OpRejected)?;
+                app.store.put_op(&stored).map_err(FfiError::from)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A2: the plain update and delete guards in this client refuse a
+    /// conflicted item with the clear ItemConflicted error (these guard
+    /// tests did not exist before A2).
+    #[test]
+    fn update_and_delete_refuse_a_conflicted_item() {
+        let (client, _init) = unlocked_client();
+        let summary = client
+            .add_item(login_input("A", &demo_value()))
+            .expect("add item");
+        let login_id: [u8; 16] = hex_decode(&summary.id)
+            .expect("hex")
+            .try_into()
+            .expect("id");
+        fork_item(&client, login_id, "B", "C").expect("fork");
+
+        match client.update_item(summary.id.clone(), login_input("D", &demo_value())) {
+            Err(FfiError::ItemConflicted) => {}
+            Err(_) => panic!("update refused with a different error"),
+            Ok(_) => panic!("update must refuse a conflicted item, got Ok"),
+        }
+        match client.delete_item(summary.id.clone()) {
+            Err(FfiError::ItemConflicted) => {}
+            Err(_) => panic!("delete refused with a different error"),
+            Ok(_) => panic!("delete must refuse a conflicted item, got Ok"),
+        }
+        // Both competing versions are still there and the item is readable.
+        client
+            .with_app(|app| {
+                let (_, ctx) = open_vault(app)?;
+                let state = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+                let conflict = state
+                    .conflicts()
+                    .iter()
+                    .find(|c| c.item_id == login_id)
+                    .expect("conflict still open");
+                assert_eq!(conflict.versions.len(), 2);
+                Ok(())
+            })
+            .expect("with_app");
+    }
+
     /// 1.7: load_dag counts rejected ops (they stay on disk, the valid ops
     /// still load), is stable across reopen, and honours the saved
     /// acceptance marks so an accepted op is not re-judged later.
