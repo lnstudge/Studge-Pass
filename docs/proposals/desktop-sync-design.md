@@ -10,10 +10,49 @@ works; the relay security review must be finished before any real user can
 sync. The 2026-12-24 answers to D-S1..D-S8 are recorded in §13, the twelve
 code corrections the founder listed are verified and incorporated throughout
 (each marked "correction n"), and the build order is now S1..S9 (§12).
+Updated 2026-12-27 with the founder's corrections 2.1-2.10: a separate
+login-params call before login/start (2.1); vault keys wrapped under the
+Account Key per vault and key epoch (2.2); lockout counts every start (2.3);
+clock-independent expiry (2.4); 10-digit approval code (2.5); the nonce rule
+and the flow-(b) alert caveat (2.6); flow (b) renamed (2.7); the signed
+revocation record required before device removal ships (2.8); the 25-digit
+recovery confirmation code (2.9); and the plain-English summary below (2.10).
 
 Related: issue #100 (Android sync options), SPEC §3.2, §7, §12.2,
 D-0114 (folder layout), D-1311 (Android sync deferral), THREAT_MODEL
 (relay-as-attacker rows, R-0106, R-0110).
+
+## Plain-English summary — what signing in looks like (added 2026-12-27)
+
+**Signing in on a new computer when you still have an old one.** You install
+Studge Pass on the new computer and enter your Account ID, your Secret Key and
+your master password. The app shows a short code of ten digits. You type those
+digits on your old computer (in person or over the phone). The old computer
+checks the code itself — the server never sees it — and only then adds the new
+computer to your account. Until that happens the new computer can do nothing
+with your vault: it cannot read your passwords and the server will not hand
+them over. Three wrong entries cancel the request and you start again. After
+approval the new computer downloads your encrypted vault and shows a "not yet
+verified" note until you compare a short fingerprint with your old computer,
+so a dishonest server cannot feed you an old copy of your vault unnoticed.
+
+**Signing in when no old computer is left.** The same sign-in screen offers a
+second path that needs your Secret Key and master password together. Because
+the server cannot know that no old computer exists, this path is always
+available — which means someone who has both your Secret Key and your password
+could use it too. Your other computers will show an alert naming the new
+device; a dishonest server may hide or delay that alert, so treat it as a
+warning, not a guarantee. This path exists for the day your last computer
+dies.
+
+**Recovering your account with guardians.** If you lose your Secret Key as
+well, your chosen guardians help you. Each guardian types a long code — 25
+digits in five groups — that their app computes from the recovery request. The
+code needs no secret and stays safe even if the server sees it. One approval
+per guardian, within 72 hours; a typing mistake simply lets them try again.
+
+In all three cases the server only ever stores ciphertext: it never sees your
+master password, your Secret Key, your vault keys, or any of your passwords.
 
 ## 1. Goals and non-goals
 
@@ -113,7 +152,15 @@ Missing:
   the earlier "KT append on removal" claim is withdrawn. A removed device
   **keeps everything it already had**, and with a dishonest server it could
   also read later changes, because keys are not rotated on removal — said
-  plainly in the UI. The relay must not hide a revocation by serving an old
+  plainly in the UI. **(Removal control, required 2026-12-27 — planned in
+  §12 S5/S9.)** Device removal must not ship without a **signed revocation
+  record that names the last accepted ops of the removed device**: ops in
+  that history are accepted; every other op from that device is refused
+  whatever its date, and shown to the user. This one control fixes both
+  R-0107 (backdated ops from a stolen device together with a dishonest relay)
+  and the case of a device with a fast clock that is later removed. R-0107
+  stays **high and open** until it is built; it is **REQUIRED before device
+  removal ships and before real users**. The relay must not hide a revocation by serving an old
   account bundle (client verifies bundle freshness against the KT log and
   signed heads). Key rotation on removal is proposed as a separate design
   (decision in §13, scheduled with S9).
@@ -126,16 +173,20 @@ this updated section. Both flows need relay changes (pending-request storage,
 limited pending sessions, bundle release rules, recovery commitment) and are
 scheduled in S5.
 
-**Login order, salt and KDF parameters (change 1).** The client needs
-`account_salt` and the KDF parameters *before* it can compute the OPAQUE
-secret, but `LoginStartOut` today returns only `credential_response`. S5
-defines the order: `POST /v1/login/start` takes `account_id` and returns
-`{account_salt, kdf_params, credential_response}` (or a dedicated salt endpoint
-called first). **Unknown accounts get a stable fake salt** (same shape, same
-timing — e.g. derived from a relay server secret over the account id) so nobody
-can test which accounts exist (D-0113). The client **refuses KDF parameters
-weaker than our minimum** (the Argon2id floor of SPEC §6) — a relay downgrading
-them is refused client-side.
+**Login order, salt and KDF parameters (change 1, corrected 2026-12-27).**
+The client needs `account_salt` and the KDF parameters *before* it can compute
+the OPAQUE secret, and `LoginStartIn` already carries the OPAQUE
+`credential_request` — so **one request cannot work**: the salt must arrive in
+a **separate call before** `login/start`. S5 defines: `POST /v1/login/params`
+takes `account_id` and returns `{account_salt, kdf_params}`; only then does the
+client derive the OPAQUE secret and send `POST /v1/login/start` with the
+credential request. (The earlier option "login/start returns the salt" is
+removed — it cannot work.) **Unknown accounts get the same stable fake salt
+AND the same KDF parameters as normal accounts** (fake salt derived from a
+relay server secret over the account id, same shape and timing) so nobody can
+test which accounts exist (D-0113). The client **refuses KDF parameters weaker
+than the floor of SPEC §4.3** — a relay downgrading them is refused
+client-side.
 
 **Flow (a) — an existing device is available (approval flow).**
 
@@ -147,6 +198,13 @@ them is refused client-side.
    expiry, device_name}`. The request goes to the relay, which stores it and
    serves it to the account's other sessions. The relay never sees the
    approval code.
+   **(Nonce — replaces SPEC §4.7, 2026-12-27.)** SPEC §4.7 says the
+   *approving* device issues the nonce; the new flow replaces that rule: the
+   **new device** generates the nonce inside its enrolment request, because
+   the approving device has not seen the request yet. Freshness is enforced by
+   the relay (single-use `request_id`, one open request per account) and by
+   the approving device, which refuses a request whose nonce it has already
+   seen.
 3. **Approval code (changes 2 and 3).** The new device shows a code; the user
    **types** it on the existing device; the compare is constant-time; only
    then is the device certificate signed. **No auto-approve. The code is never
@@ -159,12 +217,16 @@ them is refused client-side.
    device name and the account identity key. Because both devices hold the
    Secret Key and the relay does not, the code (i) **proves the new device
    holds the Secret Key** and (ii) cannot be ground out by the relay (it cannot
-   compute the HMAC). Rendered long enough to be unguessable online (e.g. 6
-   words from a 2048-word list, ≈66 bits); **at most 3 wrong entries, then the
-   request is cancelled**. If an attacker has **both** the Secret Key and the
+   compute the HMAC). **At most 3 wrong entries, then the request is
+   cancelled.** If an attacker has **both** the Secret Key and the
    relay, they can compute valid codes and enrol devices — Secret Key
    compromise is already game over for vault decryption, and this section says
-   so plainly: the typed code adds no protection in that case.
+   so plainly: the typed code adds no protection in that case. **Rendered as
+   10 decimal digits** (founder decision 2026-12-27): the code is keyed with
+   the Secret Key so the relay cannot compute or grind it, and the old device
+   allows only 3 tries — 10 digits against 3 online tries is ample, and digits
+   work for people in every language, unlike word lists. (The earlier
+   6-word rendering is dropped.)
 4. The existing device, on its next sync, pulls the pending request, verifies
    the typed code (constant time) against its own computation, shows the
    requesting device's name, and on approval signs the device certificate
@@ -180,13 +242,15 @@ them is refused client-side.
    the bundle to any session; **S5 must change that** — in flow (a) the bundle
    is released only after approval. Relay-enforced, and clients refuse anything
    unexpected.
-7. **Wrapped vault key (change 12).** No relay record carries the wrapped
-   vault key today. S5 defines it: the account bundle gains a
-   `vault_key_envelope` — the vault key wrapped under a key derived from
-   Secret Key + master password (the same wrapping as the local store) —
-   released with the bundle only after approval (flow a) or after the recovery
-   proof (flow b). The new device unwraps it locally; the relay never sees the
-   vault key.
+7. **Wrapped vault key (change 12, corrected 2026-12-27).** No relay record
+   carries the wrapped vault key today. S5 defines **one owner-wrapped record
+   per vault and key epoch**: the vault key wrapped under the **Account Key
+   with the vault id** (SPEC §4.9, `wrap_vault_key`) — not under a key derived
+   from the Secret Key and master password. The record is released under the
+   **same rules as the account bundle** (flow a: only after approval; flow b:
+   only after the flow-(b) proof below). The new device unwraps it locally
+   with the Account Key it just recovered; the relay never sees the vault
+   key.
 8. **First-sync honesty (change 13).** A brand-new device cannot detect an old
    copy served by a dishonest relay. It shows **"not yet verified"** until the
    head code has been compared with another device. The KT log cannot prove a
@@ -194,13 +258,17 @@ them is refused client-side.
    identity-key-signed counter in the account bundle, checked on every pull) so
    stale bundles become detectable.
 
-**Flow (b) — no other device is left (recovery flow).**
+**Flow (b) — no other device is left (sign-in without an existing device).**
+(Named plainly, 2026-12-27: this flow is not called a "recovery flow" —
+guardian recovery already has that name.)
 
 9. **(Change 7.)** Needs the Secret Key **and** the master password — not only
    the recovery kit. The kit alone is not enough; this text says so.
 10. **(Change 8.)** The relay cannot know that no other device is left, so this
     path is **always available**. All other devices must show a clear alert on
     their next sync, naming the new device, with a quick way to remove it.
+    **A dishonest relay can hide or delay that alert** (said plainly,
+    2026-12-27): the alert is a warning to the user, not a security control.
 11. **(Change 9.)** The recovery proof signs a **fresh relay challenge** plus
     account_id, new device_id, device public key and expiry, so it cannot be
     replayed. The recovery key derived from the Secret Key gets its own domain
@@ -213,13 +281,21 @@ them is refused client-side.
 
 **Both flows.**
 
-12. **(Change 10.)** Requests expire after **10 minutes**, are **single use**,
-    and only **one is open per account**. Decline, cancel, rate limits and the
-    device limit apply. Denial-of-service note: a stranger who knows an Account
-    ID could use up the login limit and lock the owner out; mitigation proposed
-    for S5 review — count only *completed* logins against the per-account
-    limit, and rate-limit pending-request creation per account rather than per
-    IP alone.
+12. **(Change 10, corrected 2026-12-27.)** Requests are **single use**, and
+    only **one is open per account**. **Expiry never depends on two device
+    clocks:** the relay enforces the **10-minute** expiry with its own clock,
+    and the approving device adds a **local timer from the moment it received
+    the request**; neither side compares the other device's `created_at`
+    against its own clock. Decline, cancel, rate limits and the device limit
+    apply. **Lockout counts every login start, not only completed logins**
+    (corrected 2026-12-27): with OPAQUE a client already knows after
+    `login/start` whether the password was right, so counting only completions
+    would remove the guess limit entirely — an attacker would simply never
+    finish. Instead: **devices already on the account have their own
+    allowance, proven with their device key**; unknown sources get a **limit
+    per account and IP**, plus a **slower overall limit per account that
+    delays instead of locking** — a stranger who knows an Account ID can slow
+    the owner down but not lock them out.
 13. **(Change 11.)** The relay only checks the **structure** of
     `POST /v1/devices`. Clients must verify themselves: the certificate
     signature against the identity key, the nonce, the expiry, and (flow a) the
@@ -247,30 +323,36 @@ whose code collides with the one the owner reads out, and the guardian's client
 would accept it. **R-1201 is corrected from "Mitigated" to "Not mitigated" in
 the threat model.**
 
-**Proposal (no code yet; REQUIRED before real users).** Guardians do not hold
-the Secret Key, so the device-approval code of §3.1 cannot be reused verbatim —
-the guardian's client must be able to verify the typed code without the Secret
-Key. Recommended design — **keyed long code with commit-then-reveal**:
+**Approved design (founder decision 2026-12-27; no code yet; REQUIRED before
+real users).** The earlier keyed commit-then-reveal proposal is replaced, for
+three reasons stated by the founder. (i) The code **cannot be keyed with the
+Secret Key**: SPEC §10.9 presumes the old kit is lost, so the recovering device
+often has no Secret Key at all. (ii) A commit step is **weaker than a long hash
+of the request**: a guardian who hears the code and works with the relay can
+craft a forged request whose commit matches, an honest guardian would then
+approve it, and two shares are enough. (iii) A 10-minute expiry does not fit a
+72-hour recovery with several guardians. The approved design:
 
-1. The recovering device computes `code = truncate(HMAC(HKDF(Secret Key,
-   "studge/v1/recovery-confirm-v2"), canonical_cbor(request)))` at 96 bits,
-   rendered as 8 words from a 4096-word list (reading aloud is rare and
-   high-stakes; 96 bits also defeats online guessing with a 3-attempt limit).
-2. It publishes `commit = H(code || canonical_cbor(request))` with the request
-   (the relay stores and serves both).
-3. The owner reads the code out of band; the guardian types it into their
-   client, which checks `H(typed || canonical_cbor(request_served)) == commit`
-   in constant time. The code itself is never sent anywhere.
-4. Why this stops the relay: forging requires an `request'` with
-   `H(code || request') == commit`, but the relay does not know `code` (keyed
-   with the Secret Key) and cannot invert H — grinding is impossible, unlike
-   today's unkeyed 10-digit code. Swapping the commit too does not help (it
-   would need the typed code). Wrong codes fail closed; 3 attempts then cancel;
-   single use; 10-minute expiry as in §3.1.
-5. This supersedes the code format of D-1203 (the no-auto-approve and
-   out-of-band rules stay). Founder approval needed before any code is written;
-   scheduled with the recovery work, marked **REQUIRED before real users** in
-   the threat model (R-1201).
+1. `code = 25 decimal digits` taken from `BLAKE3-XOF(new label
+   "studge/v1/recovery-confirm-v2" || canonical_cbor(request))`: read 16 bytes
+   as an unsigned integer, mod 10^25, zero-padded, shown and typed as **5
+   groups of 5**. No secret, no commit step.
+2. The guardian's client computes the code from the request it received, as
+   today. Forging needs about 10^25 tries — at a trillion tries per second
+   that is roughly 300,000 years — and the design **stays safe even if the
+   relay learns the code**.
+3. Kept rules: typed by the guardian, constant-time compare, no auto-approve,
+   never sent to the relay, one approval per guardian, the 72-hour window. A
+   typing mistake lets the guardian try again and does not cancel the request.
+   The expected code is **never shown on the guardian's screen**.
+4. **SPEC §10.7 is corrected** (it calls 10 digits enough — the measurement
+   above shows it is not). Tests to write with the implementation: known
+   answer; a changed value in every field of the request; a forged request;
+   24- and 26-digit codes refused; old 10-digit codes refused.
+5. **R-1201 stays "Not mitigated"** until this is built; scheduled with the
+   recovery work, **REQUIRED before real users**. No code now. This supersedes
+   the code format of D-1203 (the no-auto-approve and out-of-band rules
+   stay).
 
 ## 4. Token and device-key storage, expiry, removal
 
@@ -456,7 +538,11 @@ is a gate for automatic sync (S8) and for any real user (S9).
   exist; no plaintext secrets in logs.
 - **S5 Add and remove devices** — the §3.1 flow is approved with changes;
   code waits until the founder has read the updated §3. Acceptance: two-device
-  approval flow test; recovery flow test; removed-device token rejected;
+  approval flow test; flow-(b) sign-in test (no existing device); removed-device
+  token rejected; the **signed revocation record** naming the removed device's
+  last accepted ops (2026-12-27): ops in that history accepted, every other op
+  from that device refused whatever its date and shown to the user — REQUIRED
+  before device removal ships;
   old-account-bundle attack refused; **and the §3.1 attack list**: a relay
   that swaps the device key (defeated by the typed code, constant-time
   compare); a replayed request (nonce + expiry refused); an expired request
@@ -472,11 +558,16 @@ is a gate for automatic sync (S8) and for any real user (S9).
 - **S7 Manual sync together with the conflict screens** — the sync, device
   and conflict designs are approved (D-S8 update 2026-12-24) and are built in
   this step, where the feature works. Acceptance: manual sync end-to-end;
-  conflict marker shows both versions; only an explicit choice resolves.
-  Test vaults only until S7 passes.
+  conflict marker shows both versions; only an explicit choice resolves;
+  **the rejected-op count and the conflict error are shown to the user**
+  (required from the S2 review, 2026-12-27). Test vaults only until S7
+  passes.
 - **S8 Automatic sync** (triggers, offline/retry/error UX). Gated on S6 green.
 - **S9 Relay security review (ASVS L3) and the key-rotation-on-removal
-  decision** (correction 8). No real user syncs before S9 is finished.
+  decision** (correction 8), together with the **signed revocation record**
+  (2026-12-27) if it is not already built in S5 — R-0107 stays high and open
+  until it is built and is REQUIRED before real users. No real user syncs
+  before S9 is finished.
 - Later (after desktop sync works): Android option B transport (Kotlin-side
   HTTP + FFI callbacks, all crypto/checking in Rust) and the core-ffi sync
   surface; then the extension.
