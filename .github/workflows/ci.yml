@@ -507,6 +507,8 @@ jobs:
           adb shell setprop log.tag.AutofillManager VERBOSE || true
           adb shell setprop log.tag.AutofillService VERBOSE || true
           adb shell setprop log.tag.AutofillSession VERBOSE || true
+          # D1: framework autofill log level verbose for the test run.
+          adb shell cmd autofill set log_level verbose || true
           ./gradlew --no-daemon connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
       - name: Record environment (after class)
@@ -531,6 +533,11 @@ jobs:
           adb shell dumpsys window > /tmp/evidence/dumpsys-window.txt 2>&1 || true
           adb shell uiautomator dump /sdcard/failure-hierarchy.xml >/dev/null 2>&1 || true
           adb pull /sdcard/failure-hierarchy.xml /tmp/evidence/hierarchy.xml >/dev/null 2>&1 || true
+          # D1: evidence captured INSIDE the test at the moment of a timeout
+          # (before any cleanup) persists on /sdcard; pull it now.
+          for d in $(adb shell ls /sdcard 2>/dev/null | grep '^timeout-evidence-' || true); do
+            adb pull "/sdcard/$d" /tmp/evidence/ >/dev/null 2>&1 || true
+          done
           cp -r android/app/build/outputs/androidTest-results /tmp/evidence/androidTest-results 2>/dev/null || true
           cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
           ls -la /tmp/evidence || true

@@ -117,6 +117,7 @@ class AutofillFlowsSmokeTest {
             }
             Thread.sleep(300L)
         }
+        captureTimeoutEvidence("js-timeout-$what")
         dumpHierarchy("js-timeout-$what")
         throw AssertionError("timed out waiting for JS: $what (last=${evalJs(expression)})")
     }
@@ -165,10 +166,50 @@ class AutofillFlowsSmokeTest {
     private fun waitForObject(selector: BySelector, timeoutMillis: Long, what: String): UiObject2 {
         val obj = device.wait(Until.findObject(selector), timeoutMillis)
         if (obj == null) {
+            captureTimeoutEvidence("missing-$what")
             dumpHierarchy("missing-$what")
             throw AssertionError("timed out waiting for UI object: $what")
         }
         return obj
+    }
+
+    /**
+     * Capture framework evidence at the moment of a timeout, before any
+     * cleanup runs (D1): dumpsys autofill, input_method and window, the full
+     * view hierarchy, a screenshot, the keyboard state and the focused field.
+     * Saved under /sdcard/timeout-evidence-<tag>/ so the CI evidence step can
+     * pull it after Gradle ends — by then the screen is already gone. The
+     * state line records only the IME shown flag and the focused node's class
+     * and text LENGTH: never content, origins or account ids. The dumps and
+     * the hierarchy hold only this test's throwaway data (patterned demo
+     * passwords, a loopback test page, a fresh emulator account).
+     */
+    private fun captureTimeoutEvidence(tag: String) {
+        runCatching {
+            val safe = tag.replace(Regex("[^A-Za-z0-9._-]"), "-")
+            val dir = "/sdcard/timeout-evidence-$safe"
+            shell("rm -rf $dir && mkdir -p $dir")
+            shell("dumpsys autofill > $dir/dumpsys-autofill.txt 2>&1")
+            shell("dumpsys input_method > $dir/dumpsys-input_method.txt 2>&1")
+            shell("dumpsys window > $dir/dumpsys-window.txt 2>&1")
+            shell("uiautomator dump $dir/hierarchy.xml > /dev/null 2>&1")
+            shell("screencap -p $dir/screenshot.png > /dev/null 2>&1")
+            val imeShown = shell("dumpsys input_method")
+                .lineSequence()
+                .firstOrNull { it.trim().startsWith("mInputShown") }
+                ?.trim() ?: "mInputShown=unknown"
+            val focused = runCatching { device.findObject(By.focused(true)) }.getOrNull()
+            val focusedState = if (focused == null) {
+                "focused=null"
+            } else {
+                "focused class=${focused.className} len=${focused.text?.length ?: -1}"
+            }
+            shell("echo '$imeShown' > $dir/state.txt")
+            shell("echo '$focusedState' >> $dir/state.txt")
+            Log.i("AutofillE2E", "TIMEOUT-EVIDENCE[$safe] saved to $dir: $imeShown; $focusedState")
+        }.onFailure {
+            Log.i("AutofillE2E", "TIMEOUT-EVIDENCE[$tag] capture failed: ${it.message}")
+        }
     }
 
     private fun dumpHierarchy(name: String) {
