@@ -115,13 +115,31 @@ class AutofillAuthRealClockTest {
         ActivityScenario.launch(Intent(context, AutofillAuthActivity::class.java))
 
     /**
-     * Finds the REAL editable password field: taps the label area (which
-     * sits inside the field bounds and focuses the input — proven by the
-     * IME opening), then returns the focused node. The label node itself is
-     * a non-focusable TextView and must never be used for text reads or
-     * setText. Logs the focused node's class name once per call site.
+     * Finds the REAL editable password field. When the field is already
+     * focused, returns a fresh node for it WITHOUT tapping the label: a tap
+     * re-triggers the IME show request and restarts the insets animation
+     * (CI evidence on 53e4587: ImeTracker onRequestShow 60 ms after the
+     * label tap, then FrameTracker IME_INSETS_ANIMATION timeouts; the
+     * setText dispatched into that still-running animation was dropped by
+     * the framework on the loaded emulator — it returned in ~3 ms without
+     * the app ever receiving the action, while the same dispatch takes
+     * 67-448 ms when actually processed). Re-fetching the focused node is
+     * enough to obtain a current node for setText. When the field is not
+     * focused, taps the label area (which sits inside the field bounds and
+     * focuses the input — proven by the IME opening), then returns the
+     * focused node. The label node itself is a non-focusable TextView and
+     * must never be used for text reads or setText. Logs the focused node's
+     * class name once per call site.
      */
     private fun findPasswordField(device: UiDevice, tag: String): UiObject2 {
+        val already = device.findObject(By.focused(true))
+        if (already != null &&
+            already.applicationPackage == context.packageName &&
+            already.className == "android.widget.EditText"
+        ) {
+            Log.i(tag, "field node class=${already.className} focused=${already.isFocused} (already focused; no tap)")
+            return already
+        }
         val label = device.findObject(By.text(context.getString(R.string.master_password)))
             ?: throw AssertionError("password label not found")
         label.click()
