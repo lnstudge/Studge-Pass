@@ -927,8 +927,11 @@ impl SyncEngine {
     ///
     /// The old ops are kept until the new subgraph is fully built and
     /// verified against the device registry, then swapped in one step — a
-    /// failure leaves the old state untouched. Returns the number of
-    /// rebuilt ops (0 when nothing is held).
+    /// failure leaves the old state untouched. Ops this device already
+    /// verified and accepted (S2-C.6) are added through the accepted path,
+    /// so a vault holding an accepted op from a since-removed device can
+    /// still be repaired (A4); the accepted set follows the rebuild. Returns
+    /// the number of rebuilt ops (0 when nothing is held).
     pub fn rebuild_clock_held(
         &self,
         state: &mut VaultSyncState,
@@ -1055,7 +1058,19 @@ impl SyncEngine {
         combined.sort_by_key(|op| (op.op().lamport(), op.hash().unwrap_or([0u8; 32])));
         let mut new_dag = Dag::new(vault_id);
         for op in combined {
-            new_dag.add(op, &self.devices).map_err(SyncError::from)?;
+            // A4 (founder): an op this device already verified and accepted
+            // is never re-judged by revocation time — not on reopen, not on
+            // re-fetch, and not during a clock repair. Without this a vault
+            // holding an accepted op from a since-removed device could not
+            // be repaired at all. add_accepted still checks the signature.
+            let hash = op.hash().map_err(|_| SyncError::MalformedPayload)?;
+            if state.accepted.contains(&hash) {
+                new_dag
+                    .add_accepted(op, &self.devices)
+                    .map_err(SyncError::from)?;
+            } else {
+                new_dag.add(op, &self.devices).map_err(SyncError::from)?;
+            }
         }
 
         // One-step swap: the old DAG and queues are replaced only now that
@@ -1077,6 +1092,18 @@ impl SyncEngine {
         state.dag = new_dag;
         state.pending = new_pending;
         state.clock_held.clear();
+        // A4 (founder): the accepted set follows the rebuild — the replaced
+        // ops' old hashes leave, the rebuilt ops' new hashes take their
+        // place. replace_rebuilt_ops does the same on disk inside the same
+        // transaction, so memory and disk stay consistent.
+        for hash in &in_set {
+            state.accepted.remove(hash);
+        }
+        for op in &rebuilt_ops {
+            if let Ok(hash) = op.hash() {
+                state.accepted.insert(hash);
+            }
+        }
         let mut replaced: Vec<OpHash> = in_set.iter().copied().collect();
         replaced.sort();
         Ok(RebuildOutcome {
@@ -1155,10 +1182,10 @@ fn partition_refused(ops: Vec<StoredOp>, refused: &[OpHash]) -> (Vec<StoredOp>, 
 mod tests {
     use super::*;
     use crate::crypto::keys::VaultKey;
-    use crate::crypto::signing::{DeviceCertificate, SigningKeyPair};
+    use crate::crypto::signing::{DeviceCertificate, DeviceRevocation, SigningKeyPair};
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, OpKind};
-    use crate::storage::LocalStore;
+    use crate::storage::{LocalStore, MemoryStore};
     use crate::sync::memory::MemoryTransport;
 
     const ACCOUNT: [u8; 16] = [0xAA; 16];
@@ -1264,6 +1291,294 @@ mod tests {
     }
 
     // ── Tests ─────────────────────────────────────────────────────────────────
+
+    /// Builds an op with an explicit created_at (the fixture's make_op uses
+    /// a fixed date; the clock-repair tests need dates around now()).
+    fn op_at(
+        fix: &Fixture,
+        op_idx: u8,
+        device_id: [u8; 16],
+        key: &SigningKeyPair,
+        parents: Vec<[u8; 32]>,
+        lamport: u64,
+        created: Timestamp,
+    ) -> StoredOp {
+        let payload = Op::seal_payload(&fix.vk, &VAULT, &ITEM, OpKind::Update, b"v1").unwrap();
+        Op::new(
+            VAULT,
+            [op_idx; 16],
+            parents,
+            lamport,
+            device_id,
+            created,
+            OpKind::Update,
+            Some(ITEM),
+            payload,
+        )
+        .unwrap()
+        .sign(key)
+        .unwrap()
+    }
+
+    /// A4 (founder): clock repair must succeed when the vault holds an
+    /// accepted op from a device that was removed afterwards. Pre-fix the
+    /// replacement DAG was built with dag.add for every op, so the removed
+    /// device's accepted op was re-judged by revocation time and the whole
+    /// repair failed. Proven failing pre-fix, then fixed: accepted ops go
+    /// through add_accepted (signature still checked) and the accepted set
+    /// follows the rebuild.
+    #[test]
+    fn clock_repair_survives_an_accepted_op_from_a_removed_device() {
+        let fix = Fixture::new();
+        // A third device that stays a member throughout.
+        let dev3_key = SigningKeyPair::from_seed([4u8; 32]);
+        let dev3_id = [0xD3u8; 16];
+        let mut registry = fix.registry.clone();
+        let cert3 = DeviceCertificate::create(
+            &fix.identity,
+            ACCOUNT,
+            dev3_id,
+            dev3_key.public_bytes(),
+            at("2026-11-05T09:00:00Z"),
+        )
+        .unwrap();
+        registry
+            .certify(&cert3, &at("2026-11-05T09:30:00Z"))
+            .unwrap();
+
+        let mut transport = MemoryTransport::new();
+        let engine_clean = SyncEngine::new(registry.clone());
+
+        // Device 2 pushes an op dated AHEAD (fast clock). While it is still
+        // a member, every device verifies and accepts it.
+        let op2 = op_at(
+            &fix,
+            2,
+            DEV2,
+            &fix.dev2_key,
+            vec![],
+            1,
+            at("2026-11-07T10:00:00Z"),
+        );
+        let op2_hash = op2.hash().unwrap();
+        let mut state2 = VaultSyncState::new(VAULT);
+        state2.enqueue(op2);
+        sync(
+            &engine_clean,
+            VAULT,
+            &mut state2,
+            &mut transport,
+            &fix.dev2_key,
+            DEV2,
+        )
+        .expect("dev2 pushes op2");
+
+        // Device 1 pulls it and accepts it, then pushes its own op.
+        let mut state1 = VaultSyncState::new(VAULT);
+        sync(
+            &engine_clean,
+            VAULT,
+            &mut state1,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .expect("dev1 pulls op2");
+        assert!(state1.accepted_ops().contains(&op2_hash));
+        let op1 = fix.make_op(
+            1,
+            DEV1,
+            &fix.dev1_key,
+            vec![op2_hash],
+            2,
+            OpKind::Update,
+            b"v1",
+        );
+        let op1_hash = op1.hash().unwrap();
+        state1.enqueue(op1);
+        sync(
+            &engine_clean,
+            VAULT,
+            &mut state1,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .expect("dev1 pushes op1");
+
+        // Device 3 pulls both and accepts them.
+        let mut state3 = VaultSyncState::new(VAULT);
+        sync(
+            &engine_clean,
+            VAULT,
+            &mut state3,
+            &mut transport,
+            &dev3_key,
+            dev3_id,
+        )
+        .expect("dev3 pulls");
+        assert!(state3.accepted_ops().contains(&op2_hash));
+
+        // A second state for the failed-repair check, built while device 2
+        // is still a member.
+        let mut state_bad = VaultSyncState::new(VAULT);
+        sync(
+            &engine_clean,
+            VAULT,
+            &mut state_bad,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .expect("dev1 pulls for the failed-repair check");
+
+        // Device 2 is removed. op2 is dated after the revocation, so any
+        // re-judgment by revocation time now refuses it.
+        let mut revoked = registry.clone();
+        let revocation = DeviceRevocation::create(
+            &fix.identity,
+            ACCOUNT,
+            DEV2,
+            at("2026-11-06T09:00:00Z"),
+            "test removal",
+        )
+        .unwrap();
+        revoked.revoke(&revocation).unwrap();
+        let engine = SyncEngine::new(revoked.clone());
+
+        // A failed repair changes nothing: a root op from ANOTHER device
+        // cannot be re-signed, so the repair refuses before touching state.
+        let foreign = op_at(
+            &fix,
+            9,
+            DEV2,
+            &fix.dev2_key,
+            vec![op1_hash],
+            3,
+            at("2026-11-16T11:00:00Z"),
+        );
+        let foreign_hash = foreign.hash().unwrap();
+        state_bad.enqueue(foreign);
+        let before_pending = state_bad.pending_len();
+        assert!(
+            engine
+                .rebuild_clock_held(&mut state_bad, &fix.dev1_key, DEV1, now())
+                .is_err(),
+            "a foreign root op cannot be rebuilt"
+        );
+        assert_eq!(state_bad.pending_len(), before_pending, "queue unchanged");
+        assert!(state_bad.dag().has(&op1_hash), "dag unchanged");
+        assert!(state_bad.dag().has(&op2_hash), "dag unchanged");
+        assert!(!state_bad.dag().has(&foreign_hash));
+        assert!(state_bad.accepted_ops().contains(&op1_hash));
+
+        // Device 1 has a pending op dated more than 24 h ahead of now() —
+        // the clock is wrong — so a repair is due.
+        let op3 = op_at(
+            &fix,
+            3,
+            DEV1,
+            &fix.dev1_key,
+            vec![op1_hash],
+            3,
+            at("2026-11-16T11:00:00Z"),
+        );
+        let op3_hash = op3.hash().unwrap();
+        state1.enqueue(op3);
+
+        // The repair must succeed: op2 is already accepted, so it goes
+        // through the accepted path instead of being re-judged.
+        let outcome = engine
+            .rebuild_clock_held(&mut state1, &fix.dev1_key, DEV1, now())
+            .expect("repair succeeds with a removed device's accepted op");
+        assert_eq!(outcome.rebuilt, 1);
+        assert!(!state1.dag().has(&op3_hash), "old op3 replaced");
+        assert!(state1.dag().has(&op1_hash));
+        assert!(
+            state1.dag().has(&op2_hash),
+            "the removed device's accepted op survives the repair"
+        );
+        let op3r_hash = outcome.rebuilt_ops[0].hash().unwrap();
+        assert!(state1.dag().has(&op3r_hash));
+        assert!(
+            !state1.accepted_ops().contains(&op3_hash),
+            "old hash left the accepted set"
+        );
+        assert!(
+            state1.accepted_ops().contains(&op3r_hash),
+            "rebuilt hash entered the accepted set"
+        );
+        assert!(state1.accepted_ops().contains(&op2_hash));
+
+        // Reopen: persist the post-repair state through the real store
+        // calls, then reload the DAG with the acceptance rules.
+        let mut store = MemoryStore::new();
+        let heads = state1.dag().heads();
+        let all: Vec<StoredOp> = state1
+            .dag()
+            .reachable_from(&heads)
+            .unwrap()
+            .iter()
+            .filter_map(|h| state1.dag().get(h).cloned())
+            .collect();
+        let accepted_list: Vec<[u8; 32]> = state1.accepted_ops().iter().copied().collect();
+        store
+            .commit_sync_point(
+                &VAULT,
+                &all,
+                None,
+                Some(&state1.to_record()),
+                &accepted_list,
+            )
+            .unwrap();
+        let stored = store.list_ops(&VAULT).unwrap();
+        let marks: std::collections::BTreeSet<[u8; 32]> = store
+            .list_accepted_ops(&VAULT)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let mut dag = Dag::new(VAULT);
+        for op in &stored {
+            let h = op.hash().unwrap();
+            if marks.contains(&h) {
+                dag.add_accepted(op.clone(), &revoked).unwrap();
+            } else {
+                dag.add(op.clone(), &revoked).unwrap();
+            }
+        }
+        assert!(
+            dag.has(&op2_hash),
+            "reopen keeps the removed device's accepted op"
+        );
+        let record = store.get_sync_state(&VAULT).unwrap().expect("record");
+        let mut reopened = VaultSyncState::from_record(record, dag, marks);
+        assert!(reopened.dag().has(&op2_hash));
+
+        // Sync again after the reopen: the rebuilt op is pushed, and the
+        // second surviving device converges.
+        sync(
+            &engine,
+            VAULT,
+            &mut reopened,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .expect("dev1 syncs after the reopen");
+        assert_eq!(reopened.pending_len(), 0, "the rebuilt op was acknowledged");
+        sync(
+            &engine,
+            VAULT,
+            &mut state3,
+            &mut transport,
+            &dev3_key,
+            dev3_id,
+        )
+        .expect("dev3 syncs after the repair");
+        assert!(state3.dag().has(&op3r_hash), "dev3 got the rebuilt op");
+        assert!(state3.dag().has(&op2_hash), "dev3 kept its accepted op2");
+        assert!(state3.dag().has(&op1_hash));
+    }
 
     #[test]
     fn single_device_push_then_pull() {
