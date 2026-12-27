@@ -82,7 +82,7 @@ export function Share({
               verified: false,
             }))}
             canManage={isOwner}
-            onRemove={(_accountId) =>
+            onRemove={() =>
               void run(async () => {
                 // B1 (founder): member removal is off until the key-epoch
                 // retention fix lands. Nothing is sent or written; the
