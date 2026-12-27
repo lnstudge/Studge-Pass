@@ -15,7 +15,7 @@ export function Settings({
   return (
     <Card aria-label={t("settings.title")}>
       <div className="sd-stack">
-        <h2 style={{ margin: 0 }}>{t("settings.title")}</h2>
+        <h2 className="sd-pane-title">{t("settings.title")}</h2>
         <Field label={t("settings.autoLock")}>
           <Input
             aria-label={t("settings.autoLock")}

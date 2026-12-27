@@ -47,6 +47,7 @@ export const tokens = {
       "bodyLarge": "17px",
       "input": "18px",
       "title": "22px",
+      "paneTitle": "24px",
       "screenTitle": "27px",
       "secret": "36px",
       "code": "48px"

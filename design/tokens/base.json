@@ -47,6 +47,7 @@
       "bodyLarge": { "$value": "17px" },
       "input": { "$value": "18px" },
       "title": { "$value": "22px" },
+      "paneTitle": { "$value": "24px" },
       "screenTitle": { "$value": "27px" },
       "secret": { "$value": "36px" },
       "code": { "$value": "48px" }
