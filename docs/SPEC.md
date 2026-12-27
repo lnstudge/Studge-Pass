@@ -680,26 +680,27 @@ all devices converge without coordination. The winner only decides which version
 the plain item list shows; it never ends a conflict (below).
 
 **Conflicts are reported, never silently resolved.** An item is conflicted when
-the tips of its own op subgraph (its latest ops) are not ancestors of each
-other. Every competing version is reported to the user, including a delete (a
-version with no item), and nothing disappears while the conflict is open.
+it has more than one open version (defined below). Every competing version is
+reported to the user, including a delete (a version with no item), and nothing
+disappears while the conflict is open.
 
-**Only an explicit `resolve` op may end a conflict.** An op *joins branches*
-of an item when two or more of its parents are ops of the same item and are
-not ancestors of each other. A non-`resolve` op that joins branches is an
-illegal join: it does not end the conflict and it does not supersede the
-versions it was built on; a later non-`resolve` op does not supersede those
-versions through it either. The illegal join's own edit is itself shown as a
-competing version, so no edit is ever hidden. A `resolve` op ends the
-conflict for every version in its own history — even when the path passes
-through an illegal join, so a conflict can never become impossible to
-resolve — and only for those: a competing version that arrives later is
-still shown, and two concurrent resolves conflict with each other. Clients
-MUST refuse a plain `update` or `delete` on a conflicted item with a clear
-error until the user resolves the conflict. Ops of other items never affect
-this rule: a linear history that routes through another item's ops is not a
-conflict. The computation is purely structural, so every device reaches the
-same result whatever order the ops arrived in.
+**Only an explicit `resolve` op may end a conflict** (A1, founder
+2026-12-27). An *open version* of item X in a history is a version of X that
+no other op in that history supersedes. A non-`resolve` op on X (update or
+delete) looks at the open versions of X in its OWN history — all its
+ancestors, not only its direct parents, and ancestry may run through other
+items' ops. If there is exactly one, it supersedes that version. If there are
+two or more, it supersedes NOTHING and is itself shown as one more version,
+so no edit is ever hidden. A `resolve` op supersedes every version of X in
+its own history — so a conflict can never become impossible to resolve — and
+never a version it has not seen: a competing version that arrives later is
+still shown, and two concurrent resolves conflict with each other. The result
+depends only on the ops, never on the order in which they arrive. In
+particular, a plain update or delete built on top of versions that were
+joined by an op of ANOTHER item does not end the conflict. Clients MUST
+refuse a plain `update` or `delete` on a conflicted item with a clear error
+until the user resolves the conflict. The computation is purely structural,
+so every device reaches the same result whatever order the ops arrived in.
 
 **Resolve-to-delete.** A `resolve` op carries the chosen snapshot as its
 payload. An EMPTY payload is an explicit resolve-to-delete: the user chose

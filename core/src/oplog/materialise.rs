@@ -202,24 +202,23 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
     let mut sorted_heads = heads.to_vec();
     sorted_heads.sort_unstable();
 
-    // S2-C.3 + 1.5: conflict detection. An item is conflicted when its
-    // latest ops (the tips of its own op subgraph) are not ancestors of
-    // each other. The computation is purely structural, so every device
-    // reaches the same result whatever order the ops arrived in.
+    // S2-C.3 + 1.5 + A1 (founder, 2026-12-27): conflict detection. An item
+    // is conflicted when it has more than one open version (tip). The
+    // computation is purely structural, so every device reaches the same
+    // result whatever order the ops arrived in.
     //
-    // The exact rule (SPEC 6.6): only an explicit `resolve` op may end a
-    // conflict. An op "joins branches" of an item when two or more of its
-    // parents are ops of the SAME item and are not ancestors of each other.
-    // A non-resolve op that joins branches is an ILLEGAL JOIN: it does not
-    // end the conflict and it does not supersede the versions it was built
-    // on; a later non-resolve op does not supersede those versions through
-    // it either. The illegal join's own edit is itself shown as a competing
-    // version, so no edit is ever hidden. A resolve ends the conflict for
-    // every version in its own history — even when the path passes through
-    // an illegal join — and only for those; a version that arrives later is
-    // still shown, and two concurrent resolves conflict with each other.
-    // Ops of other items are always passable, so a linear history that
-    // routes through another item's ops never creates a false conflict.
+    // The exact rule (SPEC 6.6, A1 wording): an OPEN version of item X in a
+    // history is a version of X that no other op in that history supersedes.
+    // A non-resolve op on X (update or delete) looks at the open versions
+    // of X in its OWN history — all its ancestors, not only its direct
+    // parents, and ancestry may run through other items' ops. With exactly
+    // one open version it supersedes that version. With two or more it
+    // supersedes NOTHING and is itself shown as one more version. A Resolve
+    // supersedes every version of X in its own history, and never a version
+    // it has not seen. The result depends only on the ops, never on the
+    // order in which they arrive. In particular a plain update or delete
+    // built on top of versions that were joined by an op of ANOTHER item
+    // does not end the conflict (the old direct-parent check missed this).
     let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
     for hash in &reachable {
         let stored = dag.get(hash).ok_or(CoreError::UnknownParent)?;
@@ -295,11 +294,16 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
     for (i, h) in order.iter().enumerate() {
         index.insert(*h, i);
     }
-    let mut children_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (h, kids) in &children {
+    // Parents as indices, for the A1 conflict pass (a(M) unions over
+    // parents; parents always have a smaller Kahn index than the child).
+    let mut parents_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for h in &reachable {
+        let stored = dag.get(h).ok_or(CoreError::UnknownParent)?;
         let i = index[h];
-        for k in kids {
-            children_idx[i].push(index[k]);
+        for parent in stored.op().parents() {
+            if let Some(&j) = index.get(parent) {
+                parents_idx[i].push(j);
+            }
         }
     }
     let mut is_resolve: Vec<bool> = vec![false; n];
@@ -341,29 +345,27 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         if is_chain {
             break; // a single chain can never conflict (see above)
         }
-        let hash_set: std::collections::BTreeSet<OpHash> = hashes.iter().copied().collect();
         let mut tips: Vec<OpHash> = if hashes.len() <= 1 {
             // A single op of the item is always its only tip.
             hashes.clone()
         } else {
-            // 1.8b: the item's ops in index order, used by the exact fast
-            // skips below.
+            // The item's ops in Kahn index order (parents always first —
+            // structural, never a clock), used by the exact fast skips and
+            // by the A1 pass.
             let mut sorted: Vec<OpHash> = hashes.to_vec();
             sorted.sort_by_key(|h| index.get(h).copied().unwrap_or(usize::MAX));
             // Skip (a): every op of the item is a leaf in the reachable
-            // graph. No forward path exists, so no op can supersede
-            // another and all of them are tips (a star of concurrent
-            // versions).
+            // graph. No later op exists, so no op can supersede another and
+            // all of them are tips (a star of concurrent versions).
             let all_leaves = hashes
                 .iter()
                 .all(|h| children.get(h).map(|k| k.is_empty()).unwrap_or(true));
             // Skip (b): the ops form one direct line in index order — each
-            // op is the direct child of the previous one. In a direct line
-            // all earlier ops are mutually comparable ancestors, so no op
-            // is an illegal join; each op supersedes the previous one (a
-            // plain edge, or any edge for a Resolve), and only the last op
-            // is a tip: it has no later op of the item to reach, and
-            // forward paths strictly increase the index.
+            // op is the direct child of the previous one. Proven exact
+            // under the A1 rule: all earlier ops are ancestors of every
+            // later one and no other op of the item exists, so each op sees
+            // exactly one open version (its predecessor) and supersedes it;
+            // only the last op is a tip.
             let one_line = !all_leaves
                 && sorted.windows(2).all(|w| {
                     children
@@ -379,37 +381,14 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
                     None => hashes.clone(),
                 }
             } else {
-                let mut illegal: std::collections::BTreeSet<OpHash> =
-                    std::collections::BTreeSet::new();
-                for h in hashes {
-                    let stored = dag.get(h).ok_or(CoreError::UnknownParent)?;
-                    let op = stored.op();
-                    if op.kind() == OpKind::Resolve {
-                        continue;
-                    }
-                    let item_parents: Vec<OpHash> = op
-                        .parents()
-                        .iter()
-                        .copied()
-                        .filter(|p| hash_set.contains(p))
-                        .collect();
-                    let competing = item_parents.iter().enumerate().any(|(i, p)| {
-                        item_parents[i + 1..]
-                            .iter()
-                            .any(|q| !dag.is_ancestor(p, q) && !dag.is_ancestor(q, p))
-                    });
-                    if competing {
-                        illegal.insert(*h);
-                    }
-                }
                 #[cfg(test)]
                 let _t_tips = std::time::Instant::now();
                 let t = item_tips_fast(
-                    hashes,
-                    &illegal,
+                    &sorted,
                     &index,
-                    &children_idx,
+                    &parents_idx,
                     &is_resolve,
+                    &order,
                     &mut scratch,
                 );
                 #[cfg(test)]
@@ -484,193 +463,274 @@ thread_local! {
     static DECRYPT_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// 1.8: fast conflict tips for one item — a reverse-topological dynamic
-/// program over the whole reachable graph (an op's index is its position in
-/// Kahn order, so iterating indices in reverse handles children before
-/// parents; see the note at the call site for why no clock is trusted).
+/// A1 (founder, 2026-12-27): fast conflict tips for one item under the
+/// approved SPEC 6.6 rule.
 ///
-/// - `reach_plain[m]`: some child path reaches a non-illegal op of THIS item
-///   without passing through an illegal join of this item.
-/// - `reach_any[m]`: some child path reaches a Resolve of THIS item, with
-///   any intermediates — this is what lets a Resolve supersede its whole
-///   history even through an illegal join (founder check 4a), while a plain
-///   non-resolve op never does.
+/// Operational restatement. For an op M of item X, with ancestry taken
+/// structurally from the DAG (through ANY ops, including other items'):
+///   a(M) = ops of X that are strict ancestors of M,
+///   s(M) = open versions of X in ancestors(M),
+///   O(M) = open versions of X in H(M) = ancestors(M) + M.
+/// An op W of X supersedes V iff V is in a(W) and either W is a Resolve
+/// (it supersedes every version in its own history) or W is not a Resolve
+/// and s(W) = {V}. With two or more open versions a non-resolve supersedes
+/// NOTHING and is itself one more version. A tip is an op that no op
+/// supersedes.
 ///
-/// An op of the item is a tip iff neither holds. Illegal-join ops are
-/// themselves tip candidates, so the edit inside an illegal join stays
-/// visible as a version (founder check 4b). Cost: O(ops + edges) per item
-/// with plain vector indexing — no hashing in the inner loop.
+/// Recursion (parents always processed before children — Kahn order,
+/// structural, never a clock):
+///   a(M) = OR over parents p of (a(p) + p when p is an op of X)
+///   s(M) = a(M) minus OR over parents p of bad(p), where
+///     bad(p) = (a(p) + p when p is an op of X) minus O(p) — exactly the
+///     versions in H(p) that are NOT open in H(p), so s(M) implements
+///     "open in every parent history that contains the version"
+///   O(M) = {M} when M is an op of X that is a Resolve or has |s(M)| = 1,
+///     otherwise s(M) + M when M is an op of X, otherwise s(M)
+///   bad(M) = (a(M) + M when M is an op of X) minus O(M).
+///
+/// Pass 1 computes a() only and checks the ancestry-line special case: when
+/// every op of the item (in index order) has ALL earlier ops of the item as
+/// ancestors, the item's versions form one line and only the last op is a
+/// tip (proven exact; this covers long shared histories where edits to
+/// different items follow each other, where the direct-line skip does not
+/// apply). Pass 2 runs only when the line check fails and computes s(),
+/// bad() and the supersedees. Bitsets over the item's ops keep the inner
+/// loop to whole-word operations. Cost per item: O(range x parents x
+/// words), range = the Kahn-index span of the item's own ops.
 fn item_tips_fast(
-    hashes: &[OpHash],
-    illegal: &std::collections::BTreeSet<OpHash>,
+    sorted: &[OpHash],
     index: &BTreeMap<OpHash, usize>,
-    children_idx: &[Vec<usize>],
+    parents_idx: &[Vec<usize>],
     is_resolve: &[bool],
+    order: &[OpHash],
     scratch: &mut TipsScratch,
 ) -> Vec<OpHash> {
+    let k = sorted.len();
+    let words = k.div_ceil(64);
     let n = index.len();
-    let TipsScratch {
-        is_x,
-        is_illegal,
-        reach_plain,
-        reach_any,
-    } = scratch;
-    // 1.8b: walk only the index range spanned by this item's own ops.
-    // Exactness: along any edge the index strictly increases (Kahn order),
-    // so every path between two ops of this item stays inside [lo, hi].
-    // A child with index > hi can never reach an op of this item (all of
-    // the item's ops have index <= hi and descendants have higher indices),
-    // so its reach values are always false and skipping it changes nothing.
-    // Ops below lo are never queried and never children of in-range ops.
     let mut lo = n;
     let mut hi = 0usize;
-    for h in hashes {
-        if let Some(&i) = index.get(h) {
-            is_x[i] = true;
-            lo = lo.min(i);
-            hi = hi.max(i);
-        }
+    for h in sorted {
+        let i = index[h];
+        lo = lo.min(i);
+        hi = hi.max(i);
     }
-    if lo > hi {
-        return Vec::new();
+    let range = hi - lo + 1;
+    let need = range * words;
+    scratch.ensure(need, words);
+    let TipsScratch {
+        a,
+        bad,
+        s,
+        sup_acc,
+        is_x,
+    } = scratch;
+    // Bit position of each op of the item = its position in `sorted`.
+    let mut bit_of: BTreeMap<OpHash, usize> = BTreeMap::new();
+    for (pos, h) in sorted.iter().enumerate() {
+        bit_of.insert(*h, pos);
+        is_x[index[h]] = true;
     }
+    a[..need].fill(0);
+    // Pass 1: a() only, plus the ancestry-line check.
+    let mut line = true;
     for i in lo..=hi {
-        reach_plain[i] = false;
-        reach_any[i] = false;
-    }
-    for h in illegal {
-        if let Some(&i) = index.get(h) {
-            is_illegal[i] = true;
-        }
-    }
-    for m in (lo..=hi).rev() {
-        let mut plain = false;
-        let mut any = false;
-        for &c in &children_idx[m] {
-            if c > hi {
-                continue; // cannot reach any op of this item (see above)
+        let row = (i - lo) * words;
+        for &j in &parents_idx[i] {
+            if j < lo {
+                continue; // no op of this item below lo; a() is empty there
+            }
+            let prow = (j - lo) * words;
+            for w in 0..words {
+                a[row + w] |= a[prow + w];
             }
             #[cfg(test)]
-            DP_EDGE_RELAXATIONS.with(|c| c.set(c.get() + 1));
-            if is_x[c] && !is_illegal[c] {
-                plain = true;
-            }
-            if !is_x[c] && reach_plain[c] {
-                plain = true;
-            }
-            if is_x[c] && is_resolve[c] {
-                any = true;
-            }
-            if reach_any[c] {
-                any = true;
-            }
-            if plain && any {
-                break; // answer known for this op; stop early (1.8b)
+            DP_EDGE_RELAXATIONS.with(|c| c.set(c.get() + words as u64));
+            if is_x[j] {
+                let pos = bit_of[&order[j]];
+                a[row + pos / 64] |= 1u64 << (pos % 64);
             }
         }
-        reach_plain[m] = plain;
-        reach_any[m] = any;
-    }
-    let tips: Vec<OpHash> = hashes
-        .iter()
-        .filter(|h| {
-            index
-                .get(*h)
-                .map(|&i| !(reach_plain[i] || reach_any[i]))
-                .unwrap_or(true)
-        })
-        .copied()
-        .collect();
-    // Reset the flags for the next item (only the range we touched).
-    for h in hashes {
-        if let Some(&i) = index.get(h) {
-            is_x[i] = false;
+        if is_x[i] {
+            let pos = bit_of[&order[i]];
+            let mut cnt = 0u32;
+            for w in 0..words {
+                cnt += a[row + w].count_ones();
+            }
+            if cnt as usize != pos {
+                line = false;
+            }
         }
     }
-    for h in illegal {
-        if let Some(&i) = index.get(h) {
-            is_illegal[i] = false;
+    if line {
+        for h in sorted {
+            is_x[index[h]] = false;
         }
+        return vec![sorted[k - 1]];
+    }
+    // Pass 2: s(), bad() and the supersedees.
+    bad[..need].fill(0);
+    s[..need].fill(0);
+    sup_acc[..words].fill(0);
+    for i in lo..=hi {
+        let row = (i - lo) * words;
+        s[row..row + words].copy_from_slice(&a[row..row + words]);
+        for &j in &parents_idx[i] {
+            if j < lo {
+                continue;
+            }
+            let prow = (j - lo) * words;
+            for w in 0..words {
+                s[row + w] &= !bad[prow + w];
+            }
+            #[cfg(test)]
+            DP_EDGE_RELAXATIONS.with(|c| c.set(c.get() + words as u64));
+        }
+        if is_x[i] {
+            if is_resolve[i] {
+                // Supersedes every version in its own history; O(M) = {M}.
+                for w in 0..words {
+                    sup_acc[w] |= a[row + w];
+                }
+                bad[row..row + words].copy_from_slice(&a[row..row + words]);
+            } else {
+                let mut cnt = 0u32;
+                for w in 0..words {
+                    cnt += s[row + w].count_ones();
+                }
+                if cnt == 1 {
+                    // Exactly one open version: supersede it; O(M) = {M}.
+                    for w in 0..words {
+                        sup_acc[w] |= s[row + w];
+                    }
+                    bad[row..row + words].copy_from_slice(&a[row..row + words]);
+                } else {
+                    // Zero or several open versions: supersede nothing;
+                    // O(M) = s(M) + M, so bad = a minus s.
+                    for w in 0..words {
+                        bad[row + w] = a[row + w] & !s[row + w];
+                    }
+                }
+            }
+        } else {
+            // Not an op of this item: O(M) = s(M), so bad = a minus s.
+            for w in 0..words {
+                bad[row + w] = a[row + w] & !s[row + w];
+            }
+        }
+    }
+    let mut tips = Vec::new();
+    for (pos, h) in sorted.iter().enumerate() {
+        if sup_acc[pos / 64] & (1u64 << (pos % 64)) == 0 {
+            tips.push(*h);
+        }
+    }
+    for h in sorted {
+        is_x[index[h]] = false;
     }
     tips
 }
 
-/// 1.8b: reusable scratch vectors for item_tips_fast, allocated once per
-/// materialise call instead of once per item (per-item allocation of four
-/// n-length vectors would itself cost items x ops).
+/// Reusable scratch for item_tips_fast, allocated once per materialise call
+/// and grown to the largest item seen (per-item allocation of range-length
+/// vectors would itself cost items x ops).
 struct TipsScratch {
+    a: Vec<u64>,
+    bad: Vec<u64>,
+    s: Vec<u64>,
+    sup_acc: Vec<u64>,
     is_x: Vec<bool>,
-    is_illegal: Vec<bool>,
-    reach_plain: Vec<bool>,
-    reach_any: Vec<bool>,
 }
 
 impl TipsScratch {
     fn new(n: usize) -> Self {
         Self {
+            a: Vec::new(),
+            bad: Vec::new(),
+            s: Vec::new(),
+            sup_acc: Vec::new(),
             is_x: vec![false; n],
-            is_illegal: vec![false; n],
-            reach_plain: vec![false; n],
-            reach_any: vec![false; n],
+        }
+    }
+
+    fn ensure(&mut self, need: usize, words: usize) {
+        if self.a.len() < need {
+            self.a.resize(need, 0);
+            self.bad.resize(need, 0);
+            self.s.resize(need, 0);
+        }
+        if self.sup_acc.len() < words {
+            self.sup_acc.resize(words, 0);
         }
     }
 }
 
-/// 1.8: the PRE-optimisation tips computation, kept as a test-only
-/// reference. The equivalence test compares item_tips_fast against this on
-/// many random histories; production code must not call it.
+/// A1: the reference tips computation, written DIRECTLY from the SPEC 6.6
+/// definition and sharing no helper with the fast pass. Test-only; the
+/// equivalence test compares the fast pass against this on many fixed-seed
+/// random histories. Deliberately slow (ancestry matrix + set operations).
 #[cfg(test)]
-fn item_tips_reference(
-    dag: &Dag,
-    hashes: &[OpHash],
-    hash_set: &std::collections::BTreeSet<OpHash>,
-    illegal: &std::collections::BTreeSet<OpHash>,
-    children: &BTreeMap<OpHash, Vec<OpHash>>,
-) -> Vec<OpHash> {
-    let mut tips: Vec<OpHash> = Vec::new();
-    for h in hashes {
-        // Depth-first walk over full-DAG children. An illegal join never
-        // supersedes anything itself, and a plain (non-resolve) op only
-        // supersedes through paths that do not pass an illegal join. A
-        // Resolve supersedes every version in its own history, EVEN when
-        // the path passes through an illegal join (check 4a). Illegal-join
-        // ops are themselves tip candidates (check 4b). The visited set
-        // keys on (op, blocked) so a node reachable by both a blocked and
-        // an unblocked path is still counted via the unblocked one.
-        let mut superseded = false;
-        let mut visited: std::collections::BTreeSet<(OpHash, bool)> =
-            std::collections::BTreeSet::new();
-        visited.insert((*h, false));
-        let mut stack = vec![(*h, false)];
-        while let Some((cur, blocked)) = stack.pop() {
-            if superseded {
-                break;
-            }
-            let Some(kids) = children.get(&cur) else {
-                continue;
-            };
-            for kid in kids {
-                if hash_set.contains(kid) {
-                    let is_resolve = dag
-                        .get(kid)
-                        .map(|s| s.op().kind() == OpKind::Resolve)
-                        .unwrap_or(false);
-                    if is_resolve || (!blocked && !illegal.contains(kid)) {
-                        superseded = true; // kid != h: (h, false) is visited
-                        break;
-                    }
-                    let nb = blocked || illegal.contains(kid);
-                    if visited.insert((*kid, nb)) {
-                        stack.push((*kid, nb));
-                    }
-                    continue;
-                }
-                if visited.insert((*kid, blocked)) {
-                    stack.push((*kid, blocked));
-                }
+fn item_tips_reference(dag: &Dag, hashes: &[OpHash]) -> Vec<OpHash> {
+    let k = hashes.len();
+    if k <= 1 {
+        return hashes.to_vec();
+    }
+    // anc[i][j]: hashes[i] is a strict ancestor of hashes[j] (structural,
+    // through any ops; is_ancestor(x, x) is true, hence the i != j guard).
+    let mut anc = vec![vec![false; k]; k];
+    for i in 0..k {
+        for j in 0..k {
+            if i != j {
+                anc[i][j] = dag.is_ancestor(&hashes[i], &hashes[j]);
             }
         }
-        if !superseded {
+    }
+    // Topological order over the item's ops: repeatedly emit every op whose
+    // item-op ancestors are all already emitted (parents before children,
+    // structurally).
+    let mut emitted = vec![false; k];
+    let mut order: Vec<usize> = Vec::with_capacity(k);
+    while order.len() < k {
+        let mut progressed = false;
+        for j in 0..k {
+            if !emitted[j] && (0..k).all(|i| !anc[i][j] || emitted[i]) {
+                emitted[j] = true;
+                order.push(j);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            panic!("reference: no topological order (cycle)");
+        }
+    }
+    // sup[w] = the ops (indices) that w supersedes, computed directly from
+    // the definition: W supersedes V iff V is in ancestors(W) and either W
+    // is a Resolve or W is a non-resolve whose open versions in
+    // ancestors(W) are exactly {V}.
+    let mut sup: Vec<std::collections::BTreeSet<usize>> =
+        vec![std::collections::BTreeSet::new(); k];
+    for &w in &order {
+        let ancw: std::collections::BTreeSet<usize> = (0..k).filter(|&i| anc[i][w]).collect();
+        // S(W) = open versions in ancestors(W): U in anc(W) such that no
+        // Z in anc(W) supersedes U.
+        let s_set: std::collections::BTreeSet<usize> = ancw
+            .iter()
+            .copied()
+            .filter(|&u| !ancw.iter().any(|&z| sup[z].contains(&u)))
+            .collect();
+        let is_res = dag
+            .get(&hashes[w])
+            .map(|st| st.op().kind() == OpKind::Resolve)
+            .unwrap_or(false);
+        if is_res {
+            sup[w] = ancw;
+        } else if s_set.len() == 1 {
+            sup[w] = s_set;
+        }
+    }
+    let mut tips = Vec::new();
+    for (v, h) in hashes.iter().enumerate() {
+        if !(0..k).any(|w| sup[w].contains(&v)) {
             tips.push(*h);
         }
     }
@@ -709,6 +769,22 @@ mod tests {
         )
         .expect("url");
         item.to_payload_bytes().expect("payload")
+    }
+
+    fn item_bytes_on(item: [u8; 16], title: &str, password: &str) -> Zeroizing<Vec<u8>> {
+        let mut it =
+            Item::new(item, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
+        it.set_field("title", title, &at("2026-11-05T09:00:00Z"))
+            .expect("title");
+        it.set_field("password", password, &at("2026-11-05T09:00:00Z"))
+            .expect("password");
+        it.add_url(
+            "https://demo.example",
+            UrlMatch::ExactHost,
+            &at("2026-11-05T09:00:00Z"),
+        )
+        .expect("url");
+        it.to_payload_bytes().expect("payload")
     }
 
     struct Fixture {
@@ -785,6 +861,43 @@ mod tests {
             .expect("sign");
             self.dag.add(op, &self.registry).expect("add")
         }
+
+        /// Same as `op` but on an explicit item id, so tests can build ops
+        /// of a SECOND item (cross-item joins, A1).
+        #[allow(clippy::too_many_arguments)] // test helper mirrors `op` + item
+        fn op_on(
+            &mut self,
+            item: [u8; 16],
+            op_id: u8,
+            parents: Vec<[u8; 32]>,
+            lamport: u64,
+            device: bool,
+            kind: OpKind,
+            body: &[u8],
+        ) -> [u8; 32] {
+            let (signer, device_id) = if device {
+                (&self.device_b, self.id_b)
+            } else {
+                (&self.device_a, self.id_a)
+            };
+            let payload =
+                Op::seal_payload(&self.vk, &VAULT, &item, kind, body).expect("seal payload");
+            let op = Op::new(
+                VAULT,
+                [op_id; 16],
+                parents,
+                lamport,
+                device_id,
+                at("2026-11-05T10:00:00Z"),
+                kind,
+                Some(item),
+                payload,
+            )
+            .expect("op")
+            .sign(signer)
+            .expect("sign");
+            self.dag.add(op, &self.registry).expect("add")
+        }
     }
 
     #[test]
@@ -813,6 +926,147 @@ mod tests {
         let item = state.item(&ITEM).expect("item");
         assert_eq!(item.field("password"), Some("two"));
         assert_eq!(item.urls().len(), 1);
+    }
+
+    /// A1 (founder, 2026-12-27, proven on 49d8b6c): versions A and B of an
+    /// item joined by an op on ANOTHER item, then a plain Update built on
+    /// that join. The old rule looked only at DIRECT same-item parents, so
+    /// the update silently ended the conflict. The approved rule looks at
+    /// the open versions in the op's OWN history (all ancestors): A and B
+    /// are both still open there, so the update supersedes NOTHING and is
+    /// itself shown as one more version.
+    #[test]
+    fn a_plain_update_after_a_cross_item_join_does_not_end_the_conflict() {
+        let mut f = Fixture::new();
+        let other = [0x44; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", "base"),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", "A"),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", "B"),
+        );
+        // Cross-item join: an op on item Y whose parents are A and B.
+        let join = f.op_on(
+            other,
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", "y"),
+        );
+        // Plain update of X whose only parent is an op of ANOTHER item, so
+        // the old direct-parent check saw no join at all.
+        let u = f.op_on(
+            ITEM,
+            5,
+            vec![join],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", "U"),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        assert_eq!(
+            hashes.len(),
+            3,
+            "A, B and U must all stay visible, got {hashes:?}"
+        );
+        assert!(hashes.contains(&a) && hashes.contains(&b) && hashes.contains(&u));
+    }
+
+    /// A1 delete variant: the same shape with a Delete built on the
+    /// cross-item join. The old rule let the delete win silently and the
+    /// item disappeared with no conflict shown.
+    #[test]
+    fn a_delete_after_a_cross_item_join_keeps_every_version_visible() {
+        let mut f = Fixture::new();
+        let other = [0x44; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", "base"),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", "A"),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", "B"),
+        );
+        let join = f.op_on(
+            other,
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", "y"),
+        );
+        let d = f.op_on(ITEM, 5, vec![join], 4, false, OpKind::Delete, &[]);
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        assert_eq!(
+            hashes.len(),
+            3,
+            "A, B and the delete must all stay visible, got {hashes:?}"
+        );
+        assert!(hashes.contains(&a) && hashes.contains(&b) && hashes.contains(&d));
+        let del = conflict
+            .versions
+            .iter()
+            .find(|v| v.op_hash == d)
+            .expect("delete version");
+        assert!(del.item.is_none(), "a delete version has no item snapshot");
     }
 
     #[test]
@@ -2473,19 +2727,16 @@ mod tests {
             item_of.insert(h, item_idx);
         }
 
-        // Reference setup, mirroring production: reachable set, children
-        // map, per-item ops and illegal-join sets.
+        // Reference setup: reachable set and per-item ops. The reference
+        // itself is computed directly from the SPEC 6.6 definition (A1) and
+        // shares no helper with the fast pass; the random histories already
+        // contain ops of other items between an item's versions (parents
+        // are drawn from all ops), which is the A1 cross-item-join case.
         let heads = f.dag.heads().to_vec();
         let reachable = f.dag.reachable_from(&heads).expect("reachable");
-        let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
         let mut item_ops: BTreeMap<usize, Vec<OpHash>> = BTreeMap::new();
         for h in &reachable {
             let stored = f.dag.get(h).expect("op");
-            for parent in stored.op().parents() {
-                if reachable.contains(parent) {
-                    children.entry(*parent).or_default().push(*h);
-                }
-            }
             if let Some(it) = stored.op().item_id() {
                 if let Some(idx) = items.iter().position(|x| x == it) {
                     item_ops.entry(idx).or_default().push(*h);
@@ -2499,29 +2750,7 @@ mod tests {
             if ops.len() <= 1 {
                 continue;
             }
-            let hash_set: std::collections::BTreeSet<OpHash> = ops.iter().copied().collect();
-            let mut illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
-            for h in ops {
-                let op = f.dag.get(h).expect("op").op();
-                if op.kind() == OpKind::Resolve {
-                    continue;
-                }
-                let item_parents: Vec<OpHash> = op
-                    .parents()
-                    .iter()
-                    .copied()
-                    .filter(|p| hash_set.contains(p))
-                    .collect();
-                let competing = item_parents.iter().enumerate().any(|(i, p)| {
-                    item_parents[i + 1..]
-                        .iter()
-                        .any(|q| !f.dag.is_ancestor(p, q) && !f.dag.is_ancestor(q, p))
-                });
-                if competing {
-                    illegal.insert(*h);
-                }
-            }
-            let mut reference = item_tips_reference(&f.dag, ops, &hash_set, &illegal, &children);
+            let mut reference = item_tips_reference(&f.dag, ops);
             reference.sort();
             let item_id = items[*idx];
             let produced: Option<Vec<OpHash>> = state
@@ -2716,22 +2945,17 @@ mod tests {
             let build = t_build.elapsed();
             let heads = f.dag.heads().to_vec();
             let reachable = f.dag.reachable_from(&heads).expect("reachable");
-            let mut children: BTreeMap<OpHash, Vec<OpHash>> = BTreeMap::new();
             let mut item_ops: BTreeMap<[u8; 16], Vec<OpHash>> = BTreeMap::new();
             for h in &reachable {
                 let stored = f.dag.get(h).expect("op");
-                for parent in stored.op().parents() {
-                    if reachable.contains(parent) {
-                        children.entry(*parent).or_default().push(*h);
-                    }
-                }
                 if let Some(it) = stored.op().item_id() {
                     item_ops.entry(*it).or_default().push(*h);
                 }
             }
-            // Reference (pre-1.8 DFS) timing over the same per-item inputs.
-            // Skipped for the largest shape: the DFS is the slow path this
-            // step replaces, and timing it there would dominate the run.
+            // Reference (A1 definition-direct) timing over the same per-item
+            // inputs. Skipped for the largest shape: the reference is the
+            // slow path this step replaces, and timing it there would
+            // dominate the run.
             let t_ref = std::time::Instant::now();
             let mut ref_total = 0usize;
             for ops in item_ops
@@ -2741,9 +2965,7 @@ mod tests {
                 if ops.len() <= 1 {
                     continue;
                 }
-                let hash_set: std::collections::BTreeSet<OpHash> = ops.iter().copied().collect();
-                let illegal: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
-                ref_total += item_tips_reference(&f.dag, ops, &hash_set, &illegal, &children).len();
+                ref_total += item_tips_reference(&f.dag, ops).len();
             }
             let ref_time = t_ref.elapsed();
             // Fast (production) timing: full materialise, with the
