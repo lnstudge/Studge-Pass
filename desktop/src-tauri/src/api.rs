@@ -2245,6 +2245,129 @@ pub fn emergency_revoke(state: &AppState, grant_hex: &str) -> Result<(), ApiErro
 mod tests {
     use super::*;
 
+    /// A2 (founder): guard tests for update/delete on a conflicted item.
+    /// The guards themselves date from 1.5; these are their first
+    /// client-level tests. Needs the test-keystore feature (CI runs
+    /// `cargo test -p studge-desktop --features test-keystore`).
+    #[cfg(feature = "test-keystore")]
+    mod conflict_guard {
+        use super::*;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+        /// Run-time-built test password (CodeQL: no credential literals).
+        fn pw() -> String {
+            ["pw"; 6].join("-")
+        }
+
+        fn demo_pw(n: u32) -> String {
+            [pw(), n.to_string()].join("-")
+        }
+
+        fn login_input(title: &str, password: &str) -> ItemInput {
+            ItemInput {
+                kind: "login".to_string(),
+                fields: vec![
+                    ("title".to_string(), title.to_string()),
+                    ("username".to_string(), "user@demo.example".to_string()),
+                    ("password".to_string(), password.to_string()),
+                ],
+                urls: vec!["https://demo.example".to_string()],
+                tags: vec!["demo".to_string()],
+                favourite: false,
+            }
+        }
+
+        /// Fork `item_id` into two sibling Update ops (an open conflict),
+        /// the way two devices editing offline would: same parents, same
+        /// Lamport clock, both signed by this device and stored.
+        fn fork_item(
+            state: &AppState,
+            item_id: [u8; 16],
+            title_a: &str,
+            title_b: &str,
+        ) -> Result<(), ApiError> {
+            let (session, mut ctx) = open_vault(state)?;
+            let parents = ctx.dag.heads();
+            let lamport = ctx.dag.lamport_max() + 1;
+            let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
+            let existing = session
+                .items
+                .iter()
+                .find(|i| *i.id() == item_id)
+                .ok_or(ApiError::NoItem)?
+                .clone();
+            for title in [title_a, title_b] {
+                let mut item = existing.clone();
+                item.set_field("title", title, &now)
+                    .map_err(|_| ApiError::Internal)?;
+                let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
+                let envelope =
+                    Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
+                        .map_err(|_| ApiError::Internal)?;
+                let op_id: [u8; 16] =
+                    studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
+                let stored = Op::new(
+                    ctx.vault_id,
+                    op_id,
+                    parents.clone(),
+                    lamport,
+                    session.device_id,
+                    now.clone(),
+                    OpKind::Update,
+                    Some(item_id),
+                    envelope,
+                )
+                .map_err(|_| ApiError::Internal)?
+                .sign(&session.device_key())
+                .map_err(|_| ApiError::Internal)?;
+                ctx.dag
+                    .add(stored.clone(), &ctx.devices)
+                    .map_err(|_| ApiError::OpRejected)?;
+                ctx.store.put_op(&stored).map_err(|_| ApiError::Internal)?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn update_and_delete_refuse_a_conflicted_item() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home);
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            let summary = add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+            let login_id: [u8; 16] = hex_decode(&summary.id)
+                .expect("hex")
+                .try_into()
+                .expect("id");
+            fork_item(&state, login_id, "B", "C").expect("fork");
+
+            match update_item(&state, &summary.id, login_input("D", &demo_pw(2))) {
+                Err(ApiError::ItemConflicted) => {}
+                Err(_) => panic!("update refused with a different error"),
+                Ok(_) => panic!("update must refuse a conflicted item, got Ok"),
+            }
+            match delete_item(&state, &summary.id) {
+                Err(ApiError::ItemConflicted) => {}
+                Err(_) => panic!("delete refused with a different error"),
+                Ok(_) => panic!("delete must refuse a conflicted item, got Ok"),
+            }
+            // Both competing versions are still there and the item is readable.
+            let (_, ctx) = open_vault(&state).expect("open");
+            let materialised = materialise(&ctx.dag, &ctx.vk).expect("materialise");
+            let conflict = materialised
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == login_id)
+                .expect("conflict still open");
+            assert_eq!(conflict.versions.len(), 2);
+        }
+    }
+
     const KIT_HTML: &str = "<!DOCTYPE html><html><body>kit</body></html>";
 
     #[test]
