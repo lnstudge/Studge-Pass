@@ -305,7 +305,7 @@ jobs:
           # BEFORE anything that could wipe it (an emulator restart).
           save_probe_evidence() {
             local tag="$1"
-            local dir="/tmp/kb-probe-$tag"
+            local dir="/tmp/evidence/kb-probe-$tag"
             mkdir -p "$dir"
             adb shell logcat -d > "$dir/logcat.txt" 2>/dev/null || true
             adb exec-out screencap -p > "$dir/screenshot.png" 2>/dev/null || true
@@ -315,6 +315,39 @@ jobs:
             adb shell uiautomator dump /sdcard/kb-probe-hierarchy.xml >/dev/null 2>&1 || true
             adb pull /sdcard/kb-probe-hierarchy.xml "$dir/hierarchy.xml" >/dev/null 2>&1 || true
             echo "probe evidence ($tag) saved to $dir: $(ls "$dir" 2>/dev/null | tr '\n' ' ')"
+          }
+          mkdir -p /tmp/evidence
+          PROBE_LOG=/tmp/evidence/kb-probe-log.txt
+          : > "$PROBE_LOG"
+          plog() { echo "$*" | tee -a "$PROBE_LOG"; }
+          # Evidence (2026-12-27): local fresh boot of the same
+          # google_apis image AND CI 518d3fe (autofill-e2e + persistence jobs
+          # red with "emulator keyboard not ready"): after every wipe the
+          # image runs a Google Play Services first-boot storm — logcat shows
+          # "ANR in com.google.android.gms" / "gms.persistent" /
+          # "com.google.android.as" with system_server at 48-78% kernel time
+          # and thousands of major page faults, and the focus window becomes
+          # "Application Not Responding: system". A probe running inside the
+          # storm times out. Wait BOUNDED for the storm to pass before
+          # probing: no ANR dialog focused and no new ANR for 15 s, at most
+          # 4 minutes. This is emulator setup, not a test-flow change.
+          wait_system_settled() {
+            local end=$((SECONDS+240))
+            while true; do
+              local anr_focus c1 c2
+              anr_focus=$(adb shell dumpsys window 2>/dev/null | grep -c "Application Not Responding" || true)
+              c1=$(adb shell logcat -d -s ActivityManager:E 2>/dev/null | grep -c "ANR in" || true)
+              sleep 15
+              c2=$(adb shell logcat -d -s ActivityManager:E 2>/dev/null | grep -c "ANR in" || true)
+              if [ "$anr_focus" = "0" ] && [ "$c1" = "$c2" ]; then
+                plog "system settled before probe (no ANR dialog, no new ANR for 15s)"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                plog "WARNING: system still ANR-ing after 240s (anr_focus=$anr_focus anvils=$c1->$c2); continuing — the restart path handles a hard wedge"
+                return 0
+              fi
+            done
           }
           dismiss_anr() {
             # Evidence p3-run1 (local emulator, 2026-12-27): a cold boot can
@@ -330,13 +363,13 @@ jobs:
               if [ -n "$coords" ]; then
                 set -- $coords
                 adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
-                echo "ANR dialog dismissed (Wait tapped)"
+                plog "ANR dialog dismissed (Wait tapped) — setup problem, not app proof"
               fi
               if [ "$SECONDS" -ge "$end" ]; then return 1; fi
               sleep 3
             done
           }
-          dismiss_anr || echo "::warning::ANR dialog still present after 90s"
+          dismiss_anr || plog "WARNING: ANR dialog still present after 90s"
           probe_keyboard() {
             # Settings (not the dialer) and its search field, found by
             # resource-id or class — never by text (3.1).
@@ -362,6 +395,7 @@ jobs:
               # Fallback (evidence p3-run1: this image's Settings homepage
               # may show no EditText at all): the dialer's number field,
               # found by class, with a bounded wait for its window.
+              plog "probe: no Settings field matched; dialer fallback used (setup note)"
               adb shell am start -a android.intent.action.DIAL >/dev/null 2>&1 || true
               end=$((SECONDS+15))
               while true; do
@@ -374,10 +408,11 @@ jobs:
             fi
             coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
             if [ -n "$coords" ]; then
+              plog "probe: tapping matched field: $(echo "$line" | grep -o 'resource-id="[^"]*"' | head -1) $(echo "$line" | grep -o 'class="[^"]*"' | head -1) bounds=$coords"
               set -- $coords
               adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
             else
-              echo "probe: no search field / EditText found in the hierarchy"
+              plog "probe: no search field / EditText found in the hierarchy"
             fi
             end=$((SECONDS+45))
             while true; do
@@ -405,7 +440,8 @@ jobs:
                 return 0
               fi
               if [ "$SECONDS" -ge "$end" ]; then
-                echo "::warning::keyboard still shown after closing Settings"
+                plog "SETUP FAILURE: keyboard still shown after closing Settings"
+                echo "::error::keyboard still shown after closing Settings (setup failure)"
                 save_probe_evidence "still-shown"
                 return 1
               fi
@@ -416,7 +452,7 @@ jobs:
             adb emu kill || true
             sleep 5
             nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
-              -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 \
+              -gpu swiftshader_indirect -no-snapshot -memory 4096 \
               > /tmp/emulator.log 2>&1 &
             end=$((SECONDS+300))
             while true; do
@@ -435,7 +471,9 @@ jobs:
             adb shell settings put global animator_duration_scale 0
             adb shell input keyevent 82
             adb shell wm dismiss-keyguard || true
+            wait_system_settled
           }
+          wait_system_settled
           echo "selected keyboard before probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
           if probe_keyboard; then
             echo "keyboard probe: IME shown on first attempt"
@@ -450,7 +488,7 @@ jobs:
               exit 1
             fi
           fi
-          close_settings_and_confirm_hidden || true
+          close_settings_and_confirm_hidden || exit 1
           echo "selected keyboard after probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
       # Record free memory, emulator RAM/CPU settings and the selected
       # keyboard before and after the class.
@@ -496,8 +534,8 @@ jobs:
           cp -r android/app/build/outputs/androidTest-results /tmp/evidence/androidTest-results 2>/dev/null || true
           cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
           ls -la /tmp/evidence || true
-      - name: Upload failure evidence
-        if: failure()
+      - name: Upload evidence (pass and fail, D1)
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-emulator-evidence-${{ matrix.short }}
