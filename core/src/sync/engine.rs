@@ -416,9 +416,18 @@ impl SyncEngine {
     ///
     /// # Error semantics
     ///
-    /// Any error leaves `state` unchanged.  In particular:
-    /// - Ops staged during step 2 are discarded; the committed DAG is untouched.
-    /// - Pending ops that could not be pushed are restored to the queue.
+    /// An error does NOT leave `state` unchanged — progress already made
+    /// is kept so a retry does not start from zero (S2 review 1.3/1.4):
+    /// - Ops pulled and verified before the error stay in the DAG, are
+    ///   marked accepted, and the pull cursor has advanced.
+    /// - Batches the relay acknowledged before the error (even when a
+    ///   later batch fails with 429, 5xx or network loss) are removed
+    ///   from the pending queue and `head_unpublished` is set, so the
+    ///   next sync publishes a head naming them.
+    /// - Ops that could not be pushed stay in the pending queue; ops
+    ///   staged but not yet verified are discarded.
+    /// The caller MUST persist the state (commit_sync_point) after every
+    /// sync call, whether it succeeded or failed.
     pub fn sync(
         &self,
         vault_id: [u8; 16],

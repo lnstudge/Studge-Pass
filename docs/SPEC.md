@@ -672,8 +672,10 @@ before using any field of the op, including its `parents`.
 ### 6.6 Conflict resolution
 
 Two item versions conflict when neither is an ancestor of the other. The winner
-is the op with the highest `(lamport, device_id)` tuple, comparing `device_id` as
-16 raw bytes. The rule is total, deterministic and identical on every client, so
+is the op with the highest `(lamport, device_id, op_hash)` tuple, comparing
+`device_id` as 16 raw bytes and `op_hash` as 32 raw bytes; the hash tiebreak
+keeps the order total when one device emits two ops at the same Lamport clock.
+The rule is total, deterministic and identical on every client, so
 all devices converge without coordination. The winner only decides which version
 the plain item list shows; it never ends a conflict (below).
 
@@ -699,7 +701,7 @@ this rule: a linear history that routes through another item's ops is not a
 conflict. The computation is purely structural, so every device reaches the
 same result whatever order the ops arrived in.
 
-**Resolve-to-delete.** A  op carries the chosen snapshot as its
+**Resolve-to-delete.** A `resolve` op carries the chosen snapshot as its
 payload. An EMPTY payload is an explicit resolve-to-delete: the user chose
 “keep it deleted” and the item stays deleted. Any other payload MUST parse
 strictly as an item snapshot; a resolve payload that is neither empty nor a

@@ -223,7 +223,7 @@ named clause blocks it, or it is a recorded risk that later phases must close.
 | 5 | Inflate the Lamport clock to win a conflict | `lamport = 1 + max(parents)` is mandatory (§6.5); a *member* can still win last-writer-wins by chaining ops they are allowed to make (§9.1) | Partly — R-0113 context |
 | 6 | Serve an older head (rollback) | Descent from the pinned head is mandatory (§6.9) | Blocked, except first sync (R-0102) |
 | 7 | Freeze: serve the pinned head forever while newer ops exist | Indistinguishable from “no changes” without a second channel (§6.9) | R-0106 |
-| 8 | Truncate the tail of history | `op_count` and head descent (§6.8–6.9) | Blocked |
+| 8 | Truncate the tail of history | Head descent plus `op_count`/`lamport_max` counters (§6.9 checks 2–4), enforced in `check_head_update` and tested by `a_rollback_is_detected`, `counters_may_not_regress`, `a_head_naming_an_unknown_op_fails` (core/src/oplog/head.rs) and `rollback_is_rejected` (core/src/sync/engine.rs) | Blocked once a head is pinned; the first sync is trust-on-first-use (R-0102), as row 6 |
 | 9 | Substitute a contact's public key during sharing | Transparency log + safety codes (§9.3–9.4) | Blocked after verification (R-0104) |
 | 10 | Replay a recovery or emergency grant | Context binding via HPKE `info` and `key_epoch` (§9.2, §10.4) | Blocked; the relay can still shorten the wait (R-0111) |
 | 11 | Brute-force the password from a stolen relay database | Needs the Secret Key to form the MUK (§4.3) | Blocked; kit theft changes that (R-0108) |
