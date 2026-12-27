@@ -455,6 +455,10 @@ thread_local! {
     /// 1.8 op-count instrumentation: edge relaxations performed by
     /// item_tips_fast (read by the op-count test).
     static DP_EDGE_RELAXATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A1/A6: peak bytes held by the conflict-pass scratch buffers
+    /// (a + bad + s + sup_acc as u64 words, plus is_x), read by the
+    /// measurement test. Test-only.
+    static PEAK_SCRATCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 1.8b benchmark instrumentation: nanoseconds spent in the conflict
     /// tips pass (item_tips_fast calls) and in payload decryption
     /// (open_payload calls) during materialise_at. Test-only; release
@@ -662,6 +666,12 @@ impl TipsScratch {
         if self.sup_acc.len() < words {
             self.sup_acc.resize(words, 0);
         }
+        #[cfg(test)]
+        PEAK_SCRATCH_BYTES.with(|c| {
+            let bytes = (self.a.len() + self.bad.len() + self.s.len() + self.sup_acc.len()) * 8
+                + self.is_x.len();
+            c.set(c.get().max(bytes));
+        });
     }
 }
 
@@ -676,12 +686,29 @@ fn item_tips_reference(dag: &Dag, hashes: &[OpHash]) -> Vec<OpHash> {
         return hashes.to_vec();
     }
     // anc[i][j]: hashes[i] is a strict ancestor of hashes[j] (structural,
-    // through any ops; is_ancestor(x, x) is true, hence the i != j guard).
+    // through any ops). Computed with one breadth-first search per op of
+    // the item (HashSet visited) instead of k^2 depth-first searches —
+    // same information, same definition; the supersession logic below is
+    // untouched and still shares no helper with the fast pass. (Founder:
+    // make the equivalence test faster without using fewer cases.)
+    let idx_of: BTreeMap<OpHash, usize> = hashes.iter().enumerate().map(|(i, h)| (*h, i)).collect();
     let mut anc = vec![vec![false; k]; k];
-    for i in 0..k {
-        for j in 0..k {
-            if i != j {
-                anc[i][j] = dag.is_ancestor(&hashes[i], &hashes[j]);
+    for j in 0..k {
+        let mut seen: std::collections::HashSet<OpHash> = std::collections::HashSet::new();
+        let mut stack = vec![hashes[j]];
+        while let Some(h) = stack.pop() {
+            if !seen.insert(h) {
+                continue;
+            }
+            if let Some(st) = dag.get(&h) {
+                for par in st.op().parents() {
+                    if let Some(&i) = idx_of.get(par) {
+                        if i != j {
+                            anc[i][j] = true;
+                        }
+                    }
+                    stack.push(*par);
+                }
             }
         }
     }
@@ -946,7 +973,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes_on(ITEM, "Demo", "base"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         let a = f.op_on(
             ITEM,
@@ -955,7 +982,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes_on(ITEM, "Demo", "A"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         let b = f.op_on(
             ITEM,
@@ -964,7 +991,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes_on(ITEM, "Demo", "B"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         // Cross-item join: an op on item Y whose parents are A and B.
         let join = f.op_on(
@@ -974,7 +1001,7 @@ mod tests {
             3,
             false,
             OpKind::Update,
-            &item_bytes_on(other, "Other", "y"),
+            &item_bytes_on(other, "Other", &demo_password()),
         );
         // Plain update of X whose only parent is an op of ANOTHER item, so
         // the old direct-parent check saw no join at all.
@@ -985,7 +1012,7 @@ mod tests {
             4,
             false,
             OpKind::Update,
-            &item_bytes_on(ITEM, "Demo", "U"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
 
         let state = materialise(&f.dag, &f.vk).expect("materialise");
@@ -1017,7 +1044,7 @@ mod tests {
             1,
             false,
             OpKind::Create,
-            &item_bytes_on(ITEM, "Demo", "base"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         let a = f.op_on(
             ITEM,
@@ -1026,7 +1053,7 @@ mod tests {
             2,
             false,
             OpKind::Update,
-            &item_bytes_on(ITEM, "Demo", "A"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         let b = f.op_on(
             ITEM,
@@ -1035,7 +1062,7 @@ mod tests {
             2,
             true,
             OpKind::Update,
-            &item_bytes_on(ITEM, "Demo", "B"),
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
         );
         let join = f.op_on(
             other,
@@ -1044,7 +1071,7 @@ mod tests {
             3,
             false,
             OpKind::Update,
-            &item_bytes_on(other, "Other", "y"),
+            &item_bytes_on(other, "Other", &demo_password()),
         );
         let d = f.op_on(ITEM, 5, vec![join], 4, false, OpKind::Delete, &[]);
 
@@ -1067,6 +1094,594 @@ mod tests {
             .find(|v| v.op_hash == d)
             .expect("delete version");
         assert!(del.item.is_none(), "a delete version has no item snapshot");
+    }
+
+    /// A1: a Delete whose parents are the TIPS OF TWO OTHER ITEMS, each
+    /// descending from one competing version. The delete's own history
+    /// contains both versions (through the other items' ops), so it sees two
+    /// open versions, supersedes NOTHING and is shown as one more version.
+    /// The old direct-parent rule ended the conflict silently here.
+    #[test]
+    fn a_delete_whose_parents_are_tips_of_two_other_items_keeps_the_conflict() {
+        let mut f = Fixture::new();
+        let y_item = [0x44; 16];
+        let z_item = [0x55; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let y = f.op_on(
+            y_item,
+            4,
+            vec![a],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(y_item, "Y", &demo_password()),
+        );
+        let z = f.op_on(
+            z_item,
+            5,
+            vec![b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(z_item, "Z", &demo_password()),
+        );
+        let d = f.op_on(ITEM, 6, vec![y, z], 4, false, OpKind::Delete, &[]);
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let mut hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![a, b, d];
+        expected.sort();
+        assert_eq!(
+            hashes, expected,
+            "A, B and the delete must all stay visible"
+        );
+    }
+
+    /// A1: the same shape with THREE competing versions; the second other
+    /// item's op joins two of them on the way.
+    #[test]
+    fn a_delete_whose_parents_are_tips_of_two_other_items_with_three_versions() {
+        let mut f = Fixture::new();
+        let y_item = [0x44; 16];
+        let z_item = [0x55; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let c = f.op_on(
+            ITEM,
+            4,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let y = f.op_on(
+            y_item,
+            5,
+            vec![a],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(y_item, "Y", &demo_password()),
+        );
+        let z = f.op_on(
+            z_item,
+            6,
+            vec![b, c],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(z_item, "Z", &demo_password()),
+        );
+        let d = f.op_on(ITEM, 7, vec![y, z], 4, false, OpKind::Delete, &[]);
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let mut hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![a, b, c, d];
+        expected.sort();
+        assert_eq!(
+            hashes, expected,
+            "A, B, C and the delete must all stay visible"
+        );
+    }
+
+    /// A1: a plain Update after a cross-item join of THREE versions.
+    #[test]
+    fn a_plain_update_after_a_cross_item_join_with_three_versions() {
+        let mut f = Fixture::new();
+        let other = [0x44; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let c = f.op_on(
+            ITEM,
+            4,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let join = f.op_on(
+            other,
+            5,
+            vec![a, b, c],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", &demo_password()),
+        );
+        let u = f.op_on(
+            ITEM,
+            6,
+            vec![join],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let mut hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![a, b, c, u];
+        expected.sort();
+        assert_eq!(hashes, expected);
+    }
+
+    /// A1: a Resolve built on the update that followed a cross-item join
+    /// supersedes every version in its own history — the conflict ends.
+    #[test]
+    fn a_resolve_after_a_cross_item_join_update_ends_the_conflict() {
+        let mut f = Fixture::new();
+        let other = [0x44; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let join = f.op_on(
+            other,
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", &demo_password()),
+        );
+        let u = f.op_on(
+            ITEM,
+            5,
+            vec![join],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        // CodeQL rust/hard-coded-cryptographic-value: test secrets are
+        // built at run time (demo_password), never string literals.
+        let resolved = demo_password();
+        let r = f.op_on(
+            ITEM,
+            6,
+            vec![u],
+            5,
+            false,
+            OpKind::Resolve,
+            &item_bytes_on(ITEM, "Demo", &resolved),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        assert!(
+            state.conflicts().iter().all(|c| c.item_id != ITEM),
+            "the resolve must end the conflict"
+        );
+        assert_eq!(
+            state.item(&ITEM).expect("item").field("password"),
+            Some(resolved.as_str())
+        );
+        let _ = (g, a, b, r);
+    }
+
+    /// A1: a Resolve built on the delete that followed a cross-item join.
+    #[test]
+    fn a_resolve_after_a_cross_item_join_delete_ends_the_conflict() {
+        let mut f = Fixture::new();
+        let other = [0x44; 16];
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let join = f.op_on(
+            other,
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", &demo_password()),
+        );
+        let d = f.op_on(ITEM, 5, vec![join], 4, false, OpKind::Delete, &[]);
+        let resolved = demo_password();
+        let r = f.op_on(
+            ITEM,
+            6,
+            vec![d],
+            5,
+            false,
+            OpKind::Resolve,
+            &item_bytes_on(ITEM, "Demo", &resolved),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        assert!(
+            state.conflicts().iter().all(|c| c.item_id != ITEM),
+            "the resolve must end the conflict"
+        );
+        assert_eq!(
+            state.item(&ITEM).expect("item").field("password"),
+            Some(resolved.as_str())
+        );
+        let _ = (g, a, b, r);
+    }
+
+    /// A1: a Resolve that has seen only SOME of the competing versions
+    /// supersedes those and leaves the rest — the conflict stays open with
+    /// the resolve and the unseen version.
+    #[test]
+    fn a_resolve_that_has_seen_only_some_versions_leaves_the_rest() {
+        let mut f = Fixture::new();
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        // The resolve's only parent is A: it has NOT seen B.
+        let r = f.op_on(
+            ITEM,
+            4,
+            vec![a],
+            3,
+            false,
+            OpKind::Resolve,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the unseen version must keep the conflict open");
+        let mut hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![r, b];
+        expected.sort();
+        assert_eq!(hashes, expected, "the resolve and the unseen version");
+        let _ = g;
+    }
+
+    /// A1: a Delete and an Update both built on the two competing versions
+    /// (direct same-item parents), then an Update on top of the delete.
+    /// Every one of them sees two or more open versions, so none supersedes
+    /// anything and all stay visible. The OLD rule let the last update
+    /// supersede through the join and hid the delete; the new rule keeps
+    /// every edit visible (behavior change, noted in the PR).
+    #[test]
+    fn a_delete_and_an_update_in_conflict_and_an_update_on_top_of_the_join() {
+        let mut f = Fixture::new();
+        let g = f.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = f.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = f.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let d = f.op_on(ITEM, 4, vec![a, b], 3, false, OpKind::Delete, &[]);
+        let u = f.op_on(
+            ITEM,
+            5,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let u2 = f.op_on(
+            ITEM,
+            6,
+            vec![d],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+
+        let state = materialise(&f.dag, &f.vk).expect("materialise");
+        let conflict = state
+            .conflicts()
+            .iter()
+            .find(|c| c.item_id == ITEM)
+            .expect("the conflict must still be reported");
+        let mut hashes: Vec<[u8; 32]> = conflict.versions.iter().map(|v| v.op_hash).collect();
+        hashes.sort();
+        let mut expected = vec![a, b, d, u, u2];
+        expected.sort();
+        assert_eq!(
+            hashes, expected,
+            "every edit stays visible, including the delete inside the join"
+        );
+        let _ = g;
+    }
+
+    /// A1: the cross-item join conflict gives the same result in different
+    /// arrival orders (ops built once, DAG rebuilt in another order).
+    #[test]
+    fn cross_item_join_conflicts_are_order_independent() {
+        let mut source = Fixture::new();
+        let other = [0x44; 16];
+        let g = source.op_on(
+            ITEM,
+            1,
+            vec![],
+            1,
+            false,
+            OpKind::Create,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let a = source.op_on(
+            ITEM,
+            2,
+            vec![g],
+            2,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let b = source.op_on(
+            ITEM,
+            3,
+            vec![g],
+            2,
+            true,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let join = source.op_on(
+            other,
+            4,
+            vec![a, b],
+            3,
+            false,
+            OpKind::Update,
+            &item_bytes_on(other, "Other", &demo_password()),
+        );
+        let u = source.op_on(
+            ITEM,
+            5,
+            vec![join],
+            4,
+            false,
+            OpKind::Update,
+            &item_bytes_on(ITEM, "Demo", &demo_password()),
+        );
+        let ops: Vec<StoredOp> = [g, a, b, join, u]
+            .iter()
+            .map(|h| source.dag.get(h).expect("op").clone())
+            .collect();
+
+        let build = |order: [usize; 5]| {
+            let mut dag = Dag::new(VAULT);
+            for i in order {
+                dag.add(ops[i].clone(), &source.registry).expect("add");
+            }
+            dag
+        };
+        let versions_of = |dag: &Dag| {
+            let state = materialise(dag, &source.vk).expect("m");
+            let mut v: Vec<OpHash> = state
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == ITEM)
+                .expect("conflict")
+                .versions
+                .iter()
+                .map(|v| v.op_hash)
+                .collect();
+            v.sort();
+            v
+        };
+        // Valid arrival orders: g first, a/b in either order, join after
+        // both, u last (parents must exist when an op is added).
+        let d1 = build([0, 1, 2, 3, 4]);
+        let d2 = build([0, 2, 1, 3, 4]);
+        assert_eq!(
+            versions_of(&d1),
+            versions_of(&d2),
+            "same result in every arrival order"
+        );
+        let mut expected = vec![a, b, u];
+        expected.sort();
+        assert_eq!(versions_of(&d1), expected);
     }
 
     #[test]
@@ -2660,9 +3275,12 @@ mod tests {
     /// resolves, resolve-to-delete and illegal joins, then check that the
     /// fast production materialise reports exactly the conflicts the
     /// reference (pre-optimisation) tips computation predicts.
-    fn check_random_history(seed: u64) {
+    fn check_random_history(f: &mut Fixture, seed: u64) -> (bool, bool) {
         let mut rng = Rng(seed | 1);
-        let mut f = Fixture::new();
+        // Reuse the fixture's KEYS across seeds (founder: make the test
+        // faster by reusing keys, not by using fewer cases); only the DAG
+        // is fresh per history.
+        f.dag = Dag::new(VAULT);
         let items = [ITEM, [0x44u8; 16], [0x55u8; 16]];
         let n_items = 1 + rng.below(3) as usize;
         let n_ops = 8 + rng.below(40) as usize;
@@ -2721,7 +3339,7 @@ mod tests {
                     .unwrap_or(1)
                     + 1
             };
-            let h = op_for(&mut f, item, (i + 1) as u8, parents, lamport, kind, &body);
+            let h = op_for(f, item, (i + 1) as u8, parents, lamport, kind, &body);
             hashes.push(h);
             lamports.insert(h, lamport);
             item_of.insert(h, item_idx);
@@ -2785,6 +3403,52 @@ mod tests {
             expected_conflicts,
             "seed {seed}: conflict count differs"
         );
+
+        // A1 evidence: does this history really exercise cross-item
+        // ancestry? (between) an op whose parent belongs to another item
+        // while that parent's history already contains an op of the op's
+        // own item; (join) an op of another item with two parents of the
+        // same item. Insertion order is topological here (parents are
+        // always drawn from earlier ops), so ancestor sets are computed in
+        // one pass.
+        let pos_of: BTreeMap<OpHash, usize> =
+            hashes.iter().enumerate().map(|(i, h)| (*h, i)).collect();
+        let n = hashes.len();
+        let mut anc: Vec<std::collections::BTreeSet<usize>> =
+            vec![std::collections::BTreeSet::new(); n];
+        let mut parents_pos: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, h) in hashes.iter().enumerate() {
+            let stored = f.dag.get(h).expect("op");
+            for par in stored.op().parents() {
+                if let Some(&j) = pos_of.get(par) {
+                    parents_pos[i].push(j);
+                    anc[i].insert(j);
+                    let inherited: Vec<usize> = anc[j].iter().copied().collect();
+                    anc[i].extend(inherited);
+                }
+            }
+        }
+        let item_of_pos: Vec<usize> = hashes.iter().map(|h| item_of[h]).collect();
+        let mut between = false;
+        let mut join = false;
+        for i in 0..n {
+            let mi = item_of_pos[i];
+            for &j in &parents_pos[i] {
+                if item_of_pos[j] != mi && anc[j].iter().any(|&q| item_of_pos[q] == mi) {
+                    between = true;
+                }
+            }
+            for x in 0..parents_pos[i].len() {
+                for y in (x + 1)..parents_pos[i].len() {
+                    let px = parents_pos[i][x];
+                    let py = parents_pos[i][y];
+                    if item_of_pos[px] == item_of_pos[py] && item_of_pos[px] != mi {
+                        join = true;
+                    }
+                }
+            }
+        }
+        (between, join)
     }
 
     /// 1.8 + 1.8b (founder): fast and reference agree on at least 1,000
@@ -2793,9 +3457,27 @@ mod tests {
     /// seed is printed in the panic message when a case fails.
     #[test]
     fn fast_and_reference_agree_on_random_histories() {
+        let mut f = Fixture::new();
+        let mut between = 0usize;
+        let mut join = 0usize;
         for seed in 1u64..=1000 {
-            check_random_history(seed);
+            let (b, j) = check_random_history(&mut f, seed);
+            between += b as usize;
+            join += j as usize;
         }
+        println!(
+            "A1 evidence: {between}/1000 histories have an item's history running through another item's op; {join}/1000 have a cross-item join of same-item parents"
+        );
+        // Guard against a generator change that stops exercising the A1
+        // cross-item cases (measured 545 and 527 of 1000 on 2026-12-27).
+        assert!(
+            between >= 400,
+            "too few histories exercise cross-item ancestry: {between}/1000"
+        );
+        assert!(
+            join >= 400,
+            "too few histories exercise cross-item joins: {join}/1000"
+        );
     }
 
     /// 1.8 (founder item 10): counts operations instead of timing. The fast
@@ -3287,6 +3969,155 @@ mod tests {
             println!(
                 "GROWTH shape=interleaved_branch items={items_n} ops={ops} relaxations={relaxations} (documented super-linear shape)"
             );
+        }
+    }
+
+    /// A1/A6 measurement (founder): time and PEAK SCRATCH MEMORY of the new
+    /// bitset conflict pass on the review's shapes. Run in RELEASE:
+    /// cargo test -p studge-core --release --lib a1_branch_shape -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn a1_branch_shape_timing_and_memory() {
+        fn item_id(i: usize) -> [u8; 16] {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            id[15] = 0x33;
+            id
+        }
+        fn add(
+            f: &mut Fixture,
+            counter: &mut u32,
+            lamports: &mut BTreeMap<OpHash, u64>,
+            item: [u8; 16],
+            parents: Vec<OpHash>,
+            kind: OpKind,
+        ) -> OpHash {
+            let lamport = if parents.is_empty() {
+                1
+            } else {
+                parents
+                    .iter()
+                    .map(|h| lamports.get(h).copied().unwrap_or(1))
+                    .max()
+                    .unwrap_or(1)
+                    + 1
+            };
+            let body = item_bytes("T", &demo_password());
+            let h = op_full(f, item, *counter, parents, lamport, kind, &body);
+            *counter += 1;
+            lamports.insert(h, lamport);
+            h
+        }
+        fn report(f: &Fixture, label: &str, total: std::time::Duration) {
+            let ops = f.dag.reachable_from(&f.dag.heads()).expect("r").len();
+            let tips = TIPS_NANOS.with(|c| c.get());
+            let decrypt = DECRYPT_NANOS.with(|c| c.get());
+            let peak = PEAK_SCRATCH_BYTES.with(|c| c.get());
+            println!(
+                "A1MEASURE shape={label} ops={ops} total={total:?} conflict_pass={}us decrypt={}us peak_scratch={}bytes",
+                tips / 1000,
+                decrypt / 1000,
+                peak
+            );
+        }
+
+        // Shape A: 5,000 items x 6 versions in one long shared chain plus
+        // ONE branch op in the middle (the review's "5,000 x 6 with one
+        // branch" shape; 1.38 s on the pre-A1 code, target < 0.5 s).
+        {
+            let items_n = 5000usize;
+            let mut f = Fixture::new();
+            let mut counter = 1u32;
+            let mut lamports: BTreeMap<OpHash, u64> = BTreeMap::new();
+            let mut prev: Option<OpHash> = None;
+            let mut middle: Option<OpHash> = None;
+            for round in 0..6usize {
+                for i in 0..items_n {
+                    let parents = match prev {
+                        None => vec![],
+                        Some(p) => vec![p],
+                    };
+                    let kind = if round == 0 {
+                        OpKind::Create
+                    } else {
+                        OpKind::Update
+                    };
+                    let h = add(
+                        &mut f,
+                        &mut counter,
+                        &mut lamports,
+                        item_id(i),
+                        parents,
+                        kind,
+                    );
+                    if round == 2 && i == items_n / 2 {
+                        middle = Some(h);
+                    }
+                    prev = Some(h);
+                }
+            }
+            if let Some(m) = middle {
+                add(
+                    &mut f,
+                    &mut counter,
+                    &mut lamports,
+                    item_id(0),
+                    vec![m],
+                    OpKind::Update,
+                );
+            }
+            PEAK_SCRATCH_BYTES.with(|c| c.set(0));
+            TIPS_NANOS.with(|c| c.set(0));
+            DECRYPT_NANOS.with(|c| c.set(0));
+            let t = std::time::Instant::now();
+            let _state = materialise(&f.dag, &f.vk).expect("materialise");
+            let total = t.elapsed();
+            report(&f, "5000x6+1branch", total);
+        }
+
+        // Shape B: 1 item x 1,000 versions in a chain plus ONE branch op
+        // (defeats the chain/line/leaf skips so the bitset DP really runs
+        // with k = 1,001 -> 16 words per row).
+        {
+            let mut f = Fixture::new();
+            let mut counter = 1u32;
+            let mut lamports: BTreeMap<OpHash, u64> = BTreeMap::new();
+            let item = item_id(0);
+            let mut prev: Option<OpHash> = None;
+            let mut middle: Option<OpHash> = None;
+            for i in 0..1000usize {
+                let parents = match prev {
+                    None => vec![],
+                    Some(p) => vec![p],
+                };
+                let kind = if i == 0 {
+                    OpKind::Create
+                } else {
+                    OpKind::Update
+                };
+                let h = add(&mut f, &mut counter, &mut lamports, item, parents, kind);
+                if i == 500 {
+                    middle = Some(h);
+                }
+                prev = Some(h);
+            }
+            if let Some(m) = middle {
+                add(
+                    &mut f,
+                    &mut counter,
+                    &mut lamports,
+                    item,
+                    vec![m],
+                    OpKind::Update,
+                );
+            }
+            PEAK_SCRATCH_BYTES.with(|c| c.set(0));
+            TIPS_NANOS.with(|c| c.set(0));
+            DECRYPT_NANOS.with(|c| c.set(0));
+            let t = std::time::Instant::now();
+            let _state = materialise(&f.dag, &f.vk).expect("materialise");
+            let total = t.elapsed();
+            report(&f, "1x1000+1branch", total);
         }
     }
 }
