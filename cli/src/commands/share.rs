@@ -400,6 +400,17 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
 }
 
 pub fn remove(vault: String, member: String, wraps: Vec<String>) -> Result<()> {
+    // B1 (founder): member removal is turned OFF until the key-epoch
+    // retention fix (B2) and the single-transaction write (B3) land.
+    // This returns before App::new, so nothing is read or written.
+    let _ = (vault, member, wraps);
+    Err(anyhow::anyhow!("Removing a member is not available yet"))
+}
+
+/// The pre-B1 removal implementation, kept for the B2/B3 fix. Dead code
+/// while removal is off (B1).
+#[allow(dead_code)]
+fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> {
     let app = App::new()?;
     let cfg = Config::load(&app.home.join("config.json"))?;
     let ctx = load_context(&app, &cfg)?;
@@ -467,4 +478,20 @@ pub fn remove(vault: String, member: String, wraps: Vec<String>) -> Result<()> {
     let _ = vk_share_aad;
     println!("key_rotation op {} appended (epoch {}); removed member cannot read new ops (R-0105 wording: they keep what they already had)", hex_encode(op.op().op_id()), new_epoch);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// B1: removal is off — it refuses with the clear message before
+    /// opening the app or the store, so nothing can be written.
+    #[test]
+    fn remove_is_off_and_writes_nothing() {
+        let err = super::remove(
+            "00".repeat(16),
+            "11".repeat(16),
+            vec![format!("{}={}", "22".repeat(16), "33".repeat(32))],
+        )
+        .expect_err("removal must refuse while it is off");
+        assert_eq!(err.to_string(), "Removing a member is not available yet");
+    }
 }

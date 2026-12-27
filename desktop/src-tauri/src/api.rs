@@ -58,6 +58,10 @@ pub enum ApiError {
     ItemConflicted,
     #[error("internal error")]
     Internal,
+    /// B1 (founder): member removal is off until the key-epoch retention
+    /// fix (B2) and the single-transaction write (B3) land.
+    #[error("Removing a member is not available yet")]
+    RemovalDisabled,
 }
 
 impl From<studge_core::CoreError> for ApiError {
@@ -1619,6 +1623,20 @@ pub fn share_remove_member(
     member_hex: String,
     wraps: Vec<String>,
 ) -> Result<ShareOverview, ApiError> {
+    // B1 (founder): member removal is OFF — refuse before any state is
+    // read or written (see share_remove_member_impl for the pre-B1 body).
+    let _ = (state, member_hex, wraps);
+    Err(ApiError::RemovalDisabled)
+}
+
+/// The pre-B1 removal implementation, kept for the B2/B3 fix. Dead code
+/// while removal is off (B1).
+#[allow(dead_code)]
+fn share_remove_member_impl(
+    state: &AppState,
+    member_hex: String,
+    wraps: Vec<String>,
+) -> Result<ShareOverview, ApiError> {
     let member_id: [u8; 16] = hex_decode(&member_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -2328,6 +2346,28 @@ mod tests {
                 ctx.store.put_op(&stored).map_err(|_| ApiError::Internal)?;
             }
             Ok(())
+        }
+
+        /// B1 (founder): member removal is off — the command refuses with
+        /// the clear message and the vault is untouched. (Placed here for
+        /// the test-keystore helpers; it belongs to Part B, not A2.)
+        #[test]
+        fn removal_is_off_and_writes_nothing() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home);
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            let summary = add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+            match share_remove_member(&state, summary.id.clone(), vec![]) {
+                Err(ApiError::RemovalDisabled) => {}
+                Err(_) => panic!("removal refused with a different error"),
+                Ok(_) => panic!("removal must refuse while it is off, got Ok"),
+            }
+            // Nothing was written: the item is still there and readable.
+            assert_eq!(list(&state).expect("list").len(), 1);
         }
 
         #[test]
