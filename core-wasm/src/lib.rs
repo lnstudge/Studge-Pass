@@ -1322,21 +1322,31 @@ fn create_passkey_inner(
         item.set_field("created_at", now.as_str(), &now)
             .map_err(WasmError::from)?;
         let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+        // A2 (founder): validate the link target BEFORE the passkey item is
+        // committed, so a refusal leaves nothing half done. A plain update
+        // on a conflicted login would silently pick a side (SPEC 6.6), so
+        // the same guard as update_item/delete_item applies here.
+        let link_login: Option<([u8; 16], Item)> = match link_login_id_hex {
+            Some(login_hex) => {
+                let login_id: [u8; 16] = hex_decode(&login_hex)?
+                    .try_into()
+                    .map_err(|_| WasmError::NoItem)?;
+                let login = app
+                    .session
+                    .as_ref()
+                    .ok_or(WasmError::Locked)?
+                    .items
+                    .iter()
+                    .find(|i| *i.id() == login_id && i.kind() == ItemKind::Login)
+                    .ok_or(WasmError::NoItem)?
+                    .clone();
+                reject_if_conflicted(&ctx, &login_id)?;
+                Some((login_id, login))
+            }
+            None => None,
+        };
         commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
-        if let Some(login_hex) = link_login_id_hex {
-            let login_id: [u8; 16] = hex_decode(&login_hex)?
-                .try_into()
-                .map_err(|_| WasmError::NoItem)?;
-            let login = app
-                .session
-                .as_ref()
-                .ok_or(WasmError::Locked)?
-                .items
-                .iter()
-                .find(|i| *i.id() == login_id && i.kind() == ItemKind::Login)
-                .ok_or(WasmError::NoItem)?
-                .clone();
-            let mut login = login;
+        if let Some((login_id, mut login)) = link_login {
             login
                 .add_passkey(&created.credential_id, &now)
                 .map_err(WasmError::from)?;
@@ -3234,6 +3244,129 @@ mod sync17_tests {
         .expect("with_app");
         assert!(refused, "commit_op refuses an op that fails verification");
         assert_eq!(before, after, "a refused op is never stored");
+    }
+
+    /// A2 test helper: fork `item_id` into two sibling Update ops (an open
+    /// conflict), the way two devices editing offline would. Both ops share
+    /// the same parents and Lamport clock; each is signed by this device and
+    /// stored, so a later open_vault loads them and materialise reports the
+    /// conflict.
+    fn fork_item(app: &mut App, item_id: [u8; 16], title_a: &str, title_b: &str) -> WResult<()> {
+        let (session, mut ctx) = open_vault(app)?;
+        let parents = ctx.dag.heads();
+        let lamport = ctx.dag.lamport_max() + 1;
+        let now = now_ts()?;
+        for title in [title_a, title_b] {
+            let item = build_item(&login_input(title, &demo_value()), ctx.vault_id, item_id)?;
+            let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+            let envelope =
+                Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
+                    .map_err(WasmError::from)?;
+            let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(WasmError::from)?;
+            let stored = Op::new(
+                ctx.vault_id,
+                op_id,
+                parents.clone(),
+                lamport,
+                session.device_id,
+                now.clone(),
+                OpKind::Update,
+                Some(item_id),
+                envelope,
+            )
+            .map_err(WasmError::from)?
+            .sign(&session.device_key())
+            .map_err(WasmError::from)?;
+            ctx.dag
+                .add(stored.clone(), &ctx.devices)
+                .map_err(|_| WasmError::OpRejected)?;
+            app.store.put_op(&stored).map_err(WasmError::from)?;
+        }
+        Ok(())
+    }
+
+    fn op_count() -> usize {
+        with_app(|app| {
+            let (_, ctx) = open_vault(app)?;
+            Ok(app.store.list_ops(&ctx.vault_id)?.len())
+        })
+        .expect("op count")
+    }
+
+    /// A2 (founder): linking a passkey to a CONFLICTED login must be refused
+    /// BEFORE the passkey item is created — a refusal leaves nothing half
+    /// done. Proven failing pre-fix: the old code committed the passkey
+    /// Create first and then wrote the Update with no guard at all.
+    #[test]
+    fn passkey_link_refuses_a_conflicted_login_and_creates_nothing() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let summary = add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let login_id: [u8; 16] = hex_decode(&summary.id)
+            .expect("hex")
+            .try_into()
+            .expect("id");
+        with_app(|app| fork_item(app, login_id, "B", "C")).expect("fork");
+        let before = op_count();
+
+        let result = create_passkey_inner(
+            "https://example.com",
+            "example.com",
+            "",
+            "demo",
+            "Demo",
+            Some(summary.id.clone()),
+        );
+        match result {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("expected ItemConflicted, got a different error"),
+            Ok(_) => panic!("expected ItemConflicted, got Ok"),
+        }
+        assert_eq!(
+            op_count(),
+            before,
+            "a refused link must not commit the passkey item or anything else"
+        );
+    }
+
+    /// A2: the plain update and delete guards in this client refuse a
+    /// conflicted item with the clear ItemConflicted error.
+    #[test]
+    fn update_and_delete_refuse_a_conflicted_item() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let summary = add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let login_id: [u8; 16] = hex_decode(&summary.id)
+            .expect("hex")
+            .try_into()
+            .expect("id");
+        with_app(|app| fork_item(app, login_id, "B", "C")).expect("fork");
+
+        match update_item_inner(&summary.id, &login_input("D", &demo_value())) {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("update refused with a different error"),
+            Ok(_) => panic!("update must refuse a conflicted item, got Ok"),
+        }
+        match delete_item_inner(&summary.id) {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("delete refused with a different error"),
+            Ok(_) => panic!("delete must refuse a conflicted item, got Ok"),
+        }
+        // Both competing versions are still there and the item is readable.
+        with_app(|app| {
+            let (_, ctx) = open_vault(app)?;
+            let state = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+            let conflict = state
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == login_id)
+                .expect("conflict still open");
+            assert_eq!(conflict.versions.len(), 2);
+            Ok(())
+        })
+        .expect("with_app");
     }
 }
 
