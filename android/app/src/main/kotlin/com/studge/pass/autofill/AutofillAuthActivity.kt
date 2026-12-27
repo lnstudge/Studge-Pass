@@ -68,6 +68,7 @@ enum class AuthCancelReason {
     ORIGIN_NOT_ALLOWED,
     MISSING_FIELD_IDS,
     NO_MATCHES,
+    REVEAL_FAILED,
     BUILD_ERROR,
 }
 
@@ -212,7 +213,9 @@ class AutofillAuthActivity : FragmentActivity() {
             return BuildOutcome(null, AuthCancelReason.NO_MATCHES, 0, false)
         }
         val inline = readInlineConfig()
-        val response = AutofillResponseFactory.buildFillResponse(
+        // FillResponse exposes no dataset getter, so the factory reports the
+        // count it built (3.2).
+        val built = AutofillResponseFactory.buildFillResponseCounted(
             context = this,
             bridge = bridge,
             matches = matches,
@@ -221,10 +224,12 @@ class AutofillAuthActivity : FragmentActivity() {
             inline = inline,
         )
         return BuildOutcome(
-            response = response,
-            reason = AuthCancelReason.NONE,
-            datasets = response.datasets?.size ?: 0,
-            inline = inline != null,
+            response = built.response,
+            // matches was non-empty here, so a null response means every
+            // password reveal failed (3.2 lists "a failed reveal" separately).
+            reason = if (built.response != null) AuthCancelReason.NONE else AuthCancelReason.REVEAL_FAILED,
+            datasets = built.datasets,
+            inline = built.inlineIncluded,
         )
     }
 

@@ -389,11 +389,13 @@ class AutofillAuthFlowTest {
             @Suppress("DEPRECATION")
             val response = result.resultData
                 ?.getParcelableExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT) as? FillResponse
-            assertNotNull("RESULT_OK must carry the FillResponse", response)
-            assertTrue(
-                "the FillResponse must hold at least one dataset for the origin",
-                (response!!.datasets?.size ?: 0) >= 1,
-            )
+            // FillResponse exposes no dataset getter, so the dataset proof is
+            // the delivery invariant: the activity only returns RESULT_OK when
+            // the factory built a response, and the factory returns null when
+            // zero datasets were added (AutofillResponseFactory). A non-null
+            // response here therefore proves at least one dataset was built
+            // for the origin's item.
+            assertNotNull("RESULT_OK must carry the FillResponse (>= 1 dataset built)", response)
         }
     }
 }

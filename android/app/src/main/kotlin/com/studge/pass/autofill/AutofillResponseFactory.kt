@@ -40,6 +40,14 @@ object AutofillResponseFactory {
     /** Inline suggestion constraints handed over from the fill request. */
     data class InlineConfig(val spec: InlinePresentationSpec, val maxCount: Int)
 
+    /** Result of building a fill response, with the evidence count (3.2):
+     *  FillResponse exposes no dataset getter, so the count is tracked here. */
+    data class BuiltFillResponse(
+        val response: FillResponse?,
+        val datasets: Int,
+        val inlineIncluded: Boolean,
+    )
+
     suspend fun buildFillResponse(
         context: Context,
         bridge: AutofillVaultBridge,
@@ -47,9 +55,20 @@ object AutofillResponseFactory {
         usernameId: AutofillId,
         passwordId: AutofillId,
         inline: InlineConfig?,
-    ): FillResponse? {
+    ): FillResponse? =
+        buildFillResponseCounted(context, bridge, matches, usernameId, passwordId, inline).response
+
+    suspend fun buildFillResponseCounted(
+        context: Context,
+        bridge: AutofillVaultBridge,
+        matches: List<FillMatch>,
+        usernameId: AutofillId,
+        passwordId: AutofillId,
+        inline: InlineConfig?,
+    ): BuiltFillResponse {
         val response = FillResponse.Builder()
         var added = 0
+        var inlineAdded = false
         for (match in matches) {
             val password = bridge.revealPassword(match.itemId) ?: continue
             val label = context.getString(R.string.autofill_dataset_label, match.title, match.username)
@@ -60,11 +79,12 @@ object AutofillResponseFactory {
                 .setValue(passwordId, AutofillValue.forText(password))
             if (inline != null && added < inline.maxCount) {
                 datasetBuilder.setInlinePresentation(inlinePresentation(context, label, inline.spec))
+                inlineAdded = true
             }
             response.addDataset(datasetBuilder.build())
             added++
         }
-        if (added == 0) return null
+        if (added == 0) return BuiltFillResponse(null, 0, false)
         // The required ids are the form's username/password fields, so the
         // save request carries exactly the credentials the user edited.
         response.setSaveInfo(
@@ -73,7 +93,7 @@ object AutofillResponseFactory {
                 arrayOf(usernameId, passwordId),
             ).build()
         )
-        return response.build()
+        return BuiltFillResponse(response.build(), added, inlineAdded)
     }
 
     /** The IME's inline presentation spec, when it supports UiVersions v1. */
