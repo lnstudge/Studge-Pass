@@ -17,42 +17,30 @@ clock-independent expiry (2.4); 10-digit approval code (2.5); the nonce rule
 and the flow-(b) alert caveat (2.6); flow (b) renamed (2.7); the signed
 revocation record required before device removal ships (2.8); the 25-digit
 recovery confirmation code (2.9); and the plain-English summary below (2.10).
+Updated 2026-12-28 with the founder's Part C pass (C1-C6): the summary above
+is the founder's exact text (C1, verified word for word); §3.1 item 3 now
+says where the unapproved new device gets account_identity_key (C3); the two
+KT-log bundle-freshness claims now use the signed bundle version and state
+what it does not protect against (C4); §13 no longer lists the approved 3.2
+redesign as open and notes the SPEC §4.7 nonce wording change for S5 (C5);
+THREAT_MODEL R-1201 now describes the approved 25-digit code and stays Not
+mitigated (C2).
 
 Related: issue #100 (Android sync options), SPEC §3.2, §7, §12.2,
 D-0114 (folder layout), D-1311 (Android sync deferral), THREAT_MODEL
 (relay-as-attacker rows, R-0106, R-0110).
 
-## Plain-English summary — what signing in looks like (added 2026-12-27)
+## Plain-English summary — what signing in looks like
 
-**Signing in on a new computer when you still have an old one.** You install
-Studge Pass on the new computer and enter your Account ID, your Secret Key and
-your master password. The app shows a short code of ten digits. You type those
-digits on your old computer (in person or over the phone). The old computer
-checks the code itself — the server never sees it — and only then adds the new
-computer to your account. Until that happens the new computer can do nothing
-with your vault: it cannot read your passwords and the server will not hand
-them over. Three wrong entries cancel the request and you start again. After
-approval the new computer downloads your encrypted vault and shows a "not yet
-verified" note until you compare a short fingerprint with your old computer,
-so a dishonest server cannot feed you an old copy of your vault unnoticed.
+Signing in on a new computer when you still have an old one. You install Studge Pass on the new computer and enter your Account ID, your Secret Key and your master password. The new computer shows a code of ten digits. You type those digits on your old computer. Only do this for a computer you are signing in yourself, never because someone asked you to on the phone or in a message. The old computer checks the code itself and only then adds the new computer to your account. Until then the new computer cannot read your passwords. Three wrong entries cancel the request and you start again. After approval the new computer downloads your encrypted vault and shows a 'not yet verified' note until you compare a short fingerprint with your old computer. This helps you notice if a dishonest server gives you an old copy of your vault.
 
-**Signing in when no old computer is left.** The same sign-in screen offers a
-second path that needs your Secret Key and master password together. Because
-the server cannot know that no old computer exists, this path is always
-available — which means someone who has both your Secret Key and your password
-could use it too. Your other computers will show an alert naming the new
-device; a dishonest server may hide or delay that alert, so treat it as a
-warning, not a guarantee. This path exists for the day your last computer
-dies.
+Signing in when no old computer is left. You need your Account ID, your Secret Key and your master password. The server cannot know whether you still have an old computer, so this way is always open. Anyone who has all three can use it too, so keep your Secret Key and your password in separate places. Your other computers show an alert that names the new device. A dishonest server could hide or delay that alert, so treat it as a warning, not a guarantee.
 
-**Recovering your account with guardians.** If you lose your Secret Key as
-well, your chosen guardians help you. Each guardian types a long code — 25
-digits in five groups — that their app computes from the recovery request. The
-code needs no secret and stays safe even if the server sees it. One approval
-per guardian, within 72 hours; a typing mistake simply lets them try again.
+Recovering your account with guardians. This is for when you have lost your master password, your Secret Key or both, and you chose three guardians earlier. Your new device shows a code of 25 digits. You read it to each guardian yourself, in person or on a call where you know each other's voice. The guardian types it into their own app. Their app checks it and never shows them the right code. A typing mistake lets them try again. Two of your three guardians must approve. After the second approval a waiting time starts. It is 72 hours unless you chose another time between 24 hours and 30 days. During that time any of your existing devices can cancel the request. When it ends, you choose a new master password and get a new Secret Key and a new recovery kit.
 
-In all three cases the server only ever stores ciphertext: it never sees your
-master password, your Secret Key, your vault keys, or any of your passwords.
+What nobody can do for you. If you have no signed-in device, no Secret Key and no guardians, nobody can open your vault, and that includes us.
+
+What the server sees. The server never sees your master password, your Secret Key, your vault keys or the contents of your vault. It does see your Account ID, the names and public keys of your devices, and the times and sizes of what is stored.
 
 ## 1. Goals and non-goals
 
@@ -161,8 +149,12 @@ Missing:
   and the case of a device with a fast clock that is later removed. R-0107
   stays **high and open** until it is built; it is **REQUIRED before device
   removal ships and before real users**. The relay must not hide a revocation by serving an old
-  account bundle (client verifies bundle freshness against the KT log and
-  signed heads). Key rotation on removal is proposed as a separate design
+  account bundle (client verifies bundle freshness against the **signed
+  bundle version** of §3.1 item 8 and signed heads — the KT log alone cannot
+  prove freshness). What the signed version does not protect against: it
+  detects a stale bundle only once the client has seen a newer version, so
+  first-sync honesty still rests on the out-of-band head-code comparison,
+  and a dishonest relay can still withhold data entirely. Key rotation on removal is proposed as a separate design
   (decision in §13, scheduled with S9).
 
 ### 3.1 New-device sign-in (correction 6 — approved WITH the changes below, 2026-12-24)
@@ -217,7 +209,14 @@ client-side.
    device name and the account identity key. Because both devices hold the
    Secret Key and the relay does not, the code (i) **proves the new device
    holds the Secret Key** and (ii) cannot be ground out by the relay (it cannot
-   compute the HMAC). **At most 3 wrong entries, then the request is
+   compute the HMAC). **Where the not-yet-approved new device gets
+   `account_identity_key`** (C3, 2026-12-28): from the relay — the KT log or
+   the account record — and it is **unverified** at that point (item 6
+   releases the account bundle only after approval). The code binds that key,
+   so a relay that substitutes a wrong identity key makes the new device's
+   code differ from the old device's own computation: the constant-time
+   compare fails and the old device **refuses**. Fail-closed — the relay can
+   at worst delay approval, never enrol a device under a wrong key. **At most 3 wrong entries, then the request is
    cancelled.** If an attacker has **both** the Secret Key and the
    relay, they can compute valid codes and enrol devices — Secret Key
    compromise is already game over for vault decryption, and this section says
@@ -459,8 +458,11 @@ all enforced client-side in Rust:
   head code (fingerprint) between devices out of band. Whether a
   witness/cosigner is additionally needed is deferred to the beta review.
 - Correction 8: the relay must not hide a revocation by serving an old account
-  bundle; the client verifies bundle freshness against the KT log and signed
-  heads.
+  bundle; the client verifies bundle freshness against the **signed bundle
+  version** (§3.1 item 8) and signed heads — the KT log alone cannot prove
+  freshness, and the signed version detects staleness only after the client
+  has seen a newer version (first sync still relies on the out-of-band head
+  code).
 - Missing data: a pulled history that does not descend from the pinned head
   is refused, not merged.
 - On any verification failure: hard error, nothing applied, local data
@@ -596,7 +598,10 @@ Still open (founder to decide):
    changes listed in §3.1** (2026-12-24). S5 code waits until the founder has
    read the updated section; the relay sees only ciphertext, public keys,
    signatures and commitments in both flows. The §3.2 recovery-code redesign
-   (R-1201) also needs approval before any code is written.
+   (R-1201) is **approved** (2026-12-27, correction 2.9: 25-digit code;
+   SPEC §10.7 replacement documented) and is scheduled with the recovery
+   work — REQUIRED before real users, no code yet. Note for S5: the nonce
+   wording in SPEC §4.7 changes when S5 is built (correction 2.6).
 2. **Key rotation on device removal** (correction 8, scheduled with S9).
    Recommendation: design it in S9 together with the relay security review;
    until then the UI says plainly that a removed device keeps what it had.
