@@ -165,20 +165,20 @@ impl SqliteStore {
     }
 }
 
-/// 1.9 (founder): fault injection for the sync-point transactions.
-/// Test-only — release builds contain neither this counter nor the
-/// `fault_write_point()` calls, so the hook does not exist in release.
+// 1.9 (founder): fault injection for the sync-point transactions.
+// Test-only — release builds contain neither this counter nor the
+// `fault_write_point()` calls, so the hook does not exist in release.
 #[cfg(test)]
 thread_local! {
-    /// Countdown of writes before the next one fails; usize::MAX disables
-    /// the hook. Set to k to make write k+1 fail (0-based countdown).
+    // Countdown of writes before the next one fails; usize::MAX disables
+    // the hook. Set to k to make write k+1 fail (0-based countdown).
     static FAIL_WRITE_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
-/// 1.9 fault injection (test-only): called immediately before every write
-/// inside commit_sync_point and replace_rebuilt_ops. When the countdown
-/// reaches zero the call fails, so the surrounding transaction rolls back
-/// and the on-disk state stays completely old.
+// 1.9 fault injection (test-only): called immediately before every write
+// inside commit_sync_point and replace_rebuilt_ops. When the countdown
+// reaches zero the call fails, so the surrounding transaction rolls back
+// and the on-disk state stays completely old.
 #[cfg(test)]
 fn fault_write_point() -> CoreResult<()> {
     FAIL_WRITE_IN.with(|c| {
