@@ -316,6 +316,27 @@ jobs:
             adb pull /sdcard/kb-probe-hierarchy.xml "$dir/hierarchy.xml" >/dev/null 2>&1 || true
             echo "probe evidence ($tag) saved to $dir: $(ls "$dir" 2>/dev/null | tr '\n' ' ')"
           }
+          dismiss_anr() {
+            # Evidence p3-run1 (local emulator, 2026-12-27): a cold boot can
+            # show "Process system isn't responding" over Settings; the
+            # hierarchy dump then finds no field. Dismiss ANR dialogs (tap
+            # "Wait") before probing, bounded.
+            end=$((SECONDS+90))
+            while true; do
+              adb shell uiautomator dump /sdcard/kb-anr.xml >/dev/null 2>&1 || true
+              line=$(adb shell cat /sdcard/kb-anr.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'text="Wait"')
+              if [ -z "$line" ]; then return 0; fi
+              coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
+              if [ -n "$coords" ]; then
+                set -- $coords
+                adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+                echo "ANR dialog dismissed (Wait tapped)"
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then return 1; fi
+              sleep 3
+            done
+          }
+          dismiss_anr || echo "::warning::ANR dialog still present after 90s"
           probe_keyboard() {
             # Settings (not the dialer) and its search field, found by
             # resource-id or class — never by text (3.1).
@@ -335,6 +356,20 @@ jobs:
             # sed split (3.1): tr '>' '>\n' read the wrong bounds.
             line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'resource-id="[^"]*[Ss]earch[^"]*"')
             if [ -z "$line" ]; then
+              line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'class="android.widget.EditText"')
+            fi
+            if [ -z "$line" ]; then
+              # Fallback (evidence p3-run1: this image's Settings homepage
+              # may show no EditText at all): the dialer's number field,
+              # found by class, with a bounded wait for its window.
+              adb shell am start -a android.intent.action.DIAL >/dev/null 2>&1 || true
+              end=$((SECONDS+15))
+              while true; do
+                adb shell dumpsys window 2>/dev/null | grep -q "mCurrentFocus=.*[Dd]ialer" && break
+                if [ "$SECONDS" -ge "$end" ]; then break; fi
+                sleep 1
+              done
+              adb shell uiautomator dump /sdcard/kb-probe.xml >/dev/null 2>&1 || true
               line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'class="android.widget.EditText"')
             fi
             coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
