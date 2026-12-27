@@ -366,7 +366,14 @@ class AutofillAuthFlowTest {
      * 3.2 (founder, 2026-12-27): the SUCCESS path is tested, not only
      * cancel and fail-closed. With the vault already unlocked and valid
      * extras for the one item's origin, AutofillAuthActivity must return
-     * RESULT_OK with a FillResponse that holds at least one dataset.
+     * RESULT_OK with a FillResponse that holds a dataset for that origin.
+     * A decoy item with a DIFFERENT origin is added on purpose: if origin
+     * matching were broken the factory would build two datasets. The count
+     * is proven from the factory's own report (the activity logs it under
+     * tag AutofillAuth) — no reflection on hidden FillResponse APIs.
+     * CI auth-flow on 518d3fe failed here with IllegalStateException:
+     * plain ActivityScenario.launch() captures no result, so the launch
+     * must be launchActivityForResult().
      */
     @Test
     fun unlockedWithValidExtrasReturnsOkWithDataset() {
@@ -374,15 +381,30 @@ class AutofillAuthFlowTest {
         // Unlock outside the activity so it starts in the unlocked state
         // and delivers immediately.
         runBlocking {
-            AndroidVaultRepository(context, BiometricGate(gateActivity!!)).unlock(testPassword())
+            val repo = AndroidVaultRepository(context, BiometricGate(gateActivity!!))
+            repo.unlock(testPassword())
+            // Decoy: a second login item with ANOTHER origin.
+            repo.addItem(
+                com.studge.pass.vault.ItemInputData(
+                    kind = "login",
+                    fields = listOf(
+                        com.studge.pass.vault.FieldEntryData("title", "Decoy Site"),
+                        com.studge.pass.vault.FieldEntryData("username", "decoy.user"),
+                        com.studge.pass.vault.FieldEntryData("password", testPassword()),
+                    ),
+                    urls = listOf("https://other.example/login"),
+                    tags = emptyList(),
+                    favourite = false,
+                ),
+            )
         }
         assertTrue("vault must be unlocked for this test", SharedVaultSession.isUnlocked())
         val autofillId = realAutofillId()
-        launchAuth {
-            putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://bank.example/login")
-            putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
-            putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
-        }.use { scenario ->
+        val intent = Intent(context, AutofillAuthActivity::class.java)
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://bank.example/login")
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
+        ActivityScenario.launchActivityForResult<AutofillAuthActivity>(intent).use { scenario ->
             waitDestroyed(scenario)
             val result = scenario.result
             assertEquals("success must be RESULT_OK", Activity.RESULT_OK, result.resultCode)
@@ -390,12 +412,24 @@ class AutofillAuthFlowTest {
             val response = result.resultData
                 ?.getParcelableExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT) as? FillResponse
             // FillResponse exposes no dataset getter, so the dataset proof is
-            // the delivery invariant: the activity only returns RESULT_OK when
-            // the factory built a response, and the factory returns null when
-            // zero datasets were added (AutofillResponseFactory). A non-null
-            // response here therefore proves at least one dataset was built
-            // for the origin's item.
+            // the delivery invariant plus the factory's own count below.
             assertNotNull("RESULT_OK must carry the FillResponse (>= 1 dataset built)", response)
         }
+        // The factory reports the dataset count it built; the activity logs
+        // it (tag AutofillAuth). The decoy item has another origin, so a
+        // count of exactly 1 proves the dataset belongs to the right origin.
+        val log = ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("logcat -d -s AutofillAuth"),
+        ).bufferedReader().readText()
+        val last = log.lineSequence().lastOrNull { it.contains("auth result:") }
+            ?: error("no auth result line in logcat")
+        assertTrue(
+            "delivery must be RESULT_OK with reason NONE: $last",
+            last.contains("code=RESULT_OK") && last.contains("reason=NONE"),
+        )
+        assertTrue(
+            "exactly one dataset must be built (decoy origin excluded): $last",
+            last.contains("datasets=1"),
+        )
     }
 }
