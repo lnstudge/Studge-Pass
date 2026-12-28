@@ -633,6 +633,7 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
     )
     .map_err(FfiError::from)?
     .sign(&device_key)
@@ -1505,6 +1506,7 @@ mod tests {
             OpKind::Create,
             Some(item),
             env,
+            studge_core::crypto::keys::vault_key_id(&vk, &vault),
         )
         .expect("op")
         .sign(&device_a)
@@ -1956,6 +1958,7 @@ mod tests {
                     OpKind::Update,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
                 )
                 .map_err(FfiError::from)?
                 .sign(&session.device_key())
@@ -2059,6 +2062,7 @@ mod tests {
                 OpKind::Create,
                 Some(item),
                 env,
+                studge_core::crypto::keys::vault_key_id(&vk, &vault),
             )
             .expect("op")
             .sign(signer)

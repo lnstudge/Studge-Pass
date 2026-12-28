@@ -95,6 +95,13 @@ pub enum CoreError {
     #[error("vault is locked")]
     Locked,
 
+    /// K1 (op format v2): the op names a vault key (key_id) this client
+    /// cannot open it with — the key is missing, or a different key was
+    /// offered. Its own clear error that names no secret and does not look
+    /// like damaged data: the history verifies, the key is absent.
+    #[error("operation needs a vault key this client does not have")]
+    VaultKeyUnavailable,
+
     /// A vault id the account does not hold a key for.
     #[error("unknown vault")]
     UnknownVault,

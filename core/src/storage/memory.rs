@@ -241,6 +241,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(vk, &VAULT),
         )
         .expect("op")
         .sign(signer)

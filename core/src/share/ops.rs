@@ -75,6 +75,7 @@ pub fn build_membership_op(
         OpKind::Membership,
         None,
         envelope,
+        crate::crypto::keys::vault_key_id(vk, &vault_id),
     )?;
     op.sign(device)
 }
@@ -111,6 +112,7 @@ pub fn build_rotation_op(
         OpKind::KeyRotation,
         None,
         envelope,
+        crate::crypto::keys::vault_key_id(current_vk, &vault_id),
     )?;
     op.sign(device)
 }

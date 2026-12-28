@@ -279,6 +279,7 @@ mod tests {
                 kind,
                 Some(ITEM),
                 payload,
+                crate::crypto::keys::vault_key_id(&self.vk, &VAULT),
             )
             .expect("op")
             .sign(&self.device)
@@ -466,6 +467,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&fixture.device)
@@ -513,6 +515,7 @@ mod tests {
                 OpKind::Update,
                 Some(ITEM),
                 payload,
+                crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
             )
             .expect("op")
             .sign(&fixture.device)
@@ -570,6 +573,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload_b,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&device_b)
@@ -631,6 +635,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload_new,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&device_b)

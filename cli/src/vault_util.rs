@@ -218,6 +218,7 @@ mod tests {
                 OpKind::Create,
                 Some(self.item),
                 env,
+                studge_core::crypto::keys::vault_key_id(&self.vk, &self.vault),
             )
             .expect("op")
             .sign(signer)

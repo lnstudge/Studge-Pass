@@ -753,6 +753,7 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
     )
     .map_err(|_| ApiError::Internal)?
     .sign(&device_key)
@@ -2336,6 +2337,7 @@ mod tests {
                     OpKind::Update,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
                 )
                 .map_err(|_| ApiError::Internal)?
                 .sign(&session.device_key())
@@ -2518,6 +2520,7 @@ mod tests {
                 OpKind::Create,
                 Some(item_id),
                 envelope,
+                studge_core::crypto::keys::vault_key_id(&self.vk, &self.vault_id),
             )
             .unwrap()
             .sign(key)
@@ -2678,6 +2681,7 @@ mod tests {
                     OpKind::Create,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(&fix.vk, &fix.vault_id),
                 )
                 .unwrap()
                 .sign(key)

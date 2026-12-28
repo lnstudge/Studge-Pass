@@ -127,6 +127,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
         OpKind::Create,
         Some(item_id_copy),
         envelope,
+        studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?
     .sign(&device_key)

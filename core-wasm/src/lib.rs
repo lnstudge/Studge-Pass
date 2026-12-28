@@ -846,6 +846,7 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
     )
     .map_err(WasmError::from)?
     .sign(&device_key)
@@ -2849,6 +2850,7 @@ mod tests {
             OpKind::Create,
             Some(item),
             env,
+            studge_core::crypto::keys::vault_key_id(&vk, &vault),
         )
         .expect("op")
         .sign(&device_a)
@@ -3521,6 +3523,7 @@ mod sync17_tests {
                 OpKind::Update,
                 Some(item_id),
                 envelope,
+                studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
             )
             .map_err(WasmError::from)?
             .sign(&session.device_key())
@@ -3670,6 +3673,7 @@ mod sync17c_tests {
                 OpKind::Create,
                 Some(item),
                 env,
+                studge_core::crypto::keys::vault_key_id(&vk, &vault),
             )
             .expect("op")
             .sign(signer)

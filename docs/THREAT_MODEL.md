@@ -50,6 +50,7 @@ request, and can lie about anything it returns.
 | --- | --- | --- | --- |
 | Vault plaintext, keys | Read stored data, dump the database | Everything is AEAD under client-held keys; the relay never receives a password, the Secret Key, the MUK, AK, VK, IK or plaintext (§3.2, §7.11) | None for confidentiality of stored data; metadata remains (R-0101) |
 | Record integrity | Flip bytes, swap two fields, move a field to another item, replay an old record | AAD binds suite, account/vault id, item id, record type, field name and schema version (§5.3); any mismatch is a hard error (§5.8) | None |
+| Op key labelling | Re-label an op with a different `key_id`, or strip it, to make clients open an op with the wrong key | `key_id` is part of the signed canonical bytes (§6.1a); changing it changes the op hash and breaks the signature (§6.3); a v2 op without `key_id` or a v1 op with one is refused as malformed | None |
 | Vault history | Delete an op, reorder ops, splice two histories | Hash-chained DAG with signed ops (§6.2–6.3); missing parents are a hard error (§6.4) | Withholding is detectable but not preventable (R-0106) |
 | Freshness | Serve an old head or an old op set (rollback) | Clients pin the last verified head and require descent (§6.9, checks 2–4) | A device with no pin yet is TOFU (R-0102) |
 | Single view of history | Show two different valid histories (split view / equivocation) | Head pinning, fork detection, multi-device heads, key-transparency consistency proofs (§6.9, §9.3) | A single device talking to a single relay can be shown one consistent lie; the safety code is the cross-device check (R-0110) |
@@ -72,7 +73,7 @@ request, and can lie about anything it returns.
 | Asset at risk | Attack | Mitigation (SPEC) | Residual |
 | --- | --- | --- | --- |
 | Vault they were granted | Read everything, forever | They were granted the vault key; nothing can un-share what they already saw | R-0105 |
-| Future vault data | Keep reading after removal | VK rotation on removal, new `key_epoch` (§9.5) | Old epochs stay readable to them (R-0105) |
+| Future vault data | Keep reading after removal | VK rotation on removal; every new op names the key that sealed it via `key_id` (§6.1a, §9.5), so ops written after the rotation open only with the new key | Old epochs stay readable to them (R-0105) |
 | Membership | Add themselves back, invite others, escalate | Membership ops require an authorised device and are visible in history (§9.1); the owner can revoke devices (§4.8) | A member with write access can make changes within their rights; the history shows exactly what they did |
 | Other members' keys | Read wrapped keys meant for others | Per-member HPKE wrapping with `member_id` in the info (§9.2) | None |
 | Identity | Impersonate the owner in the key log | Log entries are signed by the identity key; a sharee does not have it (§9.3) | None |

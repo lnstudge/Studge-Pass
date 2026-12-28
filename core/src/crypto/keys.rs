@@ -55,6 +55,20 @@ secret_key_type!(
 );
 secret_key_type!(ItemKey, "Wrapped by the VK; encrypts one item's fields.");
 
+/// The public identifier of a vault key (K1, op format v2, SPEC §6): the
+/// first 16 bytes of a BLAKE3 derive-key hash with context
+/// `studge/v1/vault-key-id` over the vault key and the vault id. Not a
+/// secret — a one-way digest, safe to store, transmit and log.
+pub fn vault_key_id(vk: &VaultKey, vault_id: &[u8; 16]) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new_derive_key(labels::VAULT_KEY_ID);
+    hasher.update(vk.as_bytes());
+    hasher.update(vault_id);
+    let hash = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&hash.as_bytes()[..16]);
+    id
+}
+
 /// The key that wraps the Account Key (SPEC §4.5).
 pub fn account_key_wrapping_key(muk: &MasterUnlockKey) -> CryptoResult<AeadKey> {
     derive_subkey(muk.as_bytes(), None, labels::AK_WRAP)
