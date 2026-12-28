@@ -70,7 +70,7 @@ fn real_v1_database_migrates_and_syncs_to_a_second_device() {
     ));
     std::fs::copy(fixture, &tmp).expect("copy fixture");
 
-    // 1. The real v1 file opens with this build and is stamped v2; all
+    // 1. The real v1 file opens with this build and is stamped v3; all
     //    v1 data (ops, head) is kept; no sync record existed in v1.
     let (registry, device_a, device_b) = demo_registry();
     let vk = VaultKey::from_bytes([3u8; 32]);
@@ -79,7 +79,7 @@ fn real_v1_database_migrates_and_syncs_to_a_second_device() {
     {
         let store = SqliteStore::open(&tmp).expect("migrated open");
         assert_eq!(store.schema_version().expect("schema"), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2, "this build writes schema v2");
+        assert_eq!(SCHEMA_VERSION, 3, "this build writes schema v3 (K2)");
         assert_eq!(
             store.count_ops(&VAULT).expect("count"),
             6,

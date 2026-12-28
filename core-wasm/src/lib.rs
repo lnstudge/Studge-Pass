@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
 use studge_core::codec::{base64url_decode, base64url_encode};
-use studge_core::crypto::keys::{unwrap_vault_key, AccountKey, VaultKey};
+use studge_core::crypto::keys::{AccountKey, VaultKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
 use studge_core::oplog::head::VaultHead;
@@ -296,12 +296,25 @@ fn summary_of(item: &Item) -> ItemSummary {
 
 // ----- persistence -----
 
+/// One vault-key row in a persistence snapshot (K2). The untagged enum
+/// keeps snapshots written before K2 opening: the two-string form carries
+/// no key id and imports under `LEGACY_VAULT_KEY_ID`, re-keyed at first
+/// unlock.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum VaultKeyEntry {
+    Legacy(String, String),
+    Keyed(String, String, String),
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoreSnapshot {
     ops: Vec<(String, String)>,        // vault_id hex, op cbor hex
     heads: Vec<(String, String)>,      // vault_id hex, head cbor hex
     bundles: Vec<(String, String)>,    // account_id hex, bundle cbor hex
-    vault_keys: Vec<(String, String)>, // vault_id hex, envelope cbor hex
+    /// Wrapped vault keys (K2): see [`VaultKeyEntry`].
+    #[serde(default)]
+    vault_keys: Vec<VaultKeyEntry>,
     meta: Vec<(String, String)>,       // key, value hex
     /// Accepted-op marks (S2-C.6): (vault_id hex, op hash hex). Absent in
     /// snapshots written before A3; the serde default keeps them opening.
@@ -356,8 +369,12 @@ fn export_store_inner() -> WResult<String> {
                     hex(&record.to_cbor().map_err(WasmError::from)?),
                 ));
             }
-            if let Some(env) = store.get_vault_key(&vid).map_err(WasmError::from)? {
-                vault_keys.push((vid_hex, hex(&env.to_cbor().map_err(WasmError::from)?)));
+            for (key_id, env) in store.list_vault_keys(&vid).map_err(WasmError::from)? {
+                vault_keys.push(VaultKeyEntry::Keyed(
+                    vid_hex.clone(),
+                    hex(&key_id),
+                    hex(&env.to_cbor().map_err(WasmError::from)?),
+                ));
             }
         }
         let mut bundles = Vec::new();
@@ -437,13 +454,27 @@ fn import_store_inner(json: &str) -> WResult<()> {
                 .map_err(WasmError::from)?;
             store.put_bundle(&bundle).map_err(WasmError::from)?;
         }
-        for (vid_hex, cbor_hex) in &snap.vault_keys {
+        for entry in &snap.vault_keys {
+            let (vid_hex, key_id_hex, cbor_hex) = match entry {
+                VaultKeyEntry::Legacy(vid_hex, cbor_hex) => (vid_hex, None, cbor_hex),
+                VaultKeyEntry::Keyed(vid_hex, kid_hex, cbor_hex) => {
+                    (vid_hex, Some(kid_hex), cbor_hex)
+                }
+            };
             let vid: [u8; 16] = hex_decode(vid_hex)?
                 .try_into()
                 .map_err(|_| WasmError::Internal)?;
+            let key_id: [u8; 16] = match key_id_hex {
+                Some(kid_hex) => hex_decode(kid_hex)?
+                    .try_into()
+                    .map_err(|_| WasmError::Internal)?,
+                None => studge_core::storage::LEGACY_VAULT_KEY_ID,
+            };
             let env = studge_core::crypto::aead::Envelope::from_cbor(&hex_decode(cbor_hex)?)
                 .map_err(WasmError::from)?;
-            store.put_vault_key(&vid, &env).map_err(WasmError::from)?;
+            store
+                .put_vault_key(&vid, &key_id, &env)
+                .map_err(WasmError::from)?;
         }
         for (key, value_hex) in &snap.meta {
             if key == studge_core::storage::META_SCHEMA_VERSION {
@@ -541,12 +572,16 @@ fn init_inner(password: &str) -> WResult<InitView> {
         let _cert = account
             .certify_device(device_id, device_key.public_bytes(), &now)
             .map_err(WasmError::from)?;
-        let (vault_id, _vk, vk_env) = account.create_vault().map_err(WasmError::from)?;
+        let (vault_id, vk, vk_env) = account.create_vault().map_err(WasmError::from)?;
         bundle = account.seal().map_err(WasmError::from)?;
 
         app.store.put_bundle(&bundle).map_err(WasmError::from)?;
         app.store
-            .put_vault_key(&vault_id, &vk_env)
+            .put_vault_key(
+                &vault_id,
+                &studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
+                &vk_env,
+            )
             .map_err(WasmError::from)?;
         let account_id_hex = hex(bundle.account_id());
         // The device seed is returned once; the JS side keeps it in
@@ -607,16 +642,13 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             .map_err(|_| WasmError::WrongCredentials)?;
         let account_key = AccountKey::from_bytes(account.account_key_bytes());
         let account_key_bytes = Zeroizing::new(account.account_key_bytes());
-        let vk_env = app
-            .store
-            .get_vault_key(&vid)
-            .map_err(WasmError::from)?
-            .ok_or(WasmError::NoAccount)?;
-        let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(WasmError::from)?;
         let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
             .map_err(WasmError::from)?;
         let (dag, rejected_ops) = load_dag(&mut app.store, vid, &devices)?;
-        let materialised = materialise(&dag, &vk).map_err(WasmError::from)?;
+        // K2: load every stored vault key (verified against its key id).
+        let ring = studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vid, &dag)
+            .map_err(WasmError::from)?;
+        let materialised = materialise(&dag, &ring).map_err(WasmError::from)?;
         let items: Vec<Item> = materialised.items().cloned().collect();
         let account_id_hex = cfg.account_id.clone();
         app.session = Some(Session {
@@ -721,7 +753,7 @@ pub fn status() -> Result<JsValue, JsError> {
 
 struct VaultCtx {
     vault_id: [u8; 16],
-    vk: VaultKey,
+    ring: studge_core::oplog::VaultKeyRing,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
 }
@@ -779,16 +811,14 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         .map_err(WasmError::from)?
         .ok_or(WasmError::NoAccount)?;
     let account_key = session.account_key();
-    let vk_env = app
-        .store
-        .get_vault_key(&session.vault_id)
-        .map_err(WasmError::from)?
-        .ok_or(WasmError::NoAccount)?;
-    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(WasmError::from)?;
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(WasmError::from)?;
     let vault_id = session.vault_id;
     let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
+    // K2: load every stored vault key (verified against its key id); each
+    // op opens with the key it names.
+    let ring = studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
+        .map_err(WasmError::from)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
@@ -805,7 +835,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
         session,
         VaultCtx {
             vault_id,
-            vk,
+            ring,
             devices,
             dag,
         },
@@ -813,7 +843,7 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
 }
 
 fn refresh_items(app: &mut App, ctx: &VaultCtx) -> WResult<()> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(WasmError::from)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
     if let Some(session) = app.session.as_mut() {
         session.items = items;
@@ -832,8 +862,14 @@ fn commit_op(
     let now = now_ts()?;
     let parents = ctx.dag.heads();
     let lamport = ctx.dag.lamport_max() + 1;
-    let envelope = Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, kind, payload)
-        .map_err(WasmError::from)?;
+    let envelope = Op::seal_payload(
+        ctx.ring.write_key().map_err(WasmError::from)?,
+        &ctx.vault_id,
+        &item_id,
+        kind,
+        payload,
+    )
+    .map_err(WasmError::from)?;
     let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(WasmError::from)?;
     let device_key = session.device_key();
     let stored = Op::new(
@@ -846,7 +882,10 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
-        studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
+        studge_core::crypto::keys::vault_key_id(
+            ctx.ring.write_key().map_err(WasmError::from)?,
+            &ctx.vault_id,
+        ),
     )
     .map_err(WasmError::from)?
     .sign(&device_key)
@@ -1073,7 +1112,7 @@ pub fn add_item(input: JsValue) -> Result<JsValue, JsError> {
 /// update or delete on a conflicted item would silently pick a side, so every
 /// client refuses it with a clear error.
 fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> WResult<()> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(WasmError::from)?;
     if materialised.is_conflicted(id) {
         return Err(WasmError::ItemConflicted);
     }
@@ -1744,13 +1783,13 @@ pub fn hibp_match(suffixes_json: &str, value: &str) -> Result<bool, JsError> {
 fn hibp_cache_ctx(app: &mut App) -> WResult<([u8; 16], VaultKey)> {
     let session = app.session.as_ref().ok_or(WasmError::Locked)?;
     let account_key = session.account_key();
-    let vk_env = app
-        .store
-        .get_vault_key(&session.vault_id)
-        .map_err(WasmError::from)?
-        .ok_or(WasmError::NoAccount)?;
-    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(WasmError::from)?;
-    Ok((session.vault_id, vk))
+    let vault_id = session.vault_id;
+    // K2: the cache is written with the ring's write key; no DAG is needed.
+    let dag = Dag::new(vault_id);
+    let ring = studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
+        .map_err(WasmError::from)?;
+    let vk = VaultKey::from_bytes(*ring.write_key().map_err(WasmError::from)?.as_bytes());
+    Ok((vault_id, vk))
 }
 
 /// Store cache entries: JSON array of {prefix, suffixes: [["SUFFIX", n]..],
@@ -2449,13 +2488,16 @@ fn emergency_grant_inner(
         let mut account_id = [0u8; 16];
         account_id.copy_from_slice(&hex_decode(&snap.account_id_hex)?);
         let session = app.session.as_ref().ok_or(WasmError::Locked)?;
-        let vk_env = app
-            .store
-            .get_vault_key(&session.vault_id)
-            .map_err(WasmError::from)?
-            .ok_or(WasmError::NoAccount)?;
-        let vk = unwrap_vault_key(&session.account_key(), &session.vault_id, &vk_env)
-            .map_err(WasmError::from)?;
+        // K2: the grant carries the ring's write key; no DAG is needed.
+        let dag = Dag::new(session.vault_id);
+        let ring = studge_core::oplog::load_vault_keyring(
+            &mut app.store,
+            &session.account_key(),
+            &session.vault_id,
+            &dag,
+        )
+        .map_err(WasmError::from)?;
+        let vk = VaultKey::from_bytes(*ring.write_key().map_err(WasmError::from)?.as_bytes());
         let wait_seconds = wait_days
             .checked_mul(24 * 3600)
             .ok_or(WasmError::InvalidRequest)?;
@@ -2927,11 +2969,11 @@ mod tests {
                 "the fixture ops survived"
             );
             assert!(app.store.get_head(&vid).map_err(WasmError::from)?.is_some());
-            assert!(app
+            assert!(!app
                 .store
-                .get_vault_key(&vid)
+                .list_vault_keys(&vid)
                 .map_err(WasmError::from)?
-                .is_some());
+                .is_empty());
             assert!(app
                 .store
                 .list_accepted_ops(&vid)
@@ -3426,14 +3468,15 @@ mod phase12_tests {
         // The session's vault key for comparison.
         let vk = with_app(|app| {
             let session = app.session.as_ref().ok_or(WasmError::Locked)?;
-            let env = app
-                .store
-                .get_vault_key(&session.vault_id)
-                .map_err(WasmError::from)?
-                .ok_or(WasmError::NoAccount)?;
-            let vk = unwrap_vault_key(&session.account_key(), &session.vault_id, &env)
-                .map_err(WasmError::from)?;
-            Ok::<_, WasmError>(*vk.as_bytes())
+            let dag = Dag::new(session.vault_id);
+            let ring = studge_core::oplog::load_vault_keyring(
+                &mut app.store,
+                &session.account_key(),
+                &session.vault_id,
+                &dag,
+            )
+            .map_err(WasmError::from)?;
+            Ok::<_, WasmError>(*ring.write_key().map_err(WasmError::from)?.as_bytes())
         })
         .expect("vk");
         assert_eq!(&*opened, &vk);
@@ -3509,9 +3552,14 @@ mod sync17_tests {
         for title in [title_a, title_b] {
             let item = build_item(&login_input(title, &demo_value()), ctx.vault_id, item_id)?;
             let payload = item.to_payload_bytes().map_err(WasmError::from)?;
-            let envelope =
-                Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
-                    .map_err(WasmError::from)?;
+            let envelope = Op::seal_payload(
+                ctx.ring.write_key().map_err(WasmError::from)?,
+                &ctx.vault_id,
+                &item_id,
+                OpKind::Update,
+                &payload,
+            )
+            .map_err(WasmError::from)?;
             let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(WasmError::from)?;
             let stored = Op::new(
                 ctx.vault_id,
@@ -3523,7 +3571,10 @@ mod sync17_tests {
                 OpKind::Update,
                 Some(item_id),
                 envelope,
-                studge_core::crypto::keys::vault_key_id(&ctx.vk, &ctx.vault_id),
+                studge_core::crypto::keys::vault_key_id(
+                    ctx.ring.write_key().map_err(WasmError::from)?,
+                    &ctx.vault_id,
+                ),
             )
             .map_err(WasmError::from)?
             .sign(&session.device_key())
@@ -3608,7 +3659,7 @@ mod sync17_tests {
         // Both competing versions are still there and the item is readable.
         with_app(|app| {
             let (_, ctx) = open_vault(app)?;
-            let state = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+            let state = materialise(&ctx.dag, &ctx.ring).map_err(WasmError::from)?;
             let conflict = state
                 .conflicts()
                 .iter()

@@ -10,9 +10,9 @@
 //! field history, which is what makes "an attacker cannot make a change
 //! disappear" true (§6.7).
 
-use crate::crypto::keys::VaultKey;
 use crate::error::{CoreError, CoreResult};
 use crate::oplog::dag::Dag;
+use crate::oplog::keyring::KeySource;
 use crate::oplog::op::{hash_eq, OpHash, OpKind};
 use crate::vault::items::{Item, ItemId};
 use std::collections::BTreeMap;
@@ -122,9 +122,9 @@ impl Candidate {
 }
 
 /// Materialises the state at the DAG's current heads.
-pub fn materialise(dag: &Dag, vk: &VaultKey) -> CoreResult<VaultState> {
+pub fn materialise<K: KeySource>(dag: &Dag, keys: &K) -> CoreResult<VaultState> {
     let heads = dag.heads();
-    materialise_at(dag, &heads, vk)
+    materialise_at(dag, &heads, keys)
 }
 
 /// Materialises the state at explicit heads.
@@ -132,7 +132,11 @@ pub fn materialise(dag: &Dag, vk: &VaultKey) -> CoreResult<VaultState> {
 /// Every op reachable from `heads` is decrypted; a missing parent, an
 /// unsupported kind, a tag failure or a malformed payload stops the whole
 /// materialisation (SPEC §5.8, §6.4).
-pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<VaultState> {
+pub fn materialise_at<K: KeySource>(
+    dag: &Dag,
+    heads: &[OpHash],
+    keys: &K,
+) -> CoreResult<VaultState> {
     if heads.is_empty() {
         return Ok(VaultState {
             vault_id: *dag.vault_id(),
@@ -183,7 +187,7 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
         #[cfg(test)]
         let _t_dec = std::time::Instant::now();
-        let plaintext = op.open_payload(vk, dag.vault_id())?;
+        let plaintext = op.open_payload(keys.key_for(op)?, dag.vault_id())?;
         #[cfg(test)]
         DECRYPT_NANOS.with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
         // 1.6: a resolve op with an EMPTY payload is an explicit
@@ -458,7 +462,7 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             } else {
                 #[cfg(test)]
                 let _t_dec = std::time::Instant::now();
-                let plaintext = op.open_payload(vk, dag.vault_id())?;
+                let plaintext = op.open_payload(keys.key_for(op)?, dag.vault_id())?;
                 #[cfg(test)]
                 DECRYPT_NANOS
                     .with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
@@ -1028,6 +1032,7 @@ fn item_tips_reference(dag: &Dag, hashes: &[OpHash]) -> Vec<OpHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::keys::VaultKey;
     use crate::crypto::signing::{DeviceCertificate, SigningKeyPair, Timestamp};
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, StoredOp};

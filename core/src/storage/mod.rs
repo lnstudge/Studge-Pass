@@ -28,13 +28,19 @@ use crate::sync::SyncStateRecord;
 
 /// The storage schema this build writes.
 ///
-/// v2 (S2-C.1): adds the per-vault sync state record and the accepted-op
-/// set. A v2 build migrates a v1 database on open; a v1 build refuses a v2
-/// database with `UnsupportedSchemaVersion` (no downgrade path).
-pub const SCHEMA_VERSION: u32 = 2;
+/// v3 (K2): vault keys are stored by vault id AND key id, so every key a
+/// vault has ever used is kept and a new key never overwrites an old one.
+/// A v3 build migrates a v1 or v2 database on open in one transaction; an
+/// older build refuses a v3 database with `UnsupportedSchemaVersion` (no
+/// downgrade path).
+pub const SCHEMA_VERSION: u32 = 3;
 
-/// The schema version this build can migrate FROM (S2-C.1).
-pub const PREVIOUS_SCHEMA_VERSION: u32 = 1;
+/// Reserved `key_id` for vault-key rows written before schema v3 that have
+/// not been re-keyed yet. A pre-v3 row carries no key id — computing one
+/// needs the unwrapped key, which the store does not have at open time —
+/// so it migrates under this sentinel and is re-keyed at first unlock
+/// ([`LocalStore::rekey_vault_key`]). Never a real key id.
+pub const LEGACY_VAULT_KEY_ID: [u8; 16] = [0u8; 16];
 
 /// The metadata key that records [`SCHEMA_VERSION`].
 pub const META_SCHEMA_VERSION: &str = "schema_version";
@@ -72,11 +78,41 @@ pub trait LocalStore {
     /// keyring entries for all local accounts, not only the unlocked one).
     fn list_account_ids(&self) -> CoreResult<Vec<[u8; 16]>>;
 
-    /// Stores a wrapped vault key.
-    fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()>;
+    /// Stores a wrapped vault key under its `key_id` (K2, SPEC §6.1a).
+    /// A new key never overwrites an old one: rows are keyed by
+    /// (vault_id, key_id). Storing the same envelope again is a no-op; a
+    /// DIFFERENT envelope under an existing (vault_id, key_id) is refused
+    /// with `CoreError::VaultKeyMismatch`.
+    fn put_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()>;
 
-    /// The wrapped vault key, if present.
-    fn get_vault_key(&self, vault_id: &[u8; 16]) -> CoreResult<Option<Envelope>>;
+    /// The wrapped vault key stored under `key_id`, if present.
+    fn get_vault_key(
+        &self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+    ) -> CoreResult<Option<Envelope>>;
+
+    /// Every wrapped vault key stored for a vault, as (key_id, envelope)
+    /// pairs sorted by key_id — including any not-yet-re-keyed legacy row
+    /// ([`LEGACY_VAULT_KEY_ID`]).
+    fn list_vault_keys(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<([u8; 16], Envelope)>>;
+
+    /// Re-keys a stored vault key in ONE transaction (K2): removes the row
+    /// under `from_key_id` (typically [`LEGACY_VAULT_KEY_ID`]) and stores
+    /// the same envelope under `to_key_id`. A failure leaves the old row
+    /// complete.
+    fn rekey_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        from_key_id: &[u8; 16],
+        to_key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()>;
 
     /// Stores non-secret metadata (schema version, UI preferences).
     fn put_meta(&mut self, key: &str, value: &[u8]) -> CoreResult<()>;

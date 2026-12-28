@@ -102,6 +102,19 @@ pub enum CoreError {
     #[error("operation needs a vault key this client does not have")]
     VaultKeyUnavailable,
 
+    /// K2: a stored vault key does not match the key id it is stored
+    /// under, or a different key is already stored under that id — the
+    /// local key store is corrupt or was tampered with. Names no secret.
+    #[error("a stored vault key does not match its key id")]
+    VaultKeyMismatch,
+
+    /// K2 stopgap (replaced by the K4 write-key rule): the vault holds
+    /// several keys and no safe write key can be chosen yet. No released
+    /// client can produce such a vault (removal and rotation are not
+    /// shipped), so this refuses writes instead of guessing.
+    #[error("vault holds several keys; the write-key rule is not implemented yet")]
+    SeveralVaultKeys,
+
     /// A vault id the account does not hold a key for.
     #[error("unknown vault")]
     UnknownVault,

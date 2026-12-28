@@ -166,14 +166,8 @@ fn load_vault_view(
     app: &App,
     ctx: &ShareContext,
     vault_id: [u8; 16],
-) -> Result<(MembershipView, Dag, studge_core::crypto::keys::VaultKey)> {
+) -> Result<(MembershipView, Dag, studge_core::oplog::VaultKeyRing)> {
     let mut store = app.open_store()?;
-    let vk_env = store
-        .get_vault_key(&vault_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .context("no vault key")?;
-    let vk = studge_core::crypto::keys::unwrap_vault_key(&ctx.account_key, &vault_id, &vk_env)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let bundle = store
         .get_bundle(&ctx.account_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -189,6 +183,11 @@ fn load_vault_view(
             "{rejected} op(s) failed verification; refusing to share until they are resolved"
         ));
     }
+    // K2: load every stored vault key (verified against its key id); the
+    // view and any new membership op use the ring's write key.
+    let ring = studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
     let mut view = MembershipView::genesis(
         vault_id,
@@ -206,12 +205,12 @@ fn load_vault_view(
     for hash in ordered {
         if let Some(stored) = dag.get(&hash) {
             if stored.op().kind() == studge_core::oplog::op::OpKind::Membership {
-                apply_membership_op(&mut view, stored, &vk, &ctx.identity.public_bytes())
+                apply_membership_op(&mut view, stored, vk, &ctx.identity.public_bytes())
                     .map_err(|e| anyhow::anyhow!("membership op failed to apply: {e}"))?;
             }
         }
     }
-    Ok((view, dag, vk))
+    Ok((view, dag, ring))
 }
 
 pub fn invite(vault: String, role: String) -> Result<()> {
@@ -302,7 +301,7 @@ pub fn list(vault: String) -> Result<()> {
     let cfg = Config::load(&app.home.join("config.json"))?;
     let ctx = load_context(&app, &cfg)?;
     let vault_id = hex_id16(&vault)?;
-    let (view, _dag, _vk) = load_vault_view(&app, &ctx, vault_id)?;
+    let (view, _dag, _ring) = load_vault_view(&app, &ctx, vault_id)?;
     println!(
         "vault {} key_epoch {}",
         hex_encode(&vault_id),
@@ -329,7 +328,8 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
     if role == Role::Owner {
         return Err(anyhow::anyhow!("only one owner"));
     }
-    let (view, dag, vk) = load_vault_view(&app, &ctx, vault_id)?;
+    let (view, dag, ring) = load_vault_view(&app, &ctx, vault_id)?;
+    let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let now = Timestamp::now().map_err(|e| anyhow::anyhow!("{e}"))?;
     let new_epoch = view.key_epoch() + 1;
     let mut caps: Vec<SignedCapability> = view
@@ -383,7 +383,7 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
         lamport,
         ctx.device_id,
         &now,
-        &vk,
+        vk,
         caps,
         new_epoch,
         &ctx.device_key,
@@ -416,7 +416,8 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
     let ctx = load_context(&app, &cfg)?;
     let vault_id = hex_id16(&vault)?;
     let member_id = hex_id16(&member)?;
-    let (mut view, dag, vk) = load_vault_view(&app, &ctx, vault_id)?;
+    let (mut view, dag, ring) = load_vault_view(&app, &ctx, vault_id)?;
+    let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     if view.member(&member_id).is_none() {
         return Err(anyhow::anyhow!("not a member"));
     }
@@ -459,7 +460,7 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
         lamport,
         ctx.device_id,
         &now,
-        &vk,
+        vk,
         new_epoch,
         wrap_list,
         &ctx.device_key,
@@ -473,7 +474,11 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
     let env = studge_core::crypto::keys::wrap_vault_key(&ctx.account_key, &vault_id, &new_vk)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     store
-        .put_vault_key(&vault_id, &env)
+        .put_vault_key(
+            &vault_id,
+            &studge_core::crypto::keys::vault_key_id(&new_vk, &vault_id),
+            &env,
+        )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = vk_share_aad;
     println!("key_rotation op {} appended (epoch {}); removed member cannot read new ops (R-0105 wording: they keep what they already had)", hex_encode(op.op().op_id()), new_epoch);

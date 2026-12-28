@@ -15,7 +15,7 @@ pub struct MemoryStore {
     ops: BTreeMap<([u8; 16], OpHash), StoredOp>,
     heads: BTreeMap<[u8; 16], VaultHead>,
     bundles: BTreeMap<[u8; 16], AccountBundle>,
-    vault_keys: BTreeMap<[u8; 16], Envelope>,
+    vault_keys: BTreeMap<([u8; 16], [u8; 16]), Envelope>,
     meta: BTreeMap<String, Vec<u8>>,
     sync_state: BTreeMap<[u8; 16], SyncStateRecord>,
     accepted: BTreeSet<([u8; 16], OpHash)>,
@@ -96,13 +96,49 @@ impl LocalStore for MemoryStore {
         Ok(self.bundles.keys().copied().collect())
     }
 
-    fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()> {
-        self.vault_keys.insert(*vault_id, envelope.clone());
+    fn put_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        let key = (*vault_id, *key_id);
+        if let Some(existing) = self.vault_keys.get(&key) {
+            if existing.to_cbor()? != envelope.to_cbor()? {
+                return Err(CoreError::VaultKeyMismatch);
+            }
+            return Ok(());
+        }
+        self.vault_keys.insert(key, envelope.clone());
         Ok(())
     }
 
-    fn get_vault_key(&self, vault_id: &[u8; 16]) -> CoreResult<Option<Envelope>> {
-        Ok(self.vault_keys.get(vault_id).cloned())
+    fn get_vault_key(
+        &self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+    ) -> CoreResult<Option<Envelope>> {
+        Ok(self.vault_keys.get(&(*vault_id, *key_id)).cloned())
+    }
+
+    fn list_vault_keys(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<([u8; 16], Envelope)>> {
+        Ok(self
+            .vault_keys
+            .iter()
+            .filter(|((id, _), _)| id == vault_id)
+            .map(|((_, kid), env)| (*kid, env.clone()))
+            .collect())
+    }
+
+    fn rekey_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        from_key_id: &[u8; 16],
+        to_key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        self.vault_keys.remove(&(*vault_id, *from_key_id));
+        self.put_vault_key(vault_id, to_key_id, envelope)
     }
 
     fn put_meta(&mut self, key: &str, value: &[u8]) -> CoreResult<()> {
@@ -125,7 +161,7 @@ impl LocalStore for MemoryStore {
     fn delete_vault(&mut self, vault_id: &[u8; 16]) -> CoreResult<()> {
         self.ops.retain(|(id, _), _| id != vault_id);
         self.heads.remove(vault_id);
-        self.vault_keys.remove(vault_id);
+        self.vault_keys.retain(|(id, _), _| id != vault_id);
         self.sync_state.remove(vault_id);
         self.accepted.retain(|(id, _)| id != vault_id);
         Ok(())
@@ -297,8 +333,15 @@ mod tests {
             b"x",
         )
         .expect("seal");
-        store.put_vault_key(&VAULT, &envelope).expect("vk");
-        assert!(store.get_vault_key(&VAULT).expect("get").is_some());
+        let key_id = crate::crypto::keys::vault_key_id(
+            &crate::crypto::keys::VaultKey::from_bytes([3u8; 32]),
+            &VAULT,
+        );
+        store.put_vault_key(&VAULT, &key_id, &envelope).expect("vk");
+        assert!(store
+            .get_vault_key(&VAULT, &key_id)
+            .expect("get")
+            .is_some());
 
         store.delete_vault(&VAULT).expect("delete");
         assert_eq!(store.count_ops(&VAULT).expect("count"), 0);

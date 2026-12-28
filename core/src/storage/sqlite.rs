@@ -12,7 +12,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::oplog::head::VaultHead;
 use crate::oplog::op::{OpHash, StoredOp};
 use crate::storage::{
-    check_schema, LocalStore, META_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION,
+    check_schema, LocalStore, LEGACY_VAULT_KEY_ID, META_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use crate::sync::SyncStateRecord;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -40,8 +40,10 @@ CREATE TABLE IF NOT EXISTS bundles (
     body       BLOB NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS vault_keys (
-    vault_id BLOB PRIMARY KEY,
-    envelope BLOB NOT NULL
+    vault_id BLOB NOT NULL,
+    key_id   BLOB NOT NULL,
+    envelope BLOB NOT NULL,
+    PRIMARY KEY (vault_id, key_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS sync_state (
     vault_id BLOB PRIMARY KEY,
@@ -78,7 +80,7 @@ impl SqliteStore {
         Self::initialise(connection)
     }
 
-    fn initialise(connection: Connection) -> CoreResult<Self> {
+    fn initialise(mut connection: Connection) -> CoreResult<Self> {
         connection
             .execute_batch("PRAGMA secure_delete = ON;")
             .map_err(|_| CoreError::StorageFailure)?;
@@ -126,17 +128,51 @@ impl SqliteStore {
                 store.put_meta_raw(SCHEMA_VERSION.to_be_bytes().to_vec())?;
                 return Ok(store);
             }
-            // S2-C.1 migration: a v1 database gains the sync_state and
-            // accepted_ops tables and is stamped v2. All v1 data is kept.
-            Some(PREVIOUS_SCHEMA_VERSION) => {
-                connection
+            // K2: a v1 or v2 database migrates to v3 in ONE transaction.
+            // The old vault_keys rows carry no key id (computing one needs
+            // the unwrapped key, which the store does not have at open
+            // time), so they move under the legacy sentinel and are
+            // re-keyed at first unlock. A failure rolls back everything.
+            Some(1) | Some(2) => {
+                let transaction = connection
+                    .transaction()
+                    .map_err(|_| CoreError::StorageFailure)?;
+                let has_vault_keys: bool = transaction
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_keys'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|_| CoreError::StorageFailure)?
+                    > 0;
+                if has_vault_keys {
+                    transaction
+                        .execute_batch("ALTER TABLE vault_keys RENAME TO vault_keys_pre_v3;")
+                        .map_err(|_| CoreError::StorageFailure)?;
+                }
+                transaction
                     .execute_batch(SCHEMA)
                     .map_err(|_| CoreError::StorageFailure)?;
-                connection
+                if has_vault_keys {
+                    transaction
+                        .execute(
+                            "INSERT INTO vault_keys (vault_id, key_id, envelope) \
+                             SELECT vault_id, ?1, envelope FROM vault_keys_pre_v3",
+                            params![LEGACY_VAULT_KEY_ID.to_vec()],
+                        )
+                        .map_err(|_| CoreError::StorageFailure)?;
+                    transaction
+                        .execute_batch("DROP TABLE vault_keys_pre_v3;")
+                        .map_err(|_| CoreError::StorageFailure)?;
+                }
+                transaction
                     .execute(
                         "UPDATE meta SET value = ?1 WHERE key = ?2",
                         params![SCHEMA_VERSION.to_be_bytes().to_vec(), META_SCHEMA_VERSION],
                     )
+                    .map_err(|_| CoreError::StorageFailure)?;
+                transaction
+                    .commit()
                     .map_err(|_| CoreError::StorageFailure)?;
             }
             // The current version: SCHEMA is all IF NOT EXISTS, a no-op.
@@ -347,22 +383,47 @@ impl LocalStore for SqliteStore {
         Ok(ids)
     }
 
-    fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()> {
-        self.connection
-            .execute(
-                "INSERT OR REPLACE INTO vault_keys (vault_id, envelope) VALUES (?1, ?2)",
-                params![vault_id.to_vec(), envelope.to_cbor()?],
+    fn put_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        let body = envelope.to_cbor()?;
+        let existing: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT envelope FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), key_id.to_vec()],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|_| CoreError::StorageFailure)?;
-        Ok(())
+        match existing {
+            Some(bytes) if bytes == body => Ok(()),
+            Some(_) => Err(CoreError::VaultKeyMismatch),
+            None => {
+                self.connection
+                    .execute(
+                        "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
+                        params![vault_id.to_vec(), key_id.to_vec(), body],
+                    )
+                    .map_err(|_| CoreError::StorageFailure)?;
+                Ok(())
+            }
+        }
     }
 
-    fn get_vault_key(&self, vault_id: &[u8; 16]) -> CoreResult<Option<Envelope>> {
+    fn get_vault_key(
+        &self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+    ) -> CoreResult<Option<Envelope>> {
         let body: Option<Vec<u8>> = self
             .connection
             .query_row(
-                "SELECT envelope FROM vault_keys WHERE vault_id = ?1",
-                params![vault_id.to_vec()],
+                "SELECT envelope FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), key_id.to_vec()],
                 |row| row.get(0),
             )
             .optional()
@@ -371,6 +432,60 @@ impl LocalStore for SqliteStore {
             Some(bytes) => Ok(Some(Envelope::from_cbor(&bytes)?)),
             None => Ok(None),
         }
+    }
+
+    fn list_vault_keys(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<([u8; 16], Envelope)>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT key_id, envelope FROM vault_keys WHERE vault_id = ?1 ORDER BY key_id",
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        let rows = statement
+            .query_map(params![vault_id.to_vec()], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|_| CoreError::StorageFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kid, body) = row.map_err(|_| CoreError::StorageFailure)?;
+            if kid.len() != 16 {
+                return Err(CoreError::StorageFailure);
+            }
+            let mut key_id = [0u8; 16];
+            key_id.copy_from_slice(&kid);
+            out.push((key_id, Envelope::from_cbor(&body)?));
+        }
+        Ok(out)
+    }
+
+    fn rekey_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        from_key_id: &[u8; 16],
+        to_key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .execute(
+                "DELETE FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), from_key_id.to_vec()],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .execute(
+                "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
+                params![vault_id.to_vec(), to_key_id.to_vec(), envelope.to_cbor()?],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
     }
 
     fn put_meta(&mut self, key: &str, value: &[u8]) -> CoreResult<()> {
