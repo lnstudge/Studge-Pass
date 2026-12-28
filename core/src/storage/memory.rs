@@ -6,7 +6,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::oplog::head::VaultHead;
 use crate::oplog::op::{OpHash, StoredOp};
 use crate::storage::{check_schema, LocalStore, META_SCHEMA_VERSION, SCHEMA_VERSION};
-use std::collections::BTreeMap;
+use crate::sync::SyncStateRecord;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A store that lives in process memory.
 #[derive(Debug, Clone, Default)]
@@ -16,6 +17,8 @@ pub struct MemoryStore {
     bundles: BTreeMap<[u8; 16], AccountBundle>,
     vault_keys: BTreeMap<[u8; 16], Envelope>,
     meta: BTreeMap<String, Vec<u8>>,
+    sync_state: BTreeMap<[u8; 16], SyncStateRecord>,
+    accepted: BTreeSet<([u8; 16], OpHash)>,
 }
 
 impl MemoryStore {
@@ -123,6 +126,87 @@ impl LocalStore for MemoryStore {
         self.ops.retain(|(id, _), _| id != vault_id);
         self.heads.remove(vault_id);
         self.vault_keys.remove(vault_id);
+        self.sync_state.remove(vault_id);
+        self.accepted.retain(|(id, _)| id != vault_id);
+        Ok(())
+    }
+
+    fn put_sync_state(&mut self, vault_id: &[u8; 16], record: &SyncStateRecord) -> CoreResult<()> {
+        self.sync_state.insert(*vault_id, record.clone());
+        Ok(())
+    }
+
+    fn get_sync_state(&self, vault_id: &[u8; 16]) -> CoreResult<Option<SyncStateRecord>> {
+        Ok(self.sync_state.get(vault_id).cloned())
+    }
+
+    fn mark_op_accepted(&mut self, vault_id: &[u8; 16], hash: &OpHash) -> CoreResult<()> {
+        self.accepted.insert((*vault_id, *hash));
+        Ok(())
+    }
+
+    fn list_accepted_ops(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<OpHash>> {
+        Ok(self
+            .accepted
+            .iter()
+            .filter(|(id, _)| id == vault_id)
+            .map(|(_, hash)| *hash)
+            .collect())
+    }
+
+    fn commit_sync_point(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+        newly_accepted: &[OpHash],
+    ) -> CoreResult<()> {
+        // In memory there is no crash between writes; apply in the same
+        // order the SQLite store uses inside its transaction.
+        for op in ops {
+            self.put_op(op)?;
+        }
+        if let Some(head) = head {
+            self.put_head(head)?;
+        }
+        if let Some(record) = record {
+            self.put_sync_state(vault_id, record)?;
+        }
+        for hash in newly_accepted {
+            self.mark_op_accepted(vault_id, hash)?;
+        }
+        Ok(())
+    }
+
+    fn replace_rebuilt_ops(
+        &mut self,
+        vault_id: &[u8; 16],
+        replaced: &[OpHash],
+        ops: &[StoredOp],
+        head: Option<&VaultHead>,
+        record: Option<&SyncStateRecord>,
+    ) -> CoreResult<()> {
+        // S2 review 1.2: apply to a clone and swap only on success, so a
+        // failure leaves the old state complete (the SQLite store gets the
+        // same guarantee from its transaction).
+        let mut next = self.clone();
+        for hash in replaced {
+            next.ops.remove(&(*vault_id, *hash));
+            next.accepted.remove(&(*vault_id, *hash));
+        }
+        for op in ops {
+            let hash = op.hash()?;
+            next.ops.insert((*vault_id, hash), op.clone());
+            next.accepted.insert((*vault_id, hash));
+        }
+        if let Some(head) = head {
+            next.heads.insert(*vault_id, head.clone());
+        }
+        if let Some(record) = record {
+            next.sync_state.insert(*vault_id, record.clone());
+        }
+        *self = next;
         Ok(())
     }
 }
@@ -182,7 +266,7 @@ mod tests {
         let device = SigningKeyPair::from_seed([2u8; 32]);
         let vk = VaultKey::from_bytes([3u8; 32]);
         let mut store = MemoryStore::new();
-        assert_eq!(store.schema_version().expect("schema"), 1);
+        assert_eq!(store.schema_version().expect("schema"), SCHEMA_VERSION);
 
         let stored = op(&device, &vk);
         store.put_op(&stored).expect("put");

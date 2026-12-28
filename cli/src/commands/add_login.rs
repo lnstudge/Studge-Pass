@@ -97,15 +97,15 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
     let vk = studge_core::crypto::keys::unwrap_vault_key(&account_key, &vault_id, &vk_env)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // build dag to get parents/lamport
-    let mut dag = studge_core::oplog::Dag::new(vault_id);
+    // build dag to get parents/lamport (1.7: rejected ops are counted and
+    // surfaced, never silently dropped)
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    for op in store
-        .list_ops(&vault_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-    {
-        let _ = dag.add(op, &devices);
+    let (mut dag, rejected) = vault_util::load_dag_counted(&mut store, vault_id, &devices)?;
+    if rejected > 0 {
+        eprintln!(
+            "warning: {rejected} op(s) failed verification and were not loaded; they remain on disk"
+        );
     }
     let parents: Vec<_> = dag.heads().to_vec();
     let lamport = dag.lamport_max() + 1;
@@ -132,23 +132,24 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
     .sign(&device_key)
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    // 1.7: verify first, then store — an op the DAG refuses never reaches
+    // the store, and the caller gets a specific error.
+    dag.add(stored.clone(), &devices)
+        .map_err(|e| anyhow::anyhow!("op failed verification and was not stored: {e}"))?;
     store.put_op(&stored).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let hash = stored.hash().map_err(|e| anyhow::anyhow!("{e}"))?;
+    store
+        .mark_op_accepted(&vault_id, &hash)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // update head
-    let mut dag2 = studge_core::oplog::Dag::new(vault_id);
-    for op in store
-        .list_ops(&vault_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-    {
-        let _ = dag2.add(op, &devices);
-    }
+    // update head (the verified dag already contains the new op)
     let head = VaultHead::create(
         &device_key,
         vault_id,
         device_id,
-        dag2.heads(),
-        dag2.len() as u64,
-        dag2.lamport_max(),
+        dag.heads(),
+        dag.len() as u64,
+        dag.lamport_max(),
         now,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

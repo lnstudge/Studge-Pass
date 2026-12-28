@@ -260,7 +260,13 @@ pub fn parse_ops(body: &[u8], max_ops: usize) -> Result<Vec<OpIn>, ApiError> {
     if items.is_empty() || items.len() > max_ops {
         return Err(ApiError::InvalidRequest);
     }
+    let now = Timestamp::now().map_err(|_| ApiError::Unavailable)?;
+    let skew = 24 * 3600;
     let mut ops = Vec::with_capacity(items.len());
+    // S2-B.5: ops dated too far in the future are collected, not failed on
+    // the first one, so the refusal names every refused op and the client
+    // can hold back exactly those and their dependents.
+    let mut too_far_in_future: Vec<String> = Vec::new();
     for item in items {
         let bytes = studge_core::cbor::as_bytes(item).map_err(|_| ApiError::InvalidRequest)?;
         let stored = StoredOp::from_cbor(bytes).map_err(|_| ApiError::InvalidRequest)?;
@@ -274,18 +280,19 @@ pub fn parse_ops(body: &[u8], max_ops: usize) -> Result<Vec<OpIn>, ApiError> {
         {
             return Err(ApiError::InvalidRequest);
         }
+        let op_hash = hex(&stored.hash().map_err(|_| ApiError::InvalidRequest)?);
         let created_at = op.created_at();
-        let now = Timestamp::now().map_err(|_| ApiError::Unavailable)?;
-        let skew = 24 * 3600;
         // Future limit only (S1, 2026-12-24): the past limit was removed
         // because existing vaults and long-offline devices must be able to
         // upload ops older than 24 h. The future limit stays, and a live,
-        // non-revoked session is still required by the route.
+        // non-revoked session is still required by the route. Structural
+        // errors above still win over the future check.
         if created_at.unix_seconds() > now.unix_seconds() + skew {
-            return Err(ApiError::InvalidRequest);
+            too_far_in_future.push(op_hash);
+            continue;
         }
         ops.push(OpIn {
-            op_hash: hex(&stored.hash().map_err(|_| ApiError::InvalidRequest)?),
+            op_hash,
             op_id: hex(op.op_id()),
             lamport: i64::try_from(op.lamport()).map_err(|_| ApiError::InvalidRequest)?,
             body: bytes.to_vec(),
@@ -293,6 +300,11 @@ pub fn parse_ops(body: &[u8], max_ops: usize) -> Result<Vec<OpIn>, ApiError> {
             kind: op.kind().as_str().to_string(),
             item_id: op.item_id().map(|id| id.to_vec()),
         });
+    }
+    if !too_far_in_future.is_empty() {
+        // The whole batch is refused (S2-B.5); the client keeps every op
+        // queued and retries the healthy ones without the refused ones.
+        return Err(ApiError::OpTooFarInFuture(too_far_in_future));
     }
     Ok(ops)
 }

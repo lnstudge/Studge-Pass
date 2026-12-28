@@ -47,6 +47,13 @@ pub(crate) async fn security_headers(
         "content-security-policy",
         HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
     );
+    // S2-B.4: the relay's own clock, so clients can warn when their local
+    // clock looks wrong. Clients only compare — they never change a date
+    // from this value, because the relay may lie.
+    if let Ok(value) = HeaderValue::from_str(&httpdate::fmt_http_date(std::time::SystemTime::now()))
+    {
+        headers.insert(axum::http::header::DATE, value);
+    }
     response
 }
 
@@ -176,6 +183,27 @@ mod tests {
             .map(|value| value.to_str().expect("ascii"))
             .unwrap_or("");
         assert_eq!(value, "nosniff");
+
+        // S2-B.4: every response carries the relay's clock as an IMF-fixdate
+        // Date header, parseable and close to now.
+        let date = response
+            .headers()
+            .get(axum::http::header::DATE)
+            .expect("Date header")
+            .to_str()
+            .expect("ascii");
+        let parsed = httpdate::parse_http_date(date).expect("IMF-fixdate");
+        let skew = parsed
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs()
+            .abs_diff(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("after epoch")
+                    .as_secs(),
+            );
+        assert!(skew < 60, "Date header must be close to now, skew {skew}s");
     }
 
     /// An allowed origin gets `access-control-allow-origin` back.

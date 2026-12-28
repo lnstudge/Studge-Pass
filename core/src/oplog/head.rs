@@ -433,6 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn a_head_dated_far_future_or_past_still_verifies() {
+        // S2-B.1: created_at on heads is advisory too — a client never
+        // rejects a head because its date is in the future or the past.
+        let mut fixture = Fixture::new();
+        let first = fixture.add(1, vec![], 1);
+        for date in ["2099-01-01T00:00:00Z", "2020-01-01T00:00:00Z"] {
+            let head =
+                VaultHead::create(&fixture.device, VAULT, DEVICE, vec![first], 1, 1, at(date))
+                    .expect("head");
+            head.verify(&fixture.registry)
+                .unwrap_or_else(|e| panic!("head dated {date} must verify: {e:?}"));
+        }
+    }
+
+    #[test]
     fn a_head_from_an_unknown_device_fails() {
         let mut fixture = Fixture::new();
         let first = fixture.add(1, vec![], 1);

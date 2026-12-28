@@ -41,6 +41,10 @@ pub enum OpKind {
     Update,
     /// Removal of an item.
     Delete,
+    /// S2-C.3: an explicit conflict resolution. Carries the chosen item
+    /// snapshot like `update`; its parents are the competing tips, and it
+    /// is the ONLY op that ends an item conflict.
+    Resolve,
     /// Reserved; rejected in v1 (D-0305).
     Move,
     /// Reserved for sharing (Phase 11).
@@ -56,6 +60,7 @@ impl OpKind {
             Self::Create => "create",
             Self::Update => "update",
             Self::Delete => "delete",
+            Self::Resolve => "resolve",
             Self::Move => "move",
             Self::Membership => "membership",
             Self::KeyRotation => "key_rotation",
@@ -68,6 +73,7 @@ impl OpKind {
             "create" => Ok(Self::Create),
             "update" => Ok(Self::Update),
             "delete" => Ok(Self::Delete),
+            "resolve" => Ok(Self::Resolve),
             "move" => Ok(Self::Move),
             "membership" => Ok(Self::Membership),
             "key_rotation" => Ok(Self::KeyRotation),
@@ -78,7 +84,7 @@ impl OpKind {
     /// The payload record type this kind must carry (SPEC §6.1).
     pub fn record_type(self) -> RecordType {
         match self {
-            Self::Create | Self::Update => RecordType::OpItem,
+            Self::Create | Self::Update | Self::Resolve => RecordType::OpItem,
             Self::Delete => RecordType::OpItemDelete,
             Self::Move => RecordType::OpItemMove,
             Self::Membership => RecordType::OpMembership,
@@ -90,7 +96,7 @@ impl OpKind {
     pub fn touches_item(self) -> bool {
         matches!(
             self,
-            Self::Create | Self::Update | Self::Delete | Self::Move
+            Self::Create | Self::Update | Self::Delete | Self::Move | Self::Resolve
         )
     }
 
@@ -100,7 +106,12 @@ impl OpKind {
     pub fn is_supported(self) -> bool {
         matches!(
             self,
-            Self::Create | Self::Update | Self::Delete | Self::Membership | Self::KeyRotation
+            Self::Create
+                | Self::Update
+                | Self::Delete
+                | Self::Resolve
+                | Self::Membership
+                | Self::KeyRotation
         )
     }
 }
@@ -479,6 +490,17 @@ impl StoredOp {
     pub fn verify(&self, devices: &DeviceRegistry) -> CoreResult<()> {
         let hash = self.op.hash()?;
         let device_key = devices.key_at(&self.op.device_id, &self.op.created_at)?;
+        verify(&device_key, &hash, &self.signature).map_err(|_| CoreError::OpVerificationFailed)
+    }
+
+    /// Verifies an op this device has ALREADY accepted (S2-C.6): the
+    /// signature is checked against the certified device key, but the
+    /// revocation-time comparison is skipped, so an op accepted before the
+    /// device was removed stays valid history on reopen and on re-fetch.
+    /// Only call this for ops present in the local acceptance set.
+    pub fn verify_accepted(&self, devices: &DeviceRegistry) -> CoreResult<()> {
+        let hash = self.op.hash()?;
+        let device_key = devices.key_for_accepted_op(&self.op.device_id)?;
         verify(&device_key, &hash, &self.signature).map_err(|_| CoreError::OpVerificationFailed)
     }
 }

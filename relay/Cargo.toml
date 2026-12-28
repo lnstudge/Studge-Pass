@@ -40,6 +40,9 @@ tower = "0.5.2"
 tower-http = { version = "0.7.1", features = ["cors", "limit", "timeout", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
+# IMF-fixdate formatting for the Date response header (S2-B.4: clients compare
+# their clock with the relay's and warn). Already in the tree via hyper.
+httpdate = "1.0.3"
 
 # Configuration and storage (D-0401).
 toml = "1.2.0"

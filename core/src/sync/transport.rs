@@ -82,6 +82,29 @@ pub enum SyncError {
     #[error("head references ops that were not returned")]
     HeadReferencesUnknownOp,
 
+    /// The backend does not know the pull cursor (e.g. it was restored from a
+    /// backup). The engine retries once without a cursor; the normal head
+    /// checks then report a rollback if the served history is older than the
+    /// pin (S2 review fix A.4).
+    #[error("backend does not know the pull cursor")]
+    UnknownCursor,
+
+    /// The backend refused one or more ops because their `created_at` is more
+    /// than 24 h in the future of the backend's clock (S2-B.5) — the local
+    /// clock is wrong. Carries the refused op hashes so the engine can hold
+    /// back exactly those ops and their dependents while syncing the healthy
+    /// ones, and rebuild them once the clock is corrected.
+    #[error("backend refused ops dated too far in the future (local clock wrong)")]
+    OpsTooFarInFuture(Vec<[u8; 32]>),
+
+    /// S2-C.5: the backend rate-limited the request (HTTP 429). The ops are
+    /// NOT lost — the engine keeps every unacknowledged op queued — and the
+    /// caller must wait `retry_after_secs` (the relay's `Retry-After`
+    /// header, SPEC §7.7) before the next attempt instead of retrying
+    /// blindly. `None` when the backend sent no usable header.
+    #[error("backend rate-limited the request (retry after {retry_after_secs:?} s)")]
+    RateLimited { retry_after_secs: Option<u64> },
+
     /// An op arrived with the right bytes but the payload AEAD failed — a
     /// ciphertext swap or byte-flip attack.
     #[error("op payload authentication failed")]
@@ -140,6 +163,27 @@ pub trait Transport {
         head: &VaultHead,
         expected_hash: [u8; 32],
     ) -> Result<(), SyncError>;
+
+    /// The backend's own clock as of the last response, if the backend
+    /// reports one (the HTTP transport reads the relay's `Date` header,
+    /// S2-B.4). Used only to WARN the user that the local clock looks
+    /// wrong — never to change any date, because the relay may lie.
+    /// Backends that cannot report a time return `None`.
+    fn server_time(&self) -> Option<crate::crypto::signing::Timestamp> {
+        None
+    }
+
+    /// S2 review 1.4: how many ops of the LAST `push` call the backend
+    /// acknowledged before that call returned — including when it returned
+    /// an error (429, network loss, 5xx) after earlier batches succeeded.
+    /// The engine drains exactly those ops from the queue, so a
+    /// rate-limited or interrupted upload resumes where it stopped instead
+    /// of starting from zero. Must never exceed the number of ops the last
+    /// push call was given. Backends that cannot report it return 0 (the
+    /// engine then behaves as before: nothing is drained on error).
+    fn push_accepted(&self) -> usize {
+        0
+    }
 }
 
 /// Helper: the all-zeros hash used as the "no previous head" sentinel for CAS.
