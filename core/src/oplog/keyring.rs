@@ -322,11 +322,14 @@ mod tests {
         let kb = vault_key_id(&vk_b(), &VAULT);
         let ring = VaultKeyRing::from_pairs(&VAULT, vec![(ka, vk_a()), (kb, vk_b())]).expect("ring");
         let op_a = make_op(&vk_a(), Some(ka), 1, vec![]);
-        let op_b = make_op(&vk_b(), Some(kb), 2, vec![]);
+        // Non-genesis ops need parents (build rule: genesis is exactly
+        // "no parents, lamport 1"); the dummy parents are never resolved
+        // because these ops are never inserted into a DAG.
+        let op_b = make_op(&vk_b(), Some(kb), 2, vec![[0xAB; 32]]);
         assert!(op_a.op().open_payload(ring.key_for(op_a.op()).expect("ka"), &VAULT).is_ok());
         assert!(op_b.op().open_payload(ring.key_for(op_b.op()).expect("kb"), &VAULT).is_ok());
         // An op naming a key the ring does not hold is refused clearly.
-        let unknown = make_op(&vk_a(), Some([0x77; 16]), 3, vec![]);
+        let unknown = make_op(&vk_a(), Some([0x77; 16]), 3, vec![[0xCD; 32]]);
         assert!(matches!(
             ring.key_for(unknown.op()),
             Err(CoreError::VaultKeyUnavailable)
