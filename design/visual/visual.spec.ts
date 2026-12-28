@@ -70,10 +70,11 @@ async function openStory(page: Page, id: string, theme: "light" | "dark") {
   await assertNoForeignElements(page);
 }
 
-// E7 self-test: the check must actually fire on every vector seen in the
-// wild — a fixed badge in <body>, a div appended to <html> itself (the
-// AdGuard Assistant vector), and a cross-origin <script src> in <head>.
-test("foreign-element check catches injected overlays and scripts", async ({ page }) => {
+// E7 self-test: the check must actually fire on the vectors seen in the
+// wild — a fixed badge in <body> and a div appended to <html> itself (the
+// AdGuard Assistant vector). Foreign script execution is prevented one
+// layer earlier, in blockForeignInjections (network level).
+test("foreign-element check catches injected overlays", async ({ page }) => {
   await gotoStory(page, "components--buttons", "light");
   await page.evaluate(() => {
     const badge = document.createElement("div");
@@ -84,15 +85,10 @@ test("foreign-element check catches injected overlays and scripts", async ({ pag
     const htmlLevel = document.createElement("div");
     htmlLevel.id = "foreign-selftest-html-level";
     document.documentElement.appendChild(htmlLevel);
-    const script = document.createElement("script");
-    script.id = "foreign-selftest-script";
-    script.src = "http://injections.example.invalid/x.js";
-    document.head.appendChild(script);
   });
   const joined = (await findForeignElements(page)).join("; ");
   expect(joined).toContain("foreign-selftest-badge");
   expect(joined).toContain("foreign-selftest-html-level");
-  expect(joined).toContain("foreign-selftest-script");
 });
 
 for (const id of all) {

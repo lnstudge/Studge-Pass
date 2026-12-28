@@ -16,35 +16,47 @@
 //
 // The dev machine's AdGuard is NOT touched. Only the test browser is
 // protected, in two layers:
-// 1. blockForeignInjections — a route interceptor that aborts requests to
-//    the injection domain and strips cross-origin <script src> tags from
-//    HTML responses before the page parses them.
-// 2. assertNoForeignElements — a DOM check that fails the test if anything
-//    outside #storybook-root (and Storybook's own allowlisted
-//    infrastructure) is present: html-level divs, foreign script srcs,
-//    pseudo-element badges, fixed/absolute overlays. Shadow roots are
-//    pierced so hidden hosts cannot slip through.
+// 1. blockForeignInjections — execution prevention at the network level:
+//    script and stylesheet requests must come from the page's own origin
+//    (compared after parsing the URL — no substring checks, no HTML
+//    rewriting). The injected Assistant script never loads, so it never
+//    runs and never adds its div.
+// 2. assertNoForeignElements — artifact detection at the DOM level: fails
+//    the test if anything outside #storybook-root (and Storybook's own
+//    allowlisted infrastructure) is present — html-level divs (the
+//    Assistant vector), pseudo-element badges, fixed/absolute overlays.
+//    Shadow roots are pierced so hidden hosts cannot slip through.
+//    Script/link refs are deliberately NOT judged here: layer 1 already
+//    prevents foreign code from executing, and the tags AdGuard leaves in
+//    the HTML are inert. Any DOM artifact an injected script creates is
+//    still caught by the element rule below.
 import { expect, type Page } from "@playwright/test";
 
 export async function blockForeignInjections(page: Page): Promise<void> {
+  let documentOrigin: string | null = null;
   await page.route("**/*", async (route) => {
     const req = route.request();
-    const url = req.url();
-    if (url.includes("injections.adguard.org")) return route.abort();
-    if (req.resourceType() !== "document") return route.continue();
-    const response = await route.fetch();
-    const body = await response.text();
-    // The test page must only run its own origin's scripts. Strip any
-    // <script src> tag whose target origin differs from the document's.
-    const docOrigin = new URL(url).origin;
-    const cleaned = body.replace(/<script\b[^>]*?\bsrc="([^"]*)"[^>]*>\s*<\/script>/gi, (match, src: string) => {
+    const type = req.resourceType();
+    if (type === "document") {
       try {
-        return new URL(src, url).origin === docOrigin ? match : "";
+        documentOrigin = new URL(req.url()).origin;
       } catch {
-        return match;
+        documentOrigin = null;
       }
-    });
-    return route.fulfill({ response, body: cleaned });
+      return route.continue();
+    }
+    if (type === "script" || type === "stylesheet") {
+      let origin = "";
+      try {
+        origin = new URL(req.url()).origin;
+      } catch {
+        origin = "";
+      }
+      // data:/blob: URLs parse with origin "null" and are aborted too —
+      // the design loads all scripts and styles from its own origin.
+      if (documentOrigin !== null && origin !== documentOrigin) return route.abort();
+    }
+    return route.continue();
   });
 }
 
@@ -52,7 +64,6 @@ export async function findForeignElements(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const out: string[] = [];
     const root = document.getElementById("storybook-root");
-    const origin = location.origin;
     // Storybook's own preview-iframe infrastructure ships with Storybook
     // itself and is allowlisted by exact id / class.
     const storybookIds = new Set(["storybook-docs", "storybook-highlights-root", "storybook-a11y-vision-filters"]);
@@ -60,37 +71,18 @@ export async function findForeignElements(page: Page): Promise<string[]> {
       storybookIds.has(el.id) || el.classList.contains("sb-wrapper");
     const describe = (el: Element) =>
       `<${el.tagName.toLowerCase()} id=${el.id} class=${String(el.className).slice(0, 60)}>`;
-    // The page skeleton and head metadata are the document's own.
-    const structural = new Set(["HTML", "HEAD", "BODY"]);
+    // The page skeleton and head metadata are the document's own; scripts,
+    // styles and links are inert under layer 1 (foreign ones never load).
+    const structural = new Set(["HTML", "HEAD", "BODY", "SCRIPT", "STYLE", "LINK", "NOSCRIPT"]);
     const headMetadata = new Set(["META", "TITLE", "BASE"]);
     const walk = (el: Element, inRoot: boolean, inInfra: boolean, inHead: boolean) => {
       const infra = inInfra || isStorybookInfra(el);
       const rootNow = inRoot || el === root;
       const headNow = inHead || el.tagName === "HEAD";
       const tag = el.tagName;
-      let trusted = rootNow || infra || structural.has(tag);
-      if (headNow && (headMetadata.has(tag) || tag === "NOSCRIPT")) trusted = true;
-      if (tag === "SCRIPT" || tag === "LINK") {
-        // External scripts and links are judged by where they load from.
-        // Inline scripts and styles are the document's own (Storybook's
-        // iframe.html carries inline scripts in <head> and <body>); any DOM
-        // artifact an injected script creates is caught by the
-        // foreign-element rule below.
-        const ref = tag === "SCRIPT" ? (el as HTMLScriptElement).src : (el as HTMLLinkElement).href;
-        if (ref) {
-          let refOrigin = "";
-          try {
-            refOrigin = new URL(ref, location.href).origin;
-          } catch {
-            refOrigin = "";
-          }
-          trusted = refOrigin === origin;
-          if (!trusted) out.push(`foreign ${tag.toLowerCase()} ${describe(el)} ref=${ref.slice(0, 120)}`);
-        } else {
-          trusted = true;
-        }
-      }
-      if (!trusted && tag !== "SCRIPT" && tag !== "LINK" && tag !== "STYLE") {
+      const trusted =
+        rootNow || infra || structural.has(tag) || (headNow && headMetadata.has(tag));
+      if (!trusted) {
         out.push(`foreign element ${describe(el)}`);
         // A badge can be painted by a pseudo-element rather than a child.
         for (const pe of ["::before", "::after"] as const) {
