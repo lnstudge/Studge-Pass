@@ -68,10 +68,7 @@ impl VaultKeyRing {
     /// Builds a ring from (key_id, key) pairs, verifying each key id
     /// against the key itself. A pair that does not match is refused with
     /// `CoreError::VaultKeyMismatch`.
-    pub fn from_pairs(
-        vault_id: &[u8; 16],
-        pairs: Vec<([u8; 16], VaultKey)>,
-    ) -> CoreResult<Self> {
+    pub fn from_pairs(vault_id: &[u8; 16], pairs: Vec<([u8; 16], VaultKey)>) -> CoreResult<Self> {
         let mut by_id = HashMap::new();
         for (key_id, vk) in pairs {
             if vault_key_id(&vk, vault_id) != key_id {
@@ -266,7 +263,12 @@ mod tests {
     }
 
     /// One signed op sealed under `vk`, as version 2 when `key_id` is given.
-    fn make_op(vk: &VaultKey, key_id: Option<[u8; 16]>, lamport: u64, parents: Vec<[u8; 32]>) -> StoredOp {
+    fn make_op(
+        vk: &VaultKey,
+        key_id: Option<[u8; 16]>,
+        lamport: u64,
+        parents: Vec<[u8; 32]>,
+    ) -> StoredOp {
         let envelope =
             Op::seal_payload(vk, &VAULT, &ITEM, OpKind::Create, b"item bytes").expect("seal");
         let op = match key_id {
@@ -312,7 +314,10 @@ mod tests {
         let vk = vk_a();
         let kid = vault_key_id(&vk, &VAULT);
         let op = make_op(&vk, Some(kid), 1, vec![]);
-        let opened = op.op().open_payload(vk.key_for(op.op()).expect("key"), &VAULT).expect("open");
+        let opened = op
+            .op()
+            .open_payload(vk.key_for(op.op()).expect("key"), &VAULT)
+            .expect("open");
         assert_eq!(&opened[..], b"item bytes");
     }
 
@@ -320,14 +325,21 @@ mod tests {
     fn ring_selects_the_named_key_and_refuses_an_unknown_one() {
         let ka = vault_key_id(&vk_a(), &VAULT);
         let kb = vault_key_id(&vk_b(), &VAULT);
-        let ring = VaultKeyRing::from_pairs(&VAULT, vec![(ka, vk_a()), (kb, vk_b())]).expect("ring");
+        let ring =
+            VaultKeyRing::from_pairs(&VAULT, vec![(ka, vk_a()), (kb, vk_b())]).expect("ring");
         let op_a = make_op(&vk_a(), Some(ka), 1, vec![]);
         // Non-genesis ops need parents (build rule: genesis is exactly
         // "no parents, lamport 1"); the dummy parents are never resolved
         // because these ops are never inserted into a DAG.
         let op_b = make_op(&vk_b(), Some(kb), 2, vec![[0xAB; 32]]);
-        assert!(op_a.op().open_payload(ring.key_for(op_a.op()).expect("ka"), &VAULT).is_ok());
-        assert!(op_b.op().open_payload(ring.key_for(op_b.op()).expect("kb"), &VAULT).is_ok());
+        assert!(op_a
+            .op()
+            .open_payload(ring.key_for(op_a.op()).expect("ka"), &VAULT)
+            .is_ok());
+        assert!(op_b
+            .op()
+            .open_payload(ring.key_for(op_b.op()).expect("kb"), &VAULT)
+            .is_ok());
         // An op naming a key the ring does not hold is refused clearly.
         let unknown = make_op(&vk_a(), Some([0x77; 16]), 3, vec![[0xCD; 32]]);
         assert!(matches!(

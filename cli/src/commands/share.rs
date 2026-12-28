@@ -185,8 +185,9 @@ fn load_vault_view(
     }
     // K2: load every stored vault key (verified against its key id); the
     // view and any new membership op use the ring's write key.
-    let ring = studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ring =
+        studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
     let mut view = MembershipView::genesis(

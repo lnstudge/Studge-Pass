@@ -657,6 +657,36 @@ The signature is computed over the op **without** `sig`.
   `k1_key_id_known_answer`, `k1_v2_op_known_answer`, `k1_v1_op_known_answer`.
   The relay must accept and return version-2 ops unchanged; this is tested
   through the real HTTP path (`k1_version_2_ops_round_trip_through_the_relay_unchanged`).
+- **The vault's first key** (the key version-1 ops open with) is identified
+  once per unlock as the stored key that opens the **genesis op** — a root op
+  with no parents. A version-2 genesis names its key; a version-1 genesis is
+  opened with each stored key once, and the one that opens it is first. If no
+  stored key opens it, the first key is missing: a clear error, not damaged
+  data. All real version-1 ops were written before any rotation ever shipped,
+  so every one of them was sealed with the vault's only — first — key; from
+  now on every new op is version 2 and names its key, so the ambiguity never
+  recurs.
+
+### 6.1b Local key storage (schema v3)
+
+- A client keeps **every** vault key it has ever held for a vault, stored by
+  `(vault_id, key_id)`. A new key never overwrites an old one.
+- After unwrapping a stored key the client recomputes its `key_id` and
+  **refuses the key if it does not match** the row it was stored under: the
+  local key store is corrupt or was tampered with ("a stored vault key does
+  not match its key id"), never silently used.
+- Local schema **v3** migrates v1 and v2 databases in **one transaction**.
+  Pre-v3 key rows carry no `key_id` (computing one needs the unwrapped key,
+  which the store does not have at open time), so they migrate under a
+  reserved legacy sentinel and are **re-keyed at first unlock** in one
+  transaction: the row moves to its computed `key_id`. A failure at any point
+  leaves the old database completely unchanged. Snapshots (Android,
+  extension) carry `(vault_id, key_id, envelope)` rows; snapshots written
+  before v3 still open — their two-string rows import under the sentinel.
+- Which key new ops are written with is the newest rotation's key (K4 rule,
+  §9.5). Until that lands, a client that holds several keys refuses writes
+  with a clear error rather than guessing; no released client can produce
+  such a vault yet.
 
 ### 6.2 Canonical encoding and hashing
 

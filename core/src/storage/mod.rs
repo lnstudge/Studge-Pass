@@ -91,11 +91,8 @@ pub trait LocalStore {
     ) -> CoreResult<()>;
 
     /// The wrapped vault key stored under `key_id`, if present.
-    fn get_vault_key(
-        &self,
-        vault_id: &[u8; 16],
-        key_id: &[u8; 16],
-    ) -> CoreResult<Option<Envelope>>;
+    fn get_vault_key(&self, vault_id: &[u8; 16], key_id: &[u8; 16])
+        -> CoreResult<Option<Envelope>>;
 
     /// Every wrapped vault key stored for a vault, as (key_id, envelope)
     /// pairs sorted by key_id — including any not-yet-re-keyed legacy row

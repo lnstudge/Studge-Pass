@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
 use studge_core::crypto::aead::Envelope;
-use studge_core::crypto::keys::VaultKey;
 use studge_core::crypto::keys::AccountKey;
+use studge_core::crypto::keys::VaultKey;
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
 use studge_core::health::breach::{password_in_range, prefix5, BreachLookup};
@@ -355,12 +355,7 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     let items: Vec<Item> = materialised.items().cloned().collect();
     // The session keeps the write key (K2 stopgap until K4); reading goes
     // through the ring loaded in open_vault.
-    let vk = VaultKey::from_bytes(
-        *ring
-            .write_key()
-            .map_err(|_| ApiError::Internal)?
-            .as_bytes(),
-    );
+    let vk = VaultKey::from_bytes(*ring.write_key().map_err(|_| ApiError::Internal)?.as_bytes());
 
     let status = Status {
         configured: true,
@@ -2344,15 +2339,14 @@ mod tests {
                 item.set_field("title", title, &now)
                     .map_err(|_| ApiError::Internal)?;
                 let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
-                let envelope =
-                    Op::seal_payload(
-                        ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
-                        &ctx.vault_id,
-                        &item_id,
-                        OpKind::Update,
-                        &payload,
-                    )
-                    .map_err(|_| ApiError::Internal)?;
+                let envelope = Op::seal_payload(
+                    ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+                    &ctx.vault_id,
+                    &item_id,
+                    OpKind::Update,
+                    &payload,
+                )
+                .map_err(|_| ApiError::Internal)?;
                 let op_id: [u8; 16] =
                     studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
                 let stored = Op::new(
@@ -2366,9 +2360,9 @@ mod tests {
                     Some(item_id),
                     envelope,
                     studge_core::crypto::keys::vault_key_id(
-            ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
-            &ctx.vault_id,
-        ),
+                        ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+                        &ctx.vault_id,
+                    ),
                 )
                 .map_err(|_| ApiError::Internal)?
                 .sign(&session.device_key())

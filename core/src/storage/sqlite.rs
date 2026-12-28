@@ -437,9 +437,7 @@ impl LocalStore for SqliteStore {
     fn list_vault_keys(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<([u8; 16], Envelope)>> {
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT key_id, envelope FROM vault_keys WHERE vault_id = ?1 ORDER BY key_id",
-            )
+            .prepare("SELECT key_id, envelope FROM vault_keys WHERE vault_id = ?1 ORDER BY key_id")
             .map_err(|_| CoreError::StorageFailure)?;
         let rows = statement
             .query_map(params![vault_id.to_vec()], |row| {

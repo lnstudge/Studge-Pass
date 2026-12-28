@@ -50,8 +50,9 @@ pub fn grant(contact_entry_hex: String, vault_hex: String, wait_days: u64) -> Re
     // K2: load every stored vault key (verified against its key id); the
     // grant carries the write key. No DAG is needed to write a grant.
     let dag = studge_core::oplog::Dag::new(vault_id);
-    let ring = studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ring =
+        studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let wait_seconds = wait_days
         .checked_mul(24 * 3600)

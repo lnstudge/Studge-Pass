@@ -338,10 +338,7 @@ mod tests {
             &VAULT,
         );
         store.put_vault_key(&VAULT, &key_id, &envelope).expect("vk");
-        assert!(store
-            .get_vault_key(&VAULT, &key_id)
-            .expect("get")
-            .is_some());
+        assert!(store.get_vault_key(&VAULT, &key_id).expect("get").is_some());
 
         store.delete_vault(&VAULT).expect("delete");
         assert_eq!(store.count_ops(&VAULT).expect("count"), 0);

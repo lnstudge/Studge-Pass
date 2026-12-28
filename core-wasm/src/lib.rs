@@ -309,13 +309,13 @@ enum VaultKeyEntry {
 
 #[derive(Serialize, Deserialize)]
 struct StoreSnapshot {
-    ops: Vec<(String, String)>,        // vault_id hex, op cbor hex
-    heads: Vec<(String, String)>,      // vault_id hex, head cbor hex
-    bundles: Vec<(String, String)>,    // account_id hex, bundle cbor hex
+    ops: Vec<(String, String)>,     // vault_id hex, op cbor hex
+    heads: Vec<(String, String)>,   // vault_id hex, head cbor hex
+    bundles: Vec<(String, String)>, // account_id hex, bundle cbor hex
     /// Wrapped vault keys (K2): see [`VaultKeyEntry`].
     #[serde(default)]
     vault_keys: Vec<VaultKeyEntry>,
-    meta: Vec<(String, String)>,       // key, value hex
+    meta: Vec<(String, String)>, // key, value hex
     /// Accepted-op marks (S2-C.6): (vault_id hex, op hash hex). Absent in
     /// snapshots written before A3; the serde default keeps them opening.
     #[serde(default)]
@@ -817,8 +817,9 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
     let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
     // K2: load every stored vault key (verified against its key id); each
     // op opens with the key it names.
-    let ring = studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
-        .map_err(WasmError::from)?;
+    let ring =
+        studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
+            .map_err(WasmError::from)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
@@ -1786,8 +1787,9 @@ fn hibp_cache_ctx(app: &mut App) -> WResult<([u8; 16], VaultKey)> {
     let vault_id = session.vault_id;
     // K2: the cache is written with the ring's write key; no DAG is needed.
     let dag = Dag::new(vault_id);
-    let ring = studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
-        .map_err(WasmError::from)?;
+    let ring =
+        studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
+            .map_err(WasmError::from)?;
     let vk = VaultKey::from_bytes(*ring.write_key().map_err(WasmError::from)?.as_bytes());
     Ok((vault_id, vk))
 }
@@ -3669,6 +3671,98 @@ mod sync17_tests {
             Ok(())
         })
         .expect("with_app");
+    }
+
+    /// K2: a REAL pre-K2 snapshot export (written by the old code at main
+    /// 392ed63; fixture tests/fixtures/pre-k2-snapshot.json) imports, and
+    /// its key rows - which carry no key id - land under the legacy
+    /// sentinel, ready to be re-keyed at first unlock.
+    #[test]
+    fn pre_k2_snapshot_imports_under_the_legacy_sentinel() {
+        let old_snap = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pre-k2-snapshot.json"
+        ))
+        .expect("read pre-K2 fixture");
+        let value: serde_json::Value = serde_json::from_str(&old_snap).expect("parse");
+        let entries = value["vault_keys"].as_array().expect("vault_keys");
+        assert!(!entries.is_empty(), "fixture has key rows");
+        for entry in entries {
+            assert_eq!(
+                entry.as_array().expect("row").len(),
+                2,
+                "old two-string shape"
+            );
+        }
+
+        import_store_inner(&old_snap).expect("import old snapshot");
+        assert!(has_account_inner());
+        with_app(|app| {
+            let cfg = get_config(app)?.ok_or(WasmError::NoAccount)?;
+            let vid: [u8; 16] = hex_decode(&cfg.vault_id)?
+                .try_into()
+                .map_err(|_| WasmError::Internal)?;
+            let rows = app.store.list_vault_keys(&vid).map_err(WasmError::from)?;
+            assert_eq!(rows.len(), 1, "one key row imported");
+            assert_eq!(
+                rows[0].0,
+                studge_core::storage::LEGACY_VAULT_KEY_ID,
+                "old rows import under the legacy sentinel"
+            );
+            Ok(())
+        })
+        .expect("sentinel rows");
+    }
+
+    /// K2: an old-SHAPED snapshot (vault_keys rows without a key id, exactly
+    /// what the pre-K2 exporter wrote for the same store state) unlocks: the
+    /// sentinel rows are re-keyed at first unlock and the items are readable.
+    #[test]
+    fn old_shaped_snapshot_unlocks_and_rekeys() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
+        let snap = export_store_inner().expect("export");
+
+        // Rewrite the vault_keys entries to the pre-K2 two-string shape
+        // (byte-identical to an old export of the same store state).
+        let mut value: serde_json::Value = serde_json::from_str(&snap).expect("parse");
+        let entries = value["vault_keys"].as_array_mut().expect("vault_keys");
+        assert!(!entries.is_empty());
+        for entry in entries.iter_mut() {
+            let row = entry.as_array_mut().expect("row");
+            assert_eq!(row.len(), 3, "new shape carries the key id");
+            row.remove(1);
+        }
+        let old_shaped = serde_json::to_string(&value).expect("old-shaped snapshot");
+
+        lock_inner().expect("lock");
+        import_store_inner(&old_shaped).expect("import");
+        let status = unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
+        assert!(status.unlocked);
+        set_device_seed_inner(&init.device_seed).expect("seed2");
+        assert_eq!(
+            list_items_inner().expect("list").len(),
+            1,
+            "items readable after re-key"
+        );
+
+        with_app(|app| {
+            let session = app.session.as_ref().ok_or(WasmError::Locked)?;
+            let rows = app
+                .store
+                .list_vault_keys(&session.vault_id)
+                .map_err(WasmError::from)?;
+            assert_eq!(rows.len(), 1);
+            assert_ne!(
+                rows[0].0,
+                studge_core::storage::LEGACY_VAULT_KEY_ID,
+                "re-keyed at first unlock"
+            );
+            Ok(())
+        })
+        .expect("re-keyed rows");
     }
 }
 

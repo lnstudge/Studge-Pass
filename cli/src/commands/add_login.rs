@@ -112,7 +112,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
     let payload = item
         .to_payload_bytes()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let envelope = Op::seal_payload(&vk, &vault_id, &item_id_copy, OpKind::Create, &payload)
+    let envelope = Op::seal_payload(vk, &vault_id, &item_id_copy, OpKind::Create, &payload)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let op_id: [u8; 16] = random::array().map_err(|e| anyhow::anyhow!("{e}"))?;
     let stored = Op::new(
@@ -125,7 +125,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
         OpKind::Create,
         Some(item_id_copy),
         envelope,
-        studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
+        studge_core::crypto::keys::vault_key_id(vk, &vault_id),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?
     .sign(&device_key)
