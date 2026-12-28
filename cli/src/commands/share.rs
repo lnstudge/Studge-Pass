@@ -9,7 +9,7 @@ use studge_core::kt::KtEntry;
 use studge_core::oplog::Dag;
 use studge_core::share::capability::{Capability, Role, SignedCapability};
 use studge_core::share::invite::{verify_acceptance, Acceptance, Invite, InviteCode};
-use studge_core::share::ops::{apply_membership_op, build_membership_op, build_rotation_op};
+use studge_core::share::ops::{apply_membership_op, build_membership_op, build_removal_ops};
 use studge_core::share::rotate::{vk_share_aad, VkShareWrap};
 use studge_core::share::safety::{safety_code, IdentityPair};
 use studge_core::share::state::MembershipView;
@@ -166,7 +166,12 @@ fn load_vault_view(
     app: &App,
     ctx: &ShareContext,
     vault_id: [u8; 16],
-) -> Result<(MembershipView, Dag, studge_core::oplog::VaultKeyRing)> {
+) -> Result<(
+    MembershipView,
+    Dag,
+    studge_core::oplog::VaultKeyRing,
+    studge_core::oplog::devices::DeviceRegistry,
+)> {
     let mut store = app.open_store()?;
     let bundle = store
         .get_bundle(&ctx.account_id)
@@ -211,7 +216,7 @@ fn load_vault_view(
             }
         }
     }
-    Ok((view, dag, ring))
+    Ok((view, dag, ring, devices))
 }
 
 pub fn invite(vault: String, role: String) -> Result<()> {
@@ -302,7 +307,7 @@ pub fn list(vault: String) -> Result<()> {
     let cfg = Config::load(&app.home.join("config.json"))?;
     let ctx = load_context(&app, &cfg)?;
     let vault_id = hex_id16(&vault)?;
-    let (view, _dag, _ring) = load_vault_view(&app, &ctx, vault_id)?;
+    let (view, _dag, _ring, _devices) = load_vault_view(&app, &ctx, vault_id)?;
     println!(
         "vault {} key_epoch {}",
         hex_encode(&vault_id),
@@ -329,7 +334,7 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
     if role == Role::Owner {
         return Err(anyhow::anyhow!("only one owner"));
     }
-    let (view, dag, ring) = load_vault_view(&app, &ctx, vault_id)?;
+    let (view, dag, ring, _devices) = load_vault_view(&app, &ctx, vault_id)?;
     let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let now = Timestamp::now().map_err(|e| anyhow::anyhow!("{e}"))?;
     let new_epoch = view.key_epoch() + 1;
@@ -417,7 +422,7 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
     let ctx = load_context(&app, &cfg)?;
     let vault_id = hex_id16(&vault)?;
     let member_id = hex_id16(&member)?;
-    let (mut view, dag, ring) = load_vault_view(&app, &ctx, vault_id)?;
+    let (mut view, dag, ring, devices) = load_vault_view(&app, &ctx, vault_id)?;
     let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     if view.member(&member_id).is_none() {
         return Err(anyhow::anyhow!("not a member"));
@@ -450,39 +455,66 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         wrap_list.push(wrap);
     }
-    let heads = dag.heads();
-    let lamport = dag.lamport_max() + 1;
-    let op_id: [u8; 16] =
-        studge_core::crypto::random::array().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let op = build_rotation_op(
+    // K3: capabilities for the remaining members at the new epoch.
+    let caps: Vec<studge_core::share::capability::SignedCapability> = view
+        .members()
+        .iter()
+        .filter(|(account, _)| **account != member_id)
+        .map(|(account, entry)| {
+            let c = studge_core::share::capability::Capability {
+                vault_id,
+                member_account_id: *account,
+                member_key_fingerprint: entry.key_fingerprint,
+                role: entry.role,
+                key_epoch: new_epoch,
+                issued_at: now.clone(),
+            };
+            let signature = c.sign(&ctx.identity).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(studge_core::share::capability::SignedCapability {
+                capability: c,
+                signature,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // K3: build the pair in the approved order (rotation op parented on the
+    // membership op, lamport + 1), verify both against the DAG, then persist
+    // ops + accepted marks + head + new key in ONE transaction.
+    let (mop, rop, head) = build_removal_ops(
+        &dag,
+        &devices,
         vault_id,
-        op_id,
-        heads,
-        lamport,
         ctx.device_id,
         &now,
         vk,
+        caps,
         new_epoch,
         wrap_list,
         &ctx.device_key,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut store = app.open_store()?;
-    store.put_op(&op).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let _ = apply_membership_op; // view epoch advanced by rotation below
-    view.set_key_epoch(new_epoch);
     // Persist the new VK for the owner under the new epoch (vk-owner AAD).
     let env = studge_core::crypto::keys::wrap_vault_key(&ctx.account_key, &vault_id, &new_vk)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let key_id = studge_core::crypto::keys::vault_key_id(&new_vk, &vault_id);
     store
-        .put_vault_key(
+        .commit_removal(
             &vault_id,
-            &studge_core::crypto::keys::vault_key_id(&new_vk, &vault_id),
-            &env,
+            &[mop.clone(), rop.clone()],
+            &head,
+            (&key_id, &env),
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Apply the membership op so the printed view drops the member.
+    apply_membership_op(&mut view, &mop, vk, &ctx.identity.public_bytes())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let _ = vk_share_aad;
-    println!("key_rotation op {} appended (epoch {}); removed member cannot read new ops (R-0105 wording: they keep what they already had)", hex_encode(op.op().op_id()), new_epoch);
+    println!(
+        "membership op {} + key_rotation op {} appended (epoch {}); removed member cannot read new ops (R-0105 wording: they keep what they already had)",
+        hex_encode(mop.op().op_id()),
+        hex_encode(rop.op().op_id()),
+        new_epoch
+    );
     Ok(())
 }
 

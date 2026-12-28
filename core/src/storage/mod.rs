@@ -165,6 +165,24 @@ pub trait LocalStore {
         head: Option<&VaultHead>,
         record: Option<&SyncStateRecord>,
     ) -> CoreResult<()>;
+
+    /// K3: persists a member removal in ONE transaction — the membership
+    /// op and the rotation op, their accepted-op marks, the new local head
+    /// and the new vault key row. A failure at any write leaves the old
+    /// state complete (fault-injection tested).
+    ///
+    /// `ops` is `[membership op, rotation op]`; the rotation op must name
+    /// the membership op as its only parent (the caller verifies this
+    /// before calling). `new_key` is `(key_id, envelope)` of the new
+    /// vault key. The member view itself is derived from the membership
+    /// op, so writing the ops in this transaction writes the view too.
+    fn commit_removal(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: &VaultHead,
+        new_key: (&[u8; 16], &Envelope),
+    ) -> CoreResult<()>;
 }
 
 /// Rejects a store written by a newer build (no downgrade path).

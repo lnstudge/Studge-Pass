@@ -8,6 +8,9 @@
 use crate::crypto::keys::VaultKey;
 use crate::crypto::signing::{SigningKeyPair, Timestamp};
 use crate::error::{CoreError, CoreResult};
+use crate::oplog::dag::Dag;
+use crate::oplog::devices::DeviceRegistry;
+use crate::oplog::head::VaultHead;
 use crate::oplog::op::{Op, OpHash, OpId, OpKind, StoredOp};
 use crate::share::capability::SignedCapability;
 use crate::share::rotate::{MembershipPayload, RotationPayload, VkShareWrap};
@@ -152,6 +155,75 @@ pub fn apply_rotation_op(
     Ok(payload)
 }
 
+/// K3 (SPEC §9.5): builds the removal op pair in the approved order — the
+/// membership op that removes the member (parents: the current heads,
+/// lamport: max + 1), then the rotation op whose ONLY parent is the
+/// membership op (lamport: membership lamport + 1). Both ops are verified
+/// against the DAG first (signatures, parenting, lamport — added to a
+/// clone, so nothing is written on failure); the caller persists the pair
+/// with `LocalStore::commit_removal` in one transaction.
+///
+/// Returns `(membership op, rotation op, new local head)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_removal_ops(
+    dag: &Dag,
+    devices: &DeviceRegistry,
+    vault_id: [u8; 16],
+    device_id: [u8; 16],
+    now: &Timestamp,
+    vk: &VaultKey,
+    capabilities: Vec<SignedCapability>,
+    new_epoch: u64,
+    wraps: Vec<VkShareWrap>,
+    device: &SigningKeyPair,
+) -> CoreResult<(StoredOp, StoredOp, VaultHead)> {
+    let heads = dag.heads();
+    let lamport = dag.lamport_max() + 1;
+    let op_id: OpId = crate::crypto::random::array()?;
+    let mop = build_membership_op(
+        vault_id,
+        op_id,
+        heads,
+        lamport,
+        device_id,
+        now,
+        vk,
+        capabilities,
+        new_epoch,
+        device,
+    )?;
+    let mop_hash = mop.hash()?;
+    let op_id2: OpId = crate::crypto::random::array()?;
+    // K3: the rotation op's only parent is the membership op, lamport + 1.
+    let rop = build_rotation_op(
+        vault_id,
+        op_id2,
+        vec![mop_hash],
+        lamport + 1,
+        device_id,
+        now,
+        vk,
+        new_epoch,
+        wraps,
+        device,
+    )?;
+    // Verify both ops first: add them to a clone of the DAG. Signatures,
+    // parenting and lamport must all check out before anything is written.
+    let mut check = dag.clone();
+    check.add(mop.clone(), devices)?;
+    check.add(rop.clone(), devices)?;
+    let head = VaultHead::create(
+        device,
+        vault_id,
+        device_id,
+        check.heads(),
+        check.len() as u64,
+        check.lamport_max(),
+        now.clone(),
+    )?;
+    Ok((mop, rop, head))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +363,105 @@ mod tests {
             &payload.wraps[0].sealed
         )
         .is_err());
+    }
+    /// K3: the removal pair has the approved order — the rotation op's only
+    /// parent is the membership op (lamport + 1) — and both ops verify
+    /// against the DAG before anything is written.
+    #[test]
+    fn removal_pair_has_the_approved_order_and_verifies() {
+        let device = SigningKeyPair::from_seed([0x55; 32]);
+        let device_id = [0x08; 16];
+        let account = [0x01; 16];
+        let owner = owner();
+        let vk = VaultKey::from_bytes([0x42; 32]);
+        let new_vk = VaultKey::from_bytes([0x43; 32]);
+
+        // A registry certifying the device (identity = the owner key).
+        let mut registry =
+            crate::oplog::devices::DeviceRegistry::new(account, owner.public_bytes());
+        let cert = crate::crypto::signing::DeviceCertificate::create(
+            &owner,
+            account,
+            device_id,
+            device.public_bytes(),
+            now(),
+        )
+        .expect("cert");
+        registry.certify(&cert, &now()).expect("certify");
+
+        // A genesis op in the DAG.
+        let mut dag = crate::oplog::dag::Dag::new(VAULT);
+        let item_id = [0x33; 16];
+        let sealed =
+            Op::seal_payload(&vk, &VAULT, &item_id, OpKind::Create, b"genesis").expect("seal");
+        let genesis = Op::new(
+            VAULT,
+            [0x01; 16],
+            vec![],
+            1,
+            device_id,
+            now(),
+            OpKind::Create,
+            Some(item_id),
+            sealed,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
+        )
+        .expect("op")
+        .sign(&device)
+        .expect("sign");
+        dag.add(genesis, &registry).expect("add genesis");
+
+        let caps = vec![cap(account, Role::Owner, 2, &owner)];
+        let recipient = XwingRecipient::from_seed([0x36; 32]);
+        let wraps = vec![VkShareWrap::wrap(
+            &VAULT,
+            [0x02; 16],
+            crate::kt::KtEntry::key_fingerprint(&owner.public_bytes()),
+            &recipient.public_bytes().expect("pub"),
+            2,
+            &new_vk,
+        )
+        .expect("wrap")];
+
+        let (mop, rop, head) = build_removal_ops(
+            &dag,
+            &registry,
+            VAULT,
+            device_id,
+            &now(),
+            &vk,
+            caps,
+            2,
+            wraps,
+            &device,
+        )
+        .expect("build removal ops");
+
+        // Approved order: the rotation op's only parent is the membership
+        // op, with lamport + 1; the membership op extends the current heads.
+        let mop_hash = mop.hash().expect("hash");
+        assert_eq!(
+            rop.op().parents(),
+            &[mop_hash],
+            "rotation parented on membership"
+        );
+        assert_eq!(
+            rop.op().lamport(),
+            mop.op().lamport() + 1,
+            "rotation lamport + 1"
+        );
+        assert_eq!(mop.op().lamport(), 2, "membership extends the genesis");
+
+        // Both verify against the DAG (signatures, parenting, lamport).
+        let mut check = dag.clone();
+        check.add(mop.clone(), &registry).expect("mop verifies");
+        check.add(rop.clone(), &registry).expect("rop verifies");
+        assert_eq!(check.len(), 3, "genesis + both removal ops");
+
+        // The new head names the rotation op as the tip.
+        let rop_hash = rop.hash().expect("hash");
+        assert_eq!(head.heads(), &[rop_hash], "head tip is the rotation op");
+        assert_eq!(head.op_count(), 3);
+        assert_eq!(head.lamport_max(), 3);
     }
 }

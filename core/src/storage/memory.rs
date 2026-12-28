@@ -245,6 +245,28 @@ impl LocalStore for MemoryStore {
         *self = next;
         Ok(())
     }
+
+    fn commit_removal(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: &VaultHead,
+        new_key: (&[u8; 16], &Envelope),
+    ) -> CoreResult<()> {
+        // Apply to a clone and swap only on success, so a failure leaves
+        // the old state complete (the SQLite store gets the same guarantee
+        // from its transaction).
+        let mut next = self.clone();
+        for op in ops {
+            let hash = op.hash()?;
+            next.ops.insert((*vault_id, hash), op.clone());
+            next.accepted.insert((*vault_id, hash));
+        }
+        next.heads.insert(*vault_id, head.clone());
+        next.put_vault_key(vault_id, new_key.0, new_key.1)?;
+        *self = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

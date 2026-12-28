@@ -1290,7 +1290,7 @@ use studge_core::kt::KtEntry;
 use studge_core::oplog::op::StoredOp;
 use studge_core::share::capability::{Capability, Role, SignedCapability};
 use studge_core::share::invite::{verify_acceptance, Acceptance, Invite, InviteCode};
-use studge_core::share::ops::{apply_membership_op, build_membership_op, build_rotation_op};
+use studge_core::share::ops::{apply_membership_op, build_membership_op, build_removal_ops};
 use studge_core::share::rotate::VkShareWrap;
 use studge_core::share::safety::{safety_code, IdentityPair};
 use studge_core::share::state::MembershipView;
@@ -1698,46 +1698,46 @@ fn share_remove_member_impl(
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
-        let (heads, lamport) = dag_heads_and_lamport(store, session, ctx)?;
-        let op_id: [u8; 16] =
-            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
-        let mop = build_membership_op(
+        // K3: load the DAG + device registry, build the removal pair in the
+        // approved order (the rotation op's only parent is the membership
+        // op, lamport + 1), verify both against the DAG, then persist ops +
+        // accepted marks + head + new key in ONE transaction.
+        let ak = AccountKey::from_bytes(session.account_key_bytes());
+        let bundle = store
+            .get_bundle(&ctx.account_id)
+            .map_err(|_| ApiError::Internal)?
+            .ok_or(ApiError::NoAccount)?;
+        let devices = studge_core::account::device_registry_from_bundle(&ak, &bundle)
+            .map_err(|_| ApiError::Internal)?;
+        let (dag, rejected, _newly) = load_dag(store, session.vault_id, &devices)?;
+        if !rejected.is_empty() {
+            // Writing new ops on a vault whose history cannot be fully
+            // verified would fork it silently — fail loudly (S2-C.2).
+            return Err(ApiError::OpRejected);
+        }
+        let (mop, rop, head) = build_removal_ops(
+            &dag,
+            &devices,
             session.vault_id,
-            op_id,
-            heads.clone(),
-            lamport + 1,
             session.device_id,
             &now,
             &session.vk,
             caps,
             new_epoch,
-            &session.device_key(),
-        )?;
-        store.put_op(&mop).map_err(|_| ApiError::Internal)?;
-        let op_id2: [u8; 16] =
-            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
-        let rop = build_rotation_op(
-            session.vault_id,
-            op_id2,
-            heads,
-            lamport + 2,
-            session.device_id,
-            &now,
-            &session.vk,
-            new_epoch,
             wrap_list,
             &session.device_key(),
-        )?;
-        store.put_op(&rop).map_err(|_| ApiError::Internal)?;
+        )
+        .map_err(|_| ApiError::Internal)?;
         // Persist the new VK for the owner (the removed member has no wrap).
-        let ak = AccountKey::from_bytes(session.account_key_bytes());
         let env =
             wrap_vault_key(&ak, &session.vault_id, &new_vk).map_err(|_| ApiError::Internal)?;
+        let key_id = studge_core::crypto::keys::vault_key_id(&new_vk, &session.vault_id);
         store
-            .put_vault_key(
+            .commit_removal(
                 &session.vault_id,
-                &studge_core::crypto::keys::vault_key_id(&new_vk, &session.vault_id),
-                &env,
+                &[mop.clone(), rop.clone()],
+                &head,
+                (&key_id, &env),
             )
             .map_err(|_| ApiError::Internal)?;
         // Apply the membership op so the returned overview drops the member.
