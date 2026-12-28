@@ -5,6 +5,7 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { assertNoForeignElements, blockForeignInjections } from "./foreign-injections";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-07");
@@ -21,11 +22,16 @@ const stories = [
   "flows-phase-7--popup-editor",
 ];
 
+test.beforeEach(async ({ page }) => {
+  await blockForeignInjections(page);
+});
+
 async function openStory(page: Page, id: string, theme: "light" | "dark") {
   await page.goto(`/iframe.html?id=${id}&globals=theme:${theme}&viewMode=story`);
   await page.waitForSelector("#storybook-root > *");
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(150);
+  await assertNoForeignElements(page);
 }
 
 for (const id of stories) {

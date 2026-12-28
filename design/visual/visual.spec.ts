@@ -6,6 +6,11 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import {
+  assertNoForeignElements,
+  blockForeignInjections,
+  findForeignElements,
+} from "./foreign-injections";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-06b");
@@ -46,13 +51,49 @@ const popupStories = [
 
 const all = [...componentStories, ...pageStories, ...popupStories];
 
-async function openStory(page: Page, id: string, theme: "light" | "dark") {
+// E7: keep third-party injections (proven: AdGuard Assistant on the dev PC)
+// out of the test browser, and fail if any foreign element reaches the page.
+test.beforeEach(async ({ page }) => {
+  await blockForeignInjections(page);
+});
+
+async function gotoStory(page: Page, id: string, theme: "light" | "dark") {
   await page.goto(`/iframe.html?id=${id}&globals=theme:${theme}&viewMode=story`);
   await page.waitForSelector("#storybook-root > *");
   // Let fonts settle.
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(150);
 }
+
+async function openStory(page: Page, id: string, theme: "light" | "dark") {
+  await gotoStory(page, id, theme);
+  await assertNoForeignElements(page);
+}
+
+// E7 self-test: the check must actually fire on every vector seen in the
+// wild — a fixed badge in <body>, a div appended to <html> itself (the
+// AdGuard Assistant vector), and a cross-origin <script src> in <head>.
+test("foreign-element check catches injected overlays and scripts", async ({ page }) => {
+  await gotoStory(page, "components--buttons", "light");
+  await page.evaluate(() => {
+    const badge = document.createElement("div");
+    badge.id = "foreign-selftest-badge";
+    badge.style.cssText =
+      "position:fixed;right:8px;bottom:8px;width:40px;height:40px;border-radius:50%;background:#22c55e;z-index:2147483647";
+    document.body.appendChild(badge);
+    const htmlLevel = document.createElement("div");
+    htmlLevel.id = "foreign-selftest-html-level";
+    document.documentElement.appendChild(htmlLevel);
+    const script = document.createElement("script");
+    script.id = "foreign-selftest-script";
+    script.src = "http://injections.example.invalid/x.js";
+    document.head.appendChild(script);
+  });
+  const joined = (await findForeignElements(page)).join("; ");
+  expect(joined).toContain("foreign-selftest-badge");
+  expect(joined).toContain("foreign-selftest-html-level");
+  expect(joined).toContain("foreign-selftest-script");
+});
 
 for (const id of all) {
   const isPopup = id.includes("popup");
