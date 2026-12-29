@@ -1509,6 +1509,28 @@ with the approved SPEC; the founder approves them by merging PR #47.
   key); trying each known key until one opens (rejected: ambiguous errors that
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
+
+## D-0609 — Fields have no visible border at rest (design system refresh)
+
+- **Decision:** text fields keep a 1px **transparent** border at rest (so
+  nothing moves when the border appears) and show no visible border line;
+  the field is distinguished by its fill. On a card or sheet the field fills
+  with the page background so it stays visible. On focus the border uses
+  `--color-accent-text` (#465d0f light / #d0fa68 dark); the error border uses
+  `--color-critical`. A real border is restored under `forced-colors: active`
+  and `prefers-contrast: more`, and every field has a visible label above it.
+- **Measured fill contrast (recorded honestly):** the field fill against the
+  page background measures about **1.09:1 in light** and **1.13:1 in dark** —
+  far below WCAG 1.4.11's 3:1 non-text contrast. The field boundary is
+  therefore not perceivable by contrast alone at rest; perception relies on
+  the fill shape, the visible label and the focus border. **This choice can
+  be revisited** (for example by checking the Figma file for a stroke or
+  darkening the fill) without breaking anything built on it.
+- **Why:** the founder confirmed on 2026-12-30 that the borderless-at-rest
+  look matches the approved design, with the focus border and the
+  forced-colors / prefers-contrast borders kept.
+- **Status:** Approved by founder (2026-12-30); revisit allowed.
+
 ## D-1318 — Token corrections after founder review of D-1317 merges
 
 - **Decision:** (1) `font.size.secret` = 36px is added back. D-1317 merged
