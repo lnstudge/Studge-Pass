@@ -509,8 +509,25 @@ jobs:
           adb shell setprop log.tag.AutofillSession VERBOSE || true
           # D1: framework autofill log level verbose for the test run.
           adb shell cmd autofill set log_level verbose || true
+          # D4 (2026-12-30): stop DeviceConfig settings pushes from landing
+          # mid-test. TEST ENVIRONMENT ONLY — the app is unchanged. Verified
+          # on the API 34 image: set exits 0, readback is exactly
+          # "persistent". Stop with a clear error if it was not accepted.
+          adb shell device_config set_sync_disabled_for_tests persistent
+          sync_disabled=$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')
+          echo "sync_disabled_for_tests readback: $sync_disabled"
+          if [ "$sync_disabled" != "persistent" ]; then
+            echo "::error::device_config set_sync_disabled_for_tests persistent was not accepted (readback: '$sync_disabled')"
+            exit 1
+          fi
           ./gradlew --no-daemon connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
+      # D4: re-enable settings sync after the tests, also after a failure.
+      - name: Re-enable settings sync (D4, always)
+        if: always()
+        run: |
+          adb shell device_config set_sync_disabled_for_tests none || true
+          echo "sync_disabled_for_tests after: $(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')"
       - name: Record environment (after class)
         if: always()
         run: |
