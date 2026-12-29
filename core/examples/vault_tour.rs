@@ -334,6 +334,7 @@ fn make_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(vk, &vault_id),
     )?
     .sign(signer)?)
 }

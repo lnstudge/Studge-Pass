@@ -12,7 +12,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::oplog::head::VaultHead;
 use crate::oplog::op::{OpHash, StoredOp};
 use crate::storage::{
-    check_schema, LocalStore, META_SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION,
+    check_schema, LocalStore, LEGACY_VAULT_KEY_ID, META_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use crate::sync::SyncStateRecord;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -40,8 +40,10 @@ CREATE TABLE IF NOT EXISTS bundles (
     body       BLOB NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS vault_keys (
-    vault_id BLOB PRIMARY KEY,
-    envelope BLOB NOT NULL
+    vault_id BLOB NOT NULL,
+    key_id   BLOB NOT NULL,
+    envelope BLOB NOT NULL,
+    PRIMARY KEY (vault_id, key_id)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS sync_state (
     vault_id BLOB PRIMARY KEY,
@@ -78,7 +80,7 @@ impl SqliteStore {
         Self::initialise(connection)
     }
 
-    fn initialise(connection: Connection) -> CoreResult<Self> {
+    fn initialise(mut connection: Connection) -> CoreResult<Self> {
         connection
             .execute_batch("PRAGMA secure_delete = ON;")
             .map_err(|_| CoreError::StorageFailure)?;
@@ -126,17 +128,51 @@ impl SqliteStore {
                 store.put_meta_raw(SCHEMA_VERSION.to_be_bytes().to_vec())?;
                 return Ok(store);
             }
-            // S2-C.1 migration: a v1 database gains the sync_state and
-            // accepted_ops tables and is stamped v2. All v1 data is kept.
-            Some(PREVIOUS_SCHEMA_VERSION) => {
-                connection
+            // K2: a v1 or v2 database migrates to v3 in ONE transaction.
+            // The old vault_keys rows carry no key id (computing one needs
+            // the unwrapped key, which the store does not have at open
+            // time), so they move under the legacy sentinel and are
+            // re-keyed at first unlock. A failure rolls back everything.
+            Some(1) | Some(2) => {
+                let transaction = connection
+                    .transaction()
+                    .map_err(|_| CoreError::StorageFailure)?;
+                let has_vault_keys: bool = transaction
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_keys'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|_| CoreError::StorageFailure)?
+                    > 0;
+                if has_vault_keys {
+                    transaction
+                        .execute_batch("ALTER TABLE vault_keys RENAME TO vault_keys_pre_v3;")
+                        .map_err(|_| CoreError::StorageFailure)?;
+                }
+                transaction
                     .execute_batch(SCHEMA)
                     .map_err(|_| CoreError::StorageFailure)?;
-                connection
+                if has_vault_keys {
+                    transaction
+                        .execute(
+                            "INSERT INTO vault_keys (vault_id, key_id, envelope) \
+                             SELECT vault_id, ?1, envelope FROM vault_keys_pre_v3",
+                            params![LEGACY_VAULT_KEY_ID.to_vec()],
+                        )
+                        .map_err(|_| CoreError::StorageFailure)?;
+                    transaction
+                        .execute_batch("DROP TABLE vault_keys_pre_v3;")
+                        .map_err(|_| CoreError::StorageFailure)?;
+                }
+                transaction
                     .execute(
                         "UPDATE meta SET value = ?1 WHERE key = ?2",
                         params![SCHEMA_VERSION.to_be_bytes().to_vec(), META_SCHEMA_VERSION],
                     )
+                    .map_err(|_| CoreError::StorageFailure)?;
+                transaction
+                    .commit()
                     .map_err(|_| CoreError::StorageFailure)?;
             }
             // The current version: SCHEMA is all IF NOT EXISTS, a no-op.
@@ -347,22 +383,47 @@ impl LocalStore for SqliteStore {
         Ok(ids)
     }
 
-    fn put_vault_key(&mut self, vault_id: &[u8; 16], envelope: &Envelope) -> CoreResult<()> {
-        self.connection
-            .execute(
-                "INSERT OR REPLACE INTO vault_keys (vault_id, envelope) VALUES (?1, ?2)",
-                params![vault_id.to_vec(), envelope.to_cbor()?],
+    fn put_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        let body = envelope.to_cbor()?;
+        let existing: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT envelope FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), key_id.to_vec()],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|_| CoreError::StorageFailure)?;
-        Ok(())
+        match existing {
+            Some(bytes) if bytes == body => Ok(()),
+            Some(_) => Err(CoreError::VaultKeyMismatch),
+            None => {
+                self.connection
+                    .execute(
+                        "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
+                        params![vault_id.to_vec(), key_id.to_vec(), body],
+                    )
+                    .map_err(|_| CoreError::StorageFailure)?;
+                Ok(())
+            }
+        }
     }
 
-    fn get_vault_key(&self, vault_id: &[u8; 16]) -> CoreResult<Option<Envelope>> {
+    fn get_vault_key(
+        &self,
+        vault_id: &[u8; 16],
+        key_id: &[u8; 16],
+    ) -> CoreResult<Option<Envelope>> {
         let body: Option<Vec<u8>> = self
             .connection
             .query_row(
-                "SELECT envelope FROM vault_keys WHERE vault_id = ?1",
-                params![vault_id.to_vec()],
+                "SELECT envelope FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), key_id.to_vec()],
                 |row| row.get(0),
             )
             .optional()
@@ -371,6 +432,58 @@ impl LocalStore for SqliteStore {
             Some(bytes) => Ok(Some(Envelope::from_cbor(&bytes)?)),
             None => Ok(None),
         }
+    }
+
+    fn list_vault_keys(&self, vault_id: &[u8; 16]) -> CoreResult<Vec<([u8; 16], Envelope)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT key_id, envelope FROM vault_keys WHERE vault_id = ?1 ORDER BY key_id")
+            .map_err(|_| CoreError::StorageFailure)?;
+        let rows = statement
+            .query_map(params![vault_id.to_vec()], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|_| CoreError::StorageFailure)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kid, body) = row.map_err(|_| CoreError::StorageFailure)?;
+            if kid.len() != 16 {
+                return Err(CoreError::StorageFailure);
+            }
+            let mut key_id = [0u8; 16];
+            key_id.copy_from_slice(&kid);
+            out.push((key_id, Envelope::from_cbor(&body)?));
+        }
+        Ok(out)
+    }
+
+    fn rekey_vault_key(
+        &mut self,
+        vault_id: &[u8; 16],
+        from_key_id: &[u8; 16],
+        to_key_id: &[u8; 16],
+        envelope: &Envelope,
+    ) -> CoreResult<()> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .execute(
+                "DELETE FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
+                params![vault_id.to_vec(), from_key_id.to_vec()],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .execute(
+                "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
+                params![vault_id.to_vec(), to_key_id.to_vec(), envelope.to_cbor()?],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
     }
 
     fn put_meta(&mut self, key: &str, value: &[u8]) -> CoreResult<()> {
@@ -625,6 +738,65 @@ impl LocalStore for SqliteStore {
             .map_err(|_| CoreError::StorageFailure)?;
         Ok(())
     }
+
+    fn commit_removal(
+        &mut self,
+        vault_id: &[u8; 16],
+        ops: &[StoredOp],
+        head: &VaultHead,
+        new_key: (&[u8; 16], &Envelope),
+    ) -> CoreResult<()> {
+        // K3: one transaction — ops + accepted marks + head + new key.
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|_| CoreError::StorageFailure)?;
+        for op in ops {
+            let hash = op.hash()?;
+            let body = op.to_cbor()?;
+            #[cfg(test)]
+            fault_write_point()?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        vault_id.to_vec(),
+                        hash.to_vec(),
+                        op.op().lamport() as i64,
+                        body
+                    ],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+            #[cfg(test)]
+            fault_write_point()?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
+                    params![vault_id.to_vec(), hash.to_vec()],
+                )
+                .map_err(|_| CoreError::StorageFailure)?;
+        }
+        #[cfg(test)]
+        fault_write_point()?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
+                params![vault_id.to_vec(), head.to_cbor()?],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        #[cfg(test)]
+        fault_write_point()?;
+        transaction
+            .execute(
+                "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
+                params![vault_id.to_vec(), new_key.0.to_vec(), new_key.1.to_cbor()?],
+            )
+            .map_err(|_| CoreError::StorageFailure)?;
+        transaction
+            .commit()
+            .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -686,6 +858,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             sealed,
+            crate::crypto::keys::vault_key_id(vk, &VAULT),
         )
         .expect("op")
         .sign(device)
@@ -973,6 +1146,7 @@ mod tests {
                 OpKind::Update,
                 Some(ITEM),
                 sealed,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
             )
             .expect("op")
             .sign(&device)
@@ -1161,5 +1335,191 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path_b);
+    }
+
+    /// K3: fault injection at every write of commit_removal (two ops +
+    /// their accepted marks + head + new key row = 6 writes). After each
+    /// induced failure the database is reopened and must be completely
+    /// old; with the hook disabled the same call must leave it completely
+    /// new. The hook is cfg(test)-only and does not exist in release.
+    #[test]
+    fn commit_removal_fault_injection_leaves_state_old_or_new() {
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let new_vk = VaultKey::from_bytes([9u8; 32]);
+        let ak = crate::crypto::keys::AccountKey::from_bytes([5u8; 32]);
+        let kid = crate::crypto::keys::vault_key_id(&vk, &VAULT);
+        let new_kid = crate::crypto::keys::vault_key_id(&new_vk, &VAULT);
+        let env_old = crate::crypto::keys::wrap_vault_key(&ak, &VAULT, &vk).expect("wrap old");
+        let env_new = crate::crypto::keys::wrap_vault_key(&ak, &VAULT, &new_vk).expect("wrap new");
+
+        let old_op = demo_op(&device, &vk);
+        let old_hash = old_op.hash().expect("hash");
+        let old_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![old_hash],
+            1,
+            1,
+            at("2026-11-05T10:05:00Z"),
+        )
+        .expect("head");
+        let old_head_hash = old_head.hash().expect("hash");
+
+        // Two chained ops standing in for the membership + rotation ops
+        // (the store does not parse payloads; the parenting rule itself is
+        // verified in the client tests).
+        let op_a = {
+            let mut item =
+                Item::new(ITEM, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
+            item.set_field("title", "Demo A", &at("2026-11-05T09:00:00Z"))
+                .expect("title");
+            let payload = item.to_payload_bytes().expect("payload");
+            let sealed =
+                Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, &payload).expect("seal");
+            Op::new(
+                VAULT,
+                [2u8; 16],
+                vec![old_hash],
+                2,
+                DEVICE,
+                at("2026-11-05T10:10:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                sealed,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        let hash_a = op_a.hash().expect("hash");
+        let op_b = {
+            let mut item =
+                Item::new(ITEM, VAULT, ItemKind::Login, at("2026-11-05T09:00:00Z")).expect("item");
+            item.set_field("title", "Demo B", &at("2026-11-05T09:00:00Z"))
+                .expect("title");
+            let payload = item.to_payload_bytes().expect("payload");
+            let sealed =
+                Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, &payload).expect("seal");
+            Op::new(
+                VAULT,
+                [3u8; 16],
+                vec![hash_a],
+                3,
+                DEVICE,
+                at("2026-11-05T10:11:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                sealed,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        let hash_b = op_b.hash().expect("hash");
+        let new_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![hash_b],
+            3,
+            3,
+            at("2026-11-05T10:12:00Z"),
+        )
+        .expect("head");
+        let new_head_hash = new_head.hash().expect("hash");
+
+        let path = temp_path("faultRemoval");
+        let establish_old = |path: &std::path::Path| {
+            let mut store = SqliteStore::open(path).expect("open");
+            store.put_op(&old_op).expect("put old op");
+            store.put_head(&old_head).expect("put old head");
+            store.mark_op_accepted(&VAULT, &old_hash).expect("mark old");
+            store
+                .put_vault_key(&VAULT, &kid, &env_old)
+                .expect("put old key");
+        };
+        let assert_old = |store: &SqliteStore| {
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 1, "old op only");
+            assert_eq!(
+                store
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                old_head_hash,
+                "old head kept"
+            );
+            assert_eq!(
+                store.list_accepted_ops(&VAULT).expect("accepted"),
+                vec![old_hash],
+                "old marks kept"
+            );
+            let rows = store.list_vault_keys(&VAULT).expect("keys");
+            assert_eq!(rows.len(), 1, "old key row only");
+            assert_eq!(rows[0].0, kid, "old key id kept");
+        };
+
+        establish_old(&path);
+        for fail_at in 1..=6usize {
+            let mut store = SqliteStore::open(&path).expect("open");
+            FAIL_WRITE_IN.with(|c| c.set(fail_at - 1));
+            let r = store.commit_removal(
+                &VAULT,
+                &[op_a.clone(), op_b.clone()],
+                &new_head,
+                (&new_kid, &env_new),
+            );
+            FAIL_WRITE_IN.with(|c| c.set(usize::MAX));
+            assert!(r.is_err(), "commit_removal write {fail_at} must fail");
+            drop(store);
+            let store = SqliteStore::open(&path).expect("reopen");
+            assert_old(&store);
+        }
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store
+                .commit_removal(
+                    &VAULT,
+                    &[op_a.clone(), op_b.clone()],
+                    &new_head,
+                    (&new_kid, &env_new),
+                )
+                .expect("commit with hook disabled");
+        }
+        {
+            let store = SqliteStore::open(&path).expect("reopen");
+            assert_eq!(
+                store.count_ops(&VAULT).expect("count"),
+                3,
+                "all ops present"
+            );
+            assert_eq!(
+                store
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                new_head_hash,
+                "new head published"
+            );
+            let mut accepted = store.list_accepted_ops(&VAULT).expect("accepted");
+            accepted.sort();
+            let mut expected = vec![old_hash, hash_a, hash_b];
+            expected.sort();
+            assert_eq!(accepted, expected, "all marks present");
+            let rows = store.list_vault_keys(&VAULT).expect("keys");
+            assert_eq!(rows.len(), 2, "old and new key rows kept");
+            assert!(
+                rows.iter().any(|(id, _)| *id == new_kid),
+                "new key row present"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
