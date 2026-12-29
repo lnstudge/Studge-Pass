@@ -1671,7 +1671,7 @@ keys only after the waiting period), `GET /v1/emergency/pending`.
 - The relay validates every signature against the account record / KT pins and
   never stores a pad, `S`, a confirmation code, or a request private key.
 
-### 10.12 Verified local backup before first sync (S3, D-0609–D-0614)
+### 10.12 Verified local backup before first sync (S3, D-0610–D-0615)
 
 The desktop keeps a one-time **verified local backup** of `studge.db`, made
 before the first sync and before any local vault is replaced (sync design §9,
@@ -1712,7 +1712,7 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
   (the file sits next to the vault with the same permissions — R-1211), a disk
   failure that takes both files (R-1212), malware running as the user (A6, out
   of scope by design, §3), and unsynced local edits made after the backup
-  (they remain only in the kept pre-restore file, D-0612). The recovery kit
+  (they remain only in the kept pre-restore file, D-0613). The recovery kit
   (§10.1) remains the off-device recovery path.
 
 ## 11. Crypto inventory and versioning

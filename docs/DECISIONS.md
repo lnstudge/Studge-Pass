@@ -1510,7 +1510,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
 
-## D-0609 — S3 verified local backup uses SQLite's own online backup API
+## D-0610 — S3 verified local backup uses SQLite's own online backup API
 
 - **Decision:** the desktop local backup (S3, work order 2026-12-30 part B) is
   a consistent snapshot of `studge.db` taken with SQLite's online backup API
@@ -1532,7 +1532,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   does).
 - **Status:** Proposed (S3 draft PR).
 
-## D-0610 — A backup counts only after read-only re-verification against the live vault
+## D-0611 — A backup counts only after read-only re-verification against the live vault
 
 - **Decision:** after the snapshot is renamed, the finished file is reopened
   READ-ONLY and must pass: SQLite `integrity_check`, the schema-version check,
@@ -1550,7 +1550,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   vault, which may have moved on) and so detect a cut-off or changed file.
 - **Status:** Proposed (S3 draft PR).
 
-## D-0611 — Restore works on a copy, keeps the present vault, and rolls back on any failure
+## D-0612 — Restore works on a copy, keeps the present vault, and rolls back on any failure
 
 - **Decision:** restore verifies the backup on a working COPY in the same
   folder (the original backup file is never opened for writing and never
@@ -1570,7 +1570,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   ever deleting user data.
 - **Status:** Proposed (S3 draft PR).
 
-## D-0612 — A restore keeps the newest known server head, separate from the local head
+## D-0613 — A restore keeps the newest known server head, separate from the local head
 
 - **Decision:** the sync-state `pinned_head` (S2-C.1) is the newest known
   SERVER head and stays strictly separate from the local head (heads table).
@@ -1591,7 +1591,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   the safest undoable choice and is listed for the founder.
 - **Status:** Proposed (S3 draft PR).
 
-## D-0613 — One guard function for the later sync code, re-verifying against the record
+## D-0614 — One guard function for the later sync code, re-verifying against the record
 
 - **Decision:** `require_verified_backup(state, operation)` is the one backend
   guard the later sync code must call before the first sync and before any
@@ -1606,7 +1606,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   still detecting a cut-off or changed backup file.
 - **Status:** Proposed (S3 draft PR).
 
-## D-0614 — The backup requires the existing recovery-kit-confirmed flag; no screens, no command wiring yet
+## D-0615 — The backup requires the existing recovery-kit-confirmed flag; no screens, no command wiring yet
 
 - **Decision:** `create_verified_backup` refuses unless the existing
   `recovery_kit_confirmed` config flag (set by `recovery_kit_confirm`) is true
