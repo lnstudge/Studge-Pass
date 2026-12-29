@@ -7,6 +7,7 @@ import {
   CopyButton,
   EmptyState,
   Field,
+  HeroCard,
   Input,
   MonogramAvatar,
   PasswordField,
@@ -215,19 +216,31 @@ function MainApp() {
                   {context.matches.host}
                 </span>
               </div>
-              {context.matches.items.map((m) => (
-                <VaultListRow
-                  key={m.id}
-                  title={m.title}
-                  subtitle={m.username}
-                  trailing={
-                    <Button size="sm" variant="primary" onClick={() => void fill(m)}>
-                      Fill
-                    </Button>
-                  }
-                  onClick={() => setSelected(m)}
-                />
-              ))}
+              {context.matches.items.map((m, i) =>
+                i === 0 ? (
+                  <HeroCard
+                    key={m.id}
+                    title={m.title}
+                    username={m.username}
+                    favourite={m.favourite}
+                    onOpen={() => setSelected(m)}
+                    onFill={() => void fill(m)}
+                  />
+                ) : (
+                  <VaultListRow
+                    key={m.id}
+                    title={m.title}
+                    subtitle={m.username}
+                    dots
+                    trailing={
+                      <Button size="sm" variant="primary" onClick={() => void fill(m)}>
+                        Fill
+                      </Button>
+                    }
+                    onClick={() => setSelected(m)}
+                  />
+                ),
+              )}
             </section>
           )}
 
@@ -291,7 +304,13 @@ function MainApp() {
                   <VaultListRow
                     title={m.title}
                     subtitle={m.username || m.urls[0] || m.kind}
-                    trailing={m.has_totp ? <Badge tone="accent">TOTP</Badge> : undefined}
+                    dots
+                    trailing={
+                      <>
+                        {m.favourite && <Badge tone="accent">Pinned</Badge>}
+                        {m.has_totp ? <Badge tone="accent">TOTP</Badge> : undefined}
+                      </>
+                    }
                     onClick={() => setSelected(m)}
                   />
                 </div>

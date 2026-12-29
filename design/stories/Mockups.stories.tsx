@@ -8,6 +8,7 @@ import {
   CopyButton,
   EmptyState,
   Field,
+  HeroCard,
   IconButton,
   Input,
   PasswordField,
@@ -242,12 +243,49 @@ export const EmptyVault: StoryObj = {
   ),
 };
 
+// E9: hero card + item rows. DEMO data only — the score rings here are sample
+// data for design comparison; the wired app screens omit scores because the
+// list data has no per-item score yet (listed in the PR).
+export const CardsRows: StoryObj = {
+  render: () => (
+    <Page>
+      <div className="sd-stack" style={{ maxWidth: 480, margin: "48px auto" }}>
+        <HeroCard
+          title="GitHub"
+          username="alex.chen@example.com"
+          favourite
+          score={98}
+          onOpen={() => {}}
+          onFill={() => {}}
+        />
+        <div role="list" aria-label="Vault" className="sd-list">
+          <div role="listitem">
+            <VaultListRow title="Demo Bank" subtitle="user@demo.example" dots score={92} onClick={() => {}} />
+          </div>
+          <div role="listitem">
+            <VaultListRow title="Cloud storage" subtitle="alex@demo.example" dots score={88} onClick={() => {}} />
+          </div>
+          <div role="listitem">
+            <VaultListRow
+              title="Flight bookings"
+              subtitle="user@mail.example"
+              dots
+              trailing={<Badge tone="accent">Pinned</Badge>}
+              onClick={() => {}}
+            />
+          </div>
+        </div>
+      </div>
+    </Page>
+  ),
+};
+
 // 360px extension-popup variants of every mockup.
-export const PopupOnboarding: StoryObj = { ...Onboarding, parameters: { viewportWidth: 360 } };
-export const PopupUnlock: StoryObj = { ...Unlock, parameters: { viewportWidth: 360 } };
+export const PopupOnboarding: StoryObj = { ...Onboarding, parameters: { viewportWidth: 360 } };export const PopupUnlock: StoryObj = { ...Unlock, parameters: { viewportWidth: 360 } };
 export const PopupVaultList: StoryObj = { ...VaultList, parameters: { viewportWidth: 360 } };
 export const PopupItemDetail: StoryObj = { ...ItemDetail, parameters: { viewportWidth: 360 } };
 export const PopupItemEditor: StoryObj = { ...ItemEditor, parameters: { viewportWidth: 360 } };
 export const PopupGenerator: StoryObj = { ...Generator, parameters: { viewportWidth: 360 } };
 export const PopupSecurityDashboard: StoryObj = { ...SecurityDashboard, parameters: { viewportWidth: 360 } };
 export const PopupEmptyVault: StoryObj = { ...EmptyVault, parameters: { viewportWidth: 360 } };
+export const PopupCardsRows: StoryObj = { ...CardsRows, parameters: { viewportWidth: 360 } };

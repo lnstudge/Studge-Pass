@@ -594,3 +594,79 @@
 
 /* Lucide outlines at the shared Studge weight. */
 .lucide { stroke-width: 1.8; }
+
+/* E9: hero card + item rows (figma extension App__vault / desktop VaultList).
+   The pattern is drawn with CSS gradients — no image, no network fetch. */
+.sd-hero-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-l);
+  background-color: var(--color-accent);
+  background-image: repeating-radial-gradient(
+    circle at 85% 60%,
+    transparent 0,
+    transparent 18px,
+    rgba(16, 17, 18, 0.06) 18px,
+    rgba(16, 17, 18, 0.06) 20px
+  );
+  color: var(--color-accent-fg);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 176px;
+}
+.sd-hero-card-head { display: flex; align-items: center; gap: var(--space-3); }
+.sd-hero-card-title { font-weight: var(--font-weight-bold); font-size: var(--font-size-lg); line-height: 1.2; }
+.sd-hero-card-sub { font-size: var(--font-size-sm); opacity: 0.75; }
+.sd-hero-card-body { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-3); margin-top: auto; }
+.sd-hero-card-actions { display: flex; align-items: center; gap: var(--space-2); }
+
+/* Hidden-password dots: decorative, the accessible name says "hidden". */
+.sd-password-dots {
+  letter-spacing: 0.35em;
+  font-size: var(--font-size-lg);
+  line-height: 1;
+  user-select: none;
+  white-space: nowrap;
+}
+.sd-vault-row .sd-password-dots { font-size: var(--font-size-md); letter-spacing: 0.25em; }
+
+/* Dark pill (figma "Fill" / "Pinned" badge on the hero card). */
+.sd-pill-dark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: 999px;
+  background: var(--color-accent-fg);
+  color: var(--color-accent);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  border: none;
+  cursor: pointer;
+}
+.sd-pill-dark:disabled { opacity: 0.5; cursor: default; }
+.sd-pill-static { cursor: default; }
+.sd-hero-card-head--button {
+  background: none;
+  border: none;
+  padding: var(--space-1);
+  margin: calc(-1 * var(--space-1));
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  width: calc(100% + 2 * var(--space-1));
+  border-radius: var(--radius-m);
+}
+.sd-hero-card-head--button:hover { background: rgba(16, 17, 18, 0.05); }
+.sd-hero-card-head--button:focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
+.sd-hero-card-head--button,
+.sd-hero-card-head--static {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: 1;
+  min-width: 0;
+}

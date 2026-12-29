@@ -36,6 +36,7 @@ const pageStories = [
   "mockups--generator",
   "mockups--security-dashboard",
   "mockups--empty-vault",
+  "mockups--cards-rows",
 ];
 
 const popupStories = [
@@ -47,6 +48,7 @@ const popupStories = [
   "mockups--popup-generator",
   "mockups--popup-security-dashboard",
   "mockups--popup-empty-vault",
+  "mockups--popup-cards-rows",
 ];
 
 const all = [...componentStories, ...pageStories, ...popupStories];

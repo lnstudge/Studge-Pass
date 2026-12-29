@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { cx } from "../lib/cx";
 import { MonogramAvatar } from "./MonogramAvatar";
+import { ScoreRing } from "./ScoreRing";
 
 export interface VaultListRowProps {
   title: string;
@@ -8,6 +9,10 @@ export interface VaultListRowProps {
   selected?: boolean;
   /** Lime feature treatment. At most one row per screen. */
   feature?: boolean;
+  /** Hidden-password dots between the text and the trailing content. */
+  dots?: boolean;
+  /** Score ring. Only pass when per-item score data exists. */
+  score?: number;
   onClick?: () => void;
   trailing?: ReactNode;
   className?: string;
@@ -16,7 +21,7 @@ export interface VaultListRowProps {
 /** One vault item row. `title`/`subtitle` are rendered as React text only —
  *  never as HTML — so item fields cannot inject markup (XSS, R-0701; tested
  *  in tests/xss.test.tsx). */
-export function VaultListRow({ title, subtitle, selected = false, feature = false, onClick, trailing, className }: VaultListRowProps) {
+export function VaultListRow({ title, subtitle, selected = false, feature = false, dots = false, score, onClick, trailing, className }: VaultListRowProps) {
   return (
     <button
       type="button"
@@ -29,6 +34,14 @@ export function VaultListRow({ title, subtitle, selected = false, feature = fals
         <span className="sd-vault-row-title">{title}</span>
         {subtitle && <span className="sd-vault-row-sub">{subtitle}</span>}
       </span>
+      {dots && (
+        <span className="sd-password-dots" role="img" aria-label="Password hidden">
+          ••••••
+        </span>
+      )}
+      {typeof score === "number" && (
+        <ScoreRing score={score} size={36} showCaption={false} caption={`${title} score`} />
+      )}
       {trailing}
     </button>
   );

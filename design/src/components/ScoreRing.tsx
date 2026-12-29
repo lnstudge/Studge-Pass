@@ -1,14 +1,16 @@
 /** Animated health-score ring. Honours prefers-reduced-motion via the global
- *  CSS override (transition-duration ~0). */
-export function ScoreRing({ score, caption = "Health score", size = 96 }: { score: number; caption?: string; size?: number }) {
+ *  CSS override (transition-duration ~0). `showCaption={false}` keeps the
+ *  accessible name but hides the visible caption for dense rows/cards. */
+export function ScoreRing({ score, caption = "Health score", size = 96, showCaption = true }: { score: number; caption?: string; size?: number; showCaption?: boolean }) {
   const clamped = Math.max(0, Math.min(100, Math.round(score)));
   const radius = (size - 12) / 2;
   const circumference = 2 * Math.PI * radius;
+  const strokeWidth = Math.max(3, Math.round(size * 0.08));
   const tone = clamped >= 80 ? "good" : clamped >= 50 ? "warning" : "critical";
   return (
     <span className="sd-score-ring" style={{ width: size, height: size }} role="img" aria-label={`${caption}: ${clamped} out of 100`}>
       <svg className="sd-score-ring-svg" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
-        <circle className="sd-score-ring-bg" cx={size / 2} cy={size / 2} r={radius} fill="none" strokeWidth="10" />
+        <circle className="sd-score-ring-bg" cx={size / 2} cy={size / 2} r={radius} fill="none" strokeWidth={strokeWidth} />
         <circle
           className="sd-score-ring-fg"
           data-tone={tone}
@@ -16,7 +18,7 @@ export function ScoreRing({ score, caption = "Health score", size = 96 }: { scor
           cy={size / 2}
           r={radius}
           fill="none"
-          strokeWidth="10"
+          strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={circumference * (1 - clamped / 100)}
@@ -24,7 +26,7 @@ export function ScoreRing({ score, caption = "Health score", size = 96 }: { scor
       </svg>
       <span className="sd-score-ring-label">
         <span className="sd-score-ring-value">{clamped}</span>
-        <span className="sd-score-ring-caption">{caption}</span>
+        {showCaption && <span className="sd-score-ring-caption">{caption}</span>}
       </span>
     </span>
   );
