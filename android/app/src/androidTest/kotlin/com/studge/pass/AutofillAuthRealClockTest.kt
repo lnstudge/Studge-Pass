@@ -58,10 +58,12 @@ class AutofillAuthRealClockTest {
 
     private companion object {
         const val LOG_TAG = "AutofillRealClock"
+        const val FIELD_CLASS = "android.widget.EditText"
     }
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context = instrumentation.targetContext
+    private val titleText: String by lazy { context.getString(R.string.unlock_to_fill_title) }
 
     /** Patterned, low-entropy test passwords — never real credentials.
      *  Lengths differ from the label "Master password" (15 chars):
@@ -115,43 +117,76 @@ class AutofillAuthRealClockTest {
         ActivityScenario.launch(Intent(context, AutofillAuthActivity::class.java))
 
     /**
+     * Root of the auth window's Compose tree. Every field read in this class
+     * is scoped to this subtree: a global `By.focused(true)` query can return
+     * the window's DecorView (a FrameLayout) or a foreign window's node while
+     * the IME is correctly connected to this app's field — both failure
+     * signatures were captured on the loaded emulator (evidence in the PR
+     * notes: GATE timeout reading focused=FrameLayout for 30 s while
+     * onStartInput showed packageName=com.studge.pass inputType=Password;
+     * fieldLength reading -1 for 10 s after the gate had passed).
+     */
+    private fun authRoot(device: UiDevice): UiObject2? {
+        val title = device.findObject(By.textContains(titleText)) ?: return null
+        var node = title
+        while (node.parent != null &&
+            node.className != "androidx.compose.ui.platform.ComposeView"
+        ) {
+            node = node.parent
+        }
+        return node
+    }
+
+    /** The real password field inside the auth window, class- and package-validated. */
+    private fun realFieldNode(device: UiDevice): UiObject2? {
+        val root = authRoot(device) ?: return null
+        val field = runCatching { root.findObject(By.clazz(FIELD_CLASS)) }.getOrNull() ?: return null
+        return if (field.applicationPackage == context.packageName) field else null
+    }
+
+    /**
      * Finds the REAL editable password field. When the field is already
-     * focused, returns a fresh node for it WITHOUT tapping the label: a tap
+     * focused, returns a fresh node for it WITHOUT tapping: a tap
      * re-triggers the IME show request and restarts the insets animation
      * (CI evidence on 53e4587: ImeTracker onRequestShow 60 ms after the
-     * label tap, then FrameTracker IME_INSETS_ANIMATION timeouts; the
+     * tap, then FrameTracker IME_INSETS_ANIMATION timeouts; the
      * setText dispatched into that still-running animation was dropped by
      * the framework on the loaded emulator — it returned in ~3 ms without
      * the app ever receiving the action, while the same dispatch takes
-     * 67-448 ms when actually processed). Re-fetching the focused node is
+     * 67-448 ms when actually processed). Re-fetching the field node is
      * enough to obtain a current node for setText. When the field is not
-     * focused, taps the label area (which sits inside the field bounds and
-     * focuses the input — proven by the IME opening), then returns the
-     * focused node. The label node itself is a non-focusable TextView and
-     * must never be used for text reads or setText. Logs the focused node's
+     * focused, clicks the field node itself (a real user clicks the field),
+     * then polls — with class and package validation — until THAT node
+     * reports focused, instead of accepting whatever node a global focused
+     * query returns first. The label node is a non-focusable TextView and
+     * must never be used for text reads or setText. Logs the field node's
      * class name once per call site.
      */
     private fun findPasswordField(device: UiDevice, tag: String): UiObject2 {
-        val already = device.findObject(By.focused(true))
-        if (already != null &&
-            already.applicationPackage == context.packageName &&
-            already.className == "android.widget.EditText"
-        ) {
-            Log.i(tag, "field node class=${already.className} focused=${already.isFocused} (already focused; no tap)")
-            return already
+        realFieldNode(device)?.let { field ->
+            if (field.isFocused) {
+                Log.i(tag, "field node class=${field.className} focused=true (already focused; no tap)")
+                return field
+            }
         }
-        val label = device.findObject(By.text(context.getString(R.string.master_password)))
-            ?: throw AssertionError("password label not found")
-        label.click()
-        val focused = device.wait(Until.findObject(By.focused(true)), 10_000)
-            ?: throw AssertionError("no focused node after tapping the field area")
-        Log.i(tag, "field node class=${focused.className} focused=${focused.isFocused}")
-        return focused
+        val field = realFieldNode(device)
+            ?: throw AssertionError("password field not found in the auth window")
+        field.click()
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            val fresh = realFieldNode(device)
+            if (fresh != null && fresh.isFocused) {
+                Log.i(tag, "field node class=${fresh.className} focused=true")
+                return fresh
+            }
+            Thread.sleep(200L)
+        }
+        throw AssertionError("password field did not take focus after the click")
     }
 
     /** Current text length of the REAL field, or -1 when unreadable. Content never logged. */
     private fun fieldLength(device: UiDevice): Int {
-        val field = device.findObject(By.focused(true)) ?: return -1
+        val field = realFieldNode(device) ?: return -1
         return runCatching { field.text?.length ?: -1 }.getOrDefault(-1)
     }
 
@@ -253,7 +288,7 @@ class AutofillAuthRealClockTest {
                 "A11Y: real field class=${field.className} focusable=${field.isFocusable} " +
                     "enabled=${field.isEnabled} clickable=${field.isClickable}",
             )
-            assertEquals("android.widget.EditText", field.className)
+            assertEquals(FIELD_CLASS, field.className)
             assertTrue("IME not ready for typing", waitForTypingReady(device, 30_000))
             instrumentation.sendStringSync(wrongPassword())
             instrumentation.waitForIdleSync()
@@ -300,7 +335,9 @@ class AutofillAuthRealClockTest {
 
     /**
      * Bounded wait until injected key events can actually reach the field:
-     * the real field is stably focused AND the IME window surface is ready.
+     * the real field (scoped to the auth window, class- and package-validated)
+     * is stably focused, dumpsys confirms the IME's focused window is this
+     * app, AND the IME window surface is ready.
      *
      * Why this gate exists (diagnostic evidence on the CI-style emulator,
      * recorded in the PR notes): after the password field gains focus, Gboard
@@ -327,10 +364,16 @@ class AutofillAuthRealClockTest {
         var sawStableField = false
         var sawImeSurfaceReady = false
         while (System.currentTimeMillis() < deadline) {
-            val node = runCatching { device.findObject(By.focused(true)) }.getOrNull()
-            val focusedClass = node?.className?.toString() ?: "null"
-            val fieldOk = focusedClass == "android.widget.EditText" &&
-                runCatching { node?.text != null }.getOrDefault(false)
+            // Scoped read of the field node itself, plus the input-focus
+            // ground truth from dumpsys (the IME's focused window must be
+            // this app). The old global By.focused(true) proxy could sit on
+            // the window's DecorView while the IME was connected to this
+            // field, timing the gate out for 30 s (captured evidence).
+            val field = realFieldNode(device)
+            val focusedClass = field?.className?.toString() ?: "null"
+            val windowOk = imeFocusedWindowIsOurs()
+            val fieldOk = field != null && field.isFocused && windowOk &&
+                runCatching { field.text != null }.getOrDefault(false)
             var stableNow = false
             var imeOk = false
             if (fieldOk) {
@@ -346,7 +389,7 @@ class AutofillAuthRealClockTest {
             }
             if (stableNow) sawStableField = true
             if (imeOk) sawImeSurfaceReady = true
-            val state = "focused=$focusedClass stableNow=$stableNow imeSurfaceOk=$imeOk"
+            val state = "focused=$focusedClass windowOk=$windowOk stableNow=$stableNow imeSurfaceOk=$imeOk"
             if (state != lastLogged) {
                 Log.i(LOG_TAG, "GATE $state")
                 lastLogged = state
@@ -360,6 +403,13 @@ class AutofillAuthRealClockTest {
                 "sawImeSurfaceReady=$sawImeSurfaceReady last=[$lastLogged]",
         )
         return false
+    }
+
+    /** True when dumpsys reports the IME's focused window belongs to this app. */
+    private fun imeFocusedWindowIsOurs(): Boolean {
+        val line = shell("dumpsys input_method").lineSequence()
+            .firstOrNull { it.contains("focusedWindowName=") } ?: return false
+        return line.contains("${context.packageName}/")
     }
 
     /** True when the IME window is visible with a ready surface (dumpsys). */
