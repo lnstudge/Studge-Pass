@@ -112,6 +112,7 @@ impl Fixture {
             kind,
             Some(ITEM),
             payload,
+            studge_core::crypto::keys::vault_key_id(&self.vk, &VAULT),
         )
         .map_err(|e| format!("op new: {e}"))?;
         op.sign(key).map_err(|e| format!("sign: {e}"))

@@ -12,8 +12,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
 use studge_core::crypto::aead::Envelope;
+use studge_core::crypto::keys::AccountKey;
 use studge_core::crypto::keys::VaultKey;
-use studge_core::crypto::keys::{unwrap_vault_key, AccountKey};
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
 use studge_core::health::breach::{password_in_range, prefix5, BreachLookup};
@@ -58,6 +58,11 @@ pub enum ApiError {
     ItemConflicted,
     #[error("internal error")]
     Internal,
+    /// K8 (founder): member removal stays off — K6 showed a removed
+    /// member's post-removal ops still verify and open (R-0120); the
+    /// signed revocation record (R-0107/R-0120, S5/S9) is REQUIRED first.
+    #[error("Removing a member is not available yet")]
+    RemovalDisabled,
 }
 
 impl From<studge_core::CoreError> for ApiError {
@@ -242,13 +247,17 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
     let _cert = account
         .certify_device(device_id, device_key.public_bytes(), &now)
         .map_err(|_| ApiError::Internal)?;
-    let (vault_id, _vk, vk_env) = account.create_vault()?;
+    let (vault_id, vk, vk_env) = account.create_vault()?;
     bundle = account.seal()?;
 
     let store_path = state.home.join("studge.db");
     let mut store = SqliteStore::open(&store_path).map_err(|_| ApiError::Internal)?;
     store.put_bundle(&bundle)?;
-    store.put_vault_key(&vault_id, &vk_env)?;
+    store.put_vault_key(
+        &vault_id,
+        &studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
+        &vk_env,
+    )?;
 
     let account_id_hex = hex(bundle.account_id());
     let sk_hex = secret_key.encode();
@@ -333,19 +342,21 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     let account_key_bytes = Zeroizing::new(account.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
 
-    let vk_env = store
-        .get_vault_key(&vid)
-        .map_err(|_| ApiError::Internal)?
-        .ok_or(ApiError::NoAccount)?;
-    let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(|_| ApiError::Internal)?;
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(|_| ApiError::Internal)?;
     // S2-C.2: no silent drops — ops the DAG refuses stay on disk, the other
     // items stay readable, and the count is surfaced through Status.
     let (dag, rejected, newly_accepted) = load_dag(&store, vid, &devices)?;
     mark_newly_accepted(&mut store, vid, &newly_accepted)?;
-    let materialised = materialise(&dag, &vk).map_err(|_| ApiError::Internal)?;
+    // K2: every stored vault key is unwrapped and verified against its key
+    // id (legacy rows are re-keyed); each op opens with the key it names.
+    let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vid, &dag)
+        .map_err(|_| ApiError::Internal)?;
+    let materialised = materialise(&dag, &ring).map_err(|_| ApiError::Internal)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
+    // The session keeps the write key (K2 stopgap until K4); reading goes
+    // through the ring loaded in open_vault.
+    let vk = VaultKey::from_bytes(*ring.write_key().map_err(|_| ApiError::Internal)?.as_bytes());
 
     let status = Status {
         configured: true,
@@ -552,7 +563,7 @@ pub struct ItemView {
 struct VaultCtx {
     store: SqliteStore,
     vault_id: [u8; 16],
-    vk: studge_core::crypto::keys::VaultKey,
+    ring: studge_core::oplog::VaultKeyRing,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
     /// S2-C.2: ops on disk that failed DAG verification at load.
@@ -581,23 +592,21 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
         .ok_or(ApiError::NoAccount)?;
     let account_key_bytes = Zeroizing::new(session.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
-    let vk_env = store
-        .get_vault_key(&session.vault_id)
-        .map_err(|_| ApiError::Internal)?
-        .ok_or(ApiError::NoAccount)?;
-    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env)
-        .map_err(|_| ApiError::Internal)?;
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(|_| ApiError::Internal)?;
     let vault_id = session.vault_id;
     let (dag, rejected_ops, newly_accepted) = load_dag(&store, vault_id, &devices)?;
     mark_newly_accepted(&mut store, vault_id, &newly_accepted)?;
+    // K2: load every stored vault key (verified against its key id); each
+    // op opens with the key it names.
+    let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vault_id, &dag)
+        .map_err(|_| ApiError::Internal)?;
     Ok((
         session,
         VaultCtx {
             store,
             vault_id,
-            vk,
+            ring,
             devices,
             dag,
             rejected_ops,
@@ -634,7 +643,7 @@ impl Session {
 
 /// Re-materialises the vault and replaces the session's item list.
 fn refresh_items(state: &AppState, ctx: &VaultCtx) -> Result<(), ApiError> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(|_| ApiError::Internal)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(|_| ApiError::Internal)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
     let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     if let Some(session) = guard.as_mut() {
@@ -735,8 +744,14 @@ fn commit_op(
     let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
     let parents: Vec<_> = ctx.dag.heads();
     let lamport = ctx.dag.lamport_max() + 1;
-    let envelope = Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, kind, payload)
-        .map_err(|_| ApiError::Internal)?;
+    let envelope = Op::seal_payload(
+        ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+        &ctx.vault_id,
+        &item_id,
+        kind,
+        payload,
+    )
+    .map_err(|_| ApiError::Internal)?;
     let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
     let device_key = session.device_key();
     let stored = Op::new(
@@ -749,6 +764,10 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(
+            ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+            &ctx.vault_id,
+        ),
     )
     .map_err(|_| ApiError::Internal)?
     .sign(&device_key)
@@ -924,7 +943,7 @@ pub fn delete_item(state: &AppState, id_hex: &str) -> Result<(), ApiError> {
 /// versions. Only an explicit resolve op whose parents are the competing
 /// tips may end the conflict.
 fn reject_if_conflicted(ctx: &VaultCtx, id_arr: &[u8; 16]) -> Result<(), ApiError> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(|_| ApiError::Internal)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(|_| ApiError::Internal)?;
     if materialised.is_conflicted(id_arr) {
         return Err(ApiError::ItemConflicted);
     }
@@ -1272,7 +1291,7 @@ use studge_core::kt::KtEntry;
 use studge_core::oplog::op::StoredOp;
 use studge_core::share::capability::{Capability, Role, SignedCapability};
 use studge_core::share::invite::{verify_acceptance, Acceptance, Invite, InviteCode};
-use studge_core::share::ops::{apply_membership_op, build_membership_op, build_rotation_op};
+use studge_core::share::ops::{apply_membership_op, build_membership_op, build_removal_ops};
 use studge_core::share::rotate::VkShareWrap;
 use studge_core::share::safety::{safety_code, IdentityPair};
 use studge_core::share::state::MembershipView;
@@ -1619,6 +1638,24 @@ pub fn share_remove_member(
     member_hex: String,
     wraps: Vec<String>,
 ) -> Result<ShareOverview, ApiError> {
+    // K8 (founder): member removal is OFF — K6 showed a removed member's
+    // post-removal ops still verify and open (R-0120); the signed
+    // revocation record (R-0107/R-0120, S5/S9) is REQUIRED before removal
+    // ships. Refuse before any state is read or written (see
+    // share_remove_member_impl for the K3 body).
+    let _ = (state, member_hex, wraps);
+    Err(ApiError::RemovalDisabled)
+}
+
+/// The K3 removal implementation (build_removal_ops + commit_removal,
+/// one transaction). Dead code while removal is off (K8): it goes live
+/// only when the signed revocation record (R-0107/R-0120) lands.
+#[allow(dead_code)]
+fn share_remove_member_impl(
+    state: &AppState,
+    member_hex: String,
+    wraps: Vec<String>,
+) -> Result<ShareOverview, ApiError> {
     let member_id: [u8; 16] = hex_decode(&member_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -1666,43 +1703,47 @@ pub fn share_remove_member(
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
-        let (heads, lamport) = dag_heads_and_lamport(store, session, ctx)?;
-        let op_id: [u8; 16] =
-            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
-        let mop = build_membership_op(
+        // K3: load the DAG + device registry, build the removal pair in the
+        // approved order (the rotation op's only parent is the membership
+        // op, lamport + 1), verify both against the DAG, then persist ops +
+        // accepted marks + head + new key in ONE transaction.
+        let ak = AccountKey::from_bytes(session.account_key_bytes());
+        let bundle = store
+            .get_bundle(&ctx.account_id)
+            .map_err(|_| ApiError::Internal)?
+            .ok_or(ApiError::NoAccount)?;
+        let devices = studge_core::account::device_registry_from_bundle(&ak, &bundle)
+            .map_err(|_| ApiError::Internal)?;
+        let (dag, rejected, _newly) = load_dag(store, session.vault_id, &devices)?;
+        if !rejected.is_empty() {
+            // Writing new ops on a vault whose history cannot be fully
+            // verified would fork it silently — fail loudly (S2-C.2).
+            return Err(ApiError::OpRejected);
+        }
+        let (mop, rop, head) = build_removal_ops(
+            &dag,
+            &devices,
             session.vault_id,
-            op_id,
-            heads.clone(),
-            lamport + 1,
             session.device_id,
             &now,
             &session.vk,
             caps,
             new_epoch,
-            &session.device_key(),
-        )?;
-        store.put_op(&mop).map_err(|_| ApiError::Internal)?;
-        let op_id2: [u8; 16] =
-            studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
-        let rop = build_rotation_op(
-            session.vault_id,
-            op_id2,
-            heads,
-            lamport + 2,
-            session.device_id,
-            &now,
-            &session.vk,
-            new_epoch,
             wrap_list,
             &session.device_key(),
-        )?;
-        store.put_op(&rop).map_err(|_| ApiError::Internal)?;
+        )
+        .map_err(|_| ApiError::Internal)?;
         // Persist the new VK for the owner (the removed member has no wrap).
-        let ak = AccountKey::from_bytes(session.account_key_bytes());
         let env =
             wrap_vault_key(&ak, &session.vault_id, &new_vk).map_err(|_| ApiError::Internal)?;
+        let key_id = studge_core::crypto::keys::vault_key_id(&new_vk, &session.vault_id);
         store
-            .put_vault_key(&session.vault_id, &env)
+            .commit_removal(
+                &session.vault_id,
+                &[mop.clone(), rop.clone()],
+                &head,
+                (&key_id, &env),
+            )
             .map_err(|_| ApiError::Internal)?;
         // Apply the membership op so the returned overview drops the member.
         apply_membership_op(&mut view, &mop, &session.vk, &ctx.identity.public_bytes())?;
@@ -2303,9 +2344,14 @@ mod tests {
                 item.set_field("title", title, &now)
                     .map_err(|_| ApiError::Internal)?;
                 let payload = item.to_payload_bytes().map_err(|_| ApiError::Internal)?;
-                let envelope =
-                    Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
-                        .map_err(|_| ApiError::Internal)?;
+                let envelope = Op::seal_payload(
+                    ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+                    &ctx.vault_id,
+                    &item_id,
+                    OpKind::Update,
+                    &payload,
+                )
+                .map_err(|_| ApiError::Internal)?;
                 let op_id: [u8; 16] =
                     studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
                 let stored = Op::new(
@@ -2318,6 +2364,10 @@ mod tests {
                     OpKind::Update,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(
+                        ctx.ring.write_key().map_err(|_| ApiError::Internal)?,
+                        &ctx.vault_id,
+                    ),
                 )
                 .map_err(|_| ApiError::Internal)?
                 .sign(&session.device_key())
@@ -2328,6 +2378,28 @@ mod tests {
                 ctx.store.put_op(&stored).map_err(|_| ApiError::Internal)?;
             }
             Ok(())
+        }
+
+        /// B1 (founder): member removal is off — the command refuses with
+        /// the clear message and the vault is untouched. (Placed here for
+        /// the test-keystore helpers; it belongs to Part B, not A2.)
+        #[test]
+        fn removal_is_off_and_writes_nothing() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home);
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            let summary = add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+            match share_remove_member(&state, summary.id.clone(), vec![]) {
+                Err(ApiError::RemovalDisabled) => {}
+                Err(_) => panic!("removal refused with a different error"),
+                Ok(_) => panic!("removal must refuse while it is off, got Ok"),
+            }
+            // Nothing was written: the item is still there and readable.
+            assert_eq!(list(&state).expect("list").len(), 1);
         }
 
         #[test]
@@ -2358,7 +2430,7 @@ mod tests {
             }
             // Both competing versions are still there and the item is readable.
             let (_, ctx) = open_vault(&state).expect("open");
-            let materialised = materialise(&ctx.dag, &ctx.vk).expect("materialise");
+            let materialised = materialise(&ctx.dag, &ctx.ring).expect("materialise");
             let conflict = materialised
                 .conflicts()
                 .iter()
@@ -2478,6 +2550,7 @@ mod tests {
                 OpKind::Create,
                 Some(item_id),
                 envelope,
+                studge_core::crypto::keys::vault_key_id(&self.vk, &self.vault_id),
             )
             .unwrap()
             .sign(key)
@@ -2638,6 +2711,7 @@ mod tests {
                     OpKind::Create,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(&fix.vk, &fix.vault_id),
                 )
                 .unwrap()
                 .sign(key)

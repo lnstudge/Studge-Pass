@@ -371,6 +371,7 @@ pub fn make_ops_with_op_ids(vault_id: &[u8; 16], op_ids: &[[u8; 16]]) -> Vec<u8>
             OpKind::Create,
             Some(item_id),
             envelope,
+            studge_core::crypto::keys::vault_key_id(&vk, vault_id),
         )
         .expect("op");
         let stored = op.sign(&device).expect("sign");

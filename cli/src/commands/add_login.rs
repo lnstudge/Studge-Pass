@@ -90,13 +90,6 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
         .get_bundle(&aidb)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .context("no bundle")?;
-    let vk_env = store
-        .get_vault_key(&vault_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .context("no vault key")?;
-    let vk = studge_core::crypto::keys::unwrap_vault_key(&account_key, &vault_id, &vk_env)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
     // build dag to get parents/lamport (1.7: rejected ops are counted and
     // surfaced, never silently dropped)
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
@@ -107,6 +100,11 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
             "warning: {rejected} op(s) failed verification and were not loaded; they remain on disk"
         );
     }
+    // K2: load every stored vault key (verified against its key id); new
+    // ops are written with the ring's write key.
+    let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vault_id, &dag)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let parents: Vec<_> = dag.heads().to_vec();
     let lamport = dag.lamport_max() + 1;
 
@@ -114,7 +112,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
     let payload = item
         .to_payload_bytes()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let envelope = Op::seal_payload(&vk, &vault_id, &item_id_copy, OpKind::Create, &payload)
+    let envelope = Op::seal_payload(vk, &vault_id, &item_id_copy, OpKind::Create, &payload)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let op_id: [u8; 16] = random::array().map_err(|e| anyhow::anyhow!("{e}"))?;
     let stored = Op::new(
@@ -127,6 +125,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
         OpKind::Create,
         Some(item_id_copy),
         envelope,
+        studge_core::crypto::keys::vault_key_id(vk, &vault_id),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?
     .sign(&device_key)

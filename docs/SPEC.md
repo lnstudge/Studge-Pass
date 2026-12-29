@@ -536,6 +536,7 @@ one file (`core/src/crypto/labels.rs`, Phase 2):
 | `studge/v1/ik-wrap` | IK wrapping key from VK | `item_id` |
 | `studge/v1/item-field` | field key from IK | `item_id` |
 | `studge/v1/op-payload` | op payload key from VK | `vault_id` |
+| `studge/v1/vault-key-id` | BLAKE3 derive-key label for an op's `key_id` (§6.1a) | — |
 | `studge/v1/vk-share` | HPKE `info` context for shared vaults | — |
 | `studge/v1/recovery-share` | guardian share encryption context | — |
 | `studge/v1/recovery-ak` | `k_rec` envelope wrap key from the Recovery Key `S` (§10.2) | `account_id` |
@@ -615,7 +616,8 @@ op = { "suite": "v1",
        "created_at": tstr,             ; RFC 3339 UTC, e.g. 2026-11-05T09:30:00Z
        "kind": tstr,                   ; closed enum below
        "item_id": bstr .size 16 / null,
-       "schema_version": uint,
+       "key_id": bstr .size 16,        ; schema_version 2 only (§6.1a)
+       "schema_version": uint,         ; 1 or 2 (§6.1a)
        "payload": bstr }               ; an envelope (§5.2)
 ```
 
@@ -628,6 +630,66 @@ payloads are defined in §9.1/§9.5 (Phase 11) and carry no `item_id`;
 
 A stored op is the canonical CBOR of `op` followed by a `sig` field of 64 bytes.
 The signature is computed over the op **without** `sig`.
+
+### 6.1a Op schema versions and `key_id`
+
+- Every newly written op is **schema_version 2** and carries `key_id`.
+  Version-1 ops (no `key_id`) remain valid forever: their bytes and their hash
+  are unchanged, and they are always opened with the vault's **first** key.
+- `key_id` = the first 16 bytes of a BLAKE3 derive-key hash with the label
+  `studge/v1/vault-key-id` over `vault_key || vault_id`. It is part of the
+  canonical bytes, and therefore of the op hash and the signature.
+- An unknown `schema_version` is refused with a clear error. A version-1 op
+  carrying a `key_id`, or a version-2 op without one, is refused as malformed.
+- A client opens an op **only** with the key whose `key_id` matches (computed
+  over the op's own, signed `vault_id`). It MUST NOT try one key after another.
+  A key that does not match gives its own clear error — "operation needs a
+  vault key this client does not have" — that names no secret and must not look
+  like damaged data. The caller's expected vault id stays enforced by the AAD
+  (§5.3), so a wrong vault id is a binding failure, not a missing-key error.
+- Why a key id and not `key_epoch`: an epoch number does not name a key.
+  `share add` raises `key_epoch` without creating a new key, and two offline
+  owner devices can create the same epoch number with different keys.
+  `key_epoch` keeps its present meaning for membership only (§9.5); ops name
+  the key itself.
+- Known-answer vectors for `key_id`, for one version-2 op and for one
+  version-1 op are pinned in the repo: `core/src/oplog/op.rs` tests
+  `k1_key_id_known_answer`, `k1_v2_op_known_answer`, `k1_v1_op_known_answer`.
+  The relay must accept and return version-2 ops unchanged; this is tested
+  through the real HTTP path (`k1_version_2_ops_round_trip_through_the_relay_unchanged`).
+- **The vault's first key** (the key version-1 ops open with) is identified
+  once per unlock as the stored key that opens the **genesis op** — a root op
+  with no parents. A version-2 genesis names its key; a version-1 genesis is
+  opened with each stored key once, and the one that opens it is first. If no
+  stored key opens it, the first key is missing: a clear error, not damaged
+  data. All real version-1 ops were written before any rotation ever shipped,
+  so every one of them was sealed with the vault's only — first — key; from
+  now on every new op is version 2 and names its key, so the ambiguity never
+  recurs.
+
+### 6.1b Local key storage (schema v3)
+
+- A client keeps **every** vault key it has ever held for a vault, stored by
+  `(vault_id, key_id)`. A new key never overwrites an old one.
+- After unwrapping a stored key the client recomputes its `key_id` and
+  **refuses the key if it does not match** the row it was stored under: the
+  local key store is corrupt or was tampered with ("a stored vault key does
+  not match its key id"), never silently used.
+- Local schema **v3** migrates v1 and v2 databases in **one transaction**.
+  Pre-v3 key rows carry no `key_id` (computing one needs the unwrapped key,
+  which the store does not have at open time), so they migrate under a
+  reserved legacy sentinel and are **re-keyed at first unlock** in one
+  transaction: the row moves to its computed `key_id`. A failure at any point
+  leaves the old database completely unchanged. Snapshots (Android,
+  extension) carry `(vault_id, key_id, envelope)` rows; snapshots written
+  before v3 still open — their two-string rows import under the sentinel.
+- Which key new ops are written with follows the **K4 rule** (§9.5): the
+  held key that no rotation op in the vault's own history names. A rotation
+  op names the key it retires, so the newest key is the one no rotation
+  names. Zero candidates with an empty keyring is "key unavailable"; zero
+  with keys held means every held key was retired ("no current vault key");
+  more than one candidate means concurrent rotations — see §9.5. A client
+  never guesses between keys.
 
 ### 6.2 Canonical encoding and hashing
 
@@ -1309,6 +1371,27 @@ rejected. The removed member keeps whatever they already had — history under
 older epochs cannot be un-shared — but cannot read anything written after the
 rotation. This is stated plainly because pretending otherwise would be a
 security claim the design cannot back (R-0105).
+
+Which key opens which op is decided by the op's `key_id` (§6.1a), **not** by
+`key_epoch`: an epoch number does not name a key. A client keeps every vault
+key it has seen, stored by vault id and `key_id`, and a new key never
+overwrites an old one. After unwrapping a stored key the client recomputes its
+`key_id` and refuses the key if it does not match.
+
+**Which key new ops are written with (K4).** A rotation op's `key_id` names
+the key it **retires**, so the current write key is the held key that **no**
+rotation op in the vault's own history names — the key of the newest
+rotation. The retired set is computed from the DAG at unlock. If **two
+rotations were made at the same time**, neither having seen the other, both
+name the same old key and two candidate write keys remain: the client keeps
+**both keys for reading**, but refuses to write ("concurrent key rotations; a
+new rotation is required before writing") because each removed member may
+hold the other key. The owner's client must make a **new rotation** before
+anything new is written; until then other members get that clear message
+instead of a write. If every held key was retired (a removed member holding
+only old keys), writes fail with "no current vault key" — a distinct error
+from damaged data. A client never tries one key after another and never
+guesses.
 
 ### 9.6 Invites
 

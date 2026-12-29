@@ -34,6 +34,7 @@ fn make_op(
         OpKind::Update,
         Some(ITEM),
         payload,
+        studge_core::crypto::keys::vault_key_id(vk, &VAULT),
     )
     .expect("op")
     .sign(key)

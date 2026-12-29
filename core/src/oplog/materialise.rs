@@ -10,9 +10,9 @@
 //! field history, which is what makes "an attacker cannot make a change
 //! disappear" true (§6.7).
 
-use crate::crypto::keys::VaultKey;
 use crate::error::{CoreError, CoreResult};
 use crate::oplog::dag::Dag;
+use crate::oplog::keyring::KeySource;
 use crate::oplog::op::{hash_eq, OpHash, OpKind};
 use crate::vault::items::{Item, ItemId};
 use std::collections::BTreeMap;
@@ -41,11 +41,15 @@ pub struct ConflictVersion {
     pub item: Option<Item>,
 }
 
-/// S2-C.3: an item whose latest ops are not ancestors of each other.
+/// S2-C.3: an item with more than one open version (SPEC §6.6).
 ///
-/// The conflict ends only when an explicit `resolve` op whose parents are
-/// the competing tips enters the DAG; until then every device computes the
-/// same conflict from the same DAG, whatever order the ops arrived in.
+/// Only an explicit `resolve` op ends a conflict, and only for the versions
+/// in its OWN history: a resolve supersedes every version of the item in
+/// its history (so a conflict can never become impossible to resolve) and
+/// never a version it has not seen. A non-resolve op built on several
+/// competing versions supersedes nothing and is itself shown as one more
+/// version. Until a resolve covers them, every device computes the same
+/// conflict from the same DAG, whatever order the ops arrived in.
 #[derive(Debug, Clone)]
 pub struct ItemConflict {
     /// The conflicted item.
@@ -122,9 +126,9 @@ impl Candidate {
 }
 
 /// Materialises the state at the DAG's current heads.
-pub fn materialise(dag: &Dag, vk: &VaultKey) -> CoreResult<VaultState> {
+pub fn materialise<K: KeySource>(dag: &Dag, keys: &K) -> CoreResult<VaultState> {
     let heads = dag.heads();
-    materialise_at(dag, &heads, vk)
+    materialise_at(dag, &heads, keys)
 }
 
 /// Materialises the state at explicit heads.
@@ -132,7 +136,11 @@ pub fn materialise(dag: &Dag, vk: &VaultKey) -> CoreResult<VaultState> {
 /// Every op reachable from `heads` is decrypted; a missing parent, an
 /// unsupported kind, a tag failure or a malformed payload stops the whole
 /// materialisation (SPEC §5.8, §6.4).
-pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<VaultState> {
+pub fn materialise_at<K: KeySource>(
+    dag: &Dag,
+    heads: &[OpHash],
+    keys: &K,
+) -> CoreResult<VaultState> {
     if heads.is_empty() {
         return Ok(VaultState {
             vault_id: *dag.vault_id(),
@@ -183,7 +191,7 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
         }
         #[cfg(test)]
         let _t_dec = std::time::Instant::now();
-        let plaintext = op.open_payload(vk, dag.vault_id())?;
+        let plaintext = op.open_payload(keys.key_for(op)?, dag.vault_id())?;
         #[cfg(test)]
         DECRYPT_NANOS.with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
         // 1.6: a resolve op with an EMPTY payload is an explicit
@@ -458,7 +466,7 @@ pub fn materialise_at(dag: &Dag, heads: &[OpHash], vk: &VaultKey) -> CoreResult<
             } else {
                 #[cfg(test)]
                 let _t_dec = std::time::Instant::now();
-                let plaintext = op.open_payload(vk, dag.vault_id())?;
+                let plaintext = op.open_payload(keys.key_for(op)?, dag.vault_id())?;
                 #[cfg(test)]
                 DECRYPT_NANOS
                     .with(|c| c.set(c.get().saturating_add(_t_dec.elapsed().as_nanos() as u64)));
@@ -1028,6 +1036,7 @@ fn item_tips_reference(dag: &Dag, hashes: &[OpHash]) -> Vec<OpHash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::keys::VaultKey;
     use crate::crypto::signing::{DeviceCertificate, SigningKeyPair, Timestamp};
     use crate::oplog::devices::DeviceRegistry;
     use crate::oplog::op::{Op, StoredOp};
@@ -1145,6 +1154,7 @@ mod tests {
                 kind,
                 Some(ITEM),
                 payload,
+                crate::crypto::keys::vault_key_id(&self.vk, &VAULT),
             )
             .expect("op")
             .sign(signer)
@@ -1182,6 +1192,7 @@ mod tests {
                 kind,
                 Some(item),
                 payload,
+                crate::crypto::keys::vault_key_id(&self.vk, &VAULT),
             )
             .expect("op")
             .sign(signer)
@@ -2141,6 +2152,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&fixture.device_a)
@@ -2397,6 +2409,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&device_c)
@@ -2567,6 +2580,7 @@ mod tests {
             kind,
             Some(item),
             payload,
+            crate::crypto::keys::vault_key_id(&f.vk, &VAULT),
         )
         .expect("op")
         .sign(signer)
@@ -3504,6 +3518,7 @@ mod tests {
             OpKind::Resolve,
             Some(ITEM),
             envelope,
+            crate::crypto::keys::vault_key_id(&fixture.vk, &VAULT),
         )
         .expect("op")
         .sign(&fixture.device_a)
@@ -3897,6 +3912,7 @@ mod tests {
             kind,
             Some(item),
             env,
+            crate::crypto::keys::vault_key_id(&f.vk, &VAULT),
         )
         .expect("op")
         .sign(&f.device_a)
@@ -4694,6 +4710,7 @@ mod tests {
                 kind,
                 Some(item),
                 env,
+                crate::crypto::keys::vault_key_id(&f.vk, &VAULT),
             )
             .expect("op")
             .sign(key)

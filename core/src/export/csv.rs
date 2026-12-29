@@ -141,6 +141,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             sealed,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
         )
         .expect("op")
         .sign(&device)

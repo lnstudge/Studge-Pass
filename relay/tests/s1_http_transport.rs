@@ -72,6 +72,7 @@ fn make_op(
         OpKind::Create,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(dev.vk, &dev.vault_id),
     )
     .expect("op");
     op.sign(dev.key).expect("sign")
@@ -415,6 +416,48 @@ async fn interrupted_push_resumes_without_duplicates() {
     assert_eq!(unique.len(), 250, "no duplicates after resume");
     for hash in &hashes {
         assert!(unique.contains(hash), "missing op after resume");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn k1_version_2_ops_round_trip_through_the_relay_unchanged() {
+    let relay = Relay::start().await;
+    let fix = Fixture::new(&relay).await;
+    let token = fix.account.login(&relay).await;
+
+    let dev_a = Device {
+        vk: &fix.vk,
+        vault_id: fix.vault_id,
+        id: fix.dev_a_id,
+        key: &fix.dev_a_key,
+    };
+    let ops = make_chain(&dev_a, 3, &now());
+    // Every newly written op is version 2 and names its vault key.
+    for op in &ops {
+        assert!(op.op().key_id().is_some(), "new ops must carry a key_id");
+    }
+    let sent: std::collections::HashMap<[u8; 32], Vec<u8>> = ops
+        .iter()
+        .map(|o| (o.hash().expect("hash"), o.to_cbor().expect("cbor")))
+        .collect();
+
+    let transport1 = fix.transport(&relay, token.clone()).await;
+    let pushed = push_ops(transport1, fix.vault_id, ops).await.expect("push");
+    assert_eq!(pushed, 3);
+
+    // The relay must store and return version-2 ops byte-identical (K1).
+    let transport2 = fix.transport(&relay, token).await;
+    let pulled = pull_ops(transport2, fix.vault_id).await.expect("pull");
+    assert_eq!(pulled.ops.len(), 3);
+    for pulled_op in &pulled.ops {
+        let hash = pulled_op.hash().expect("hash");
+        let expected = sent.get(&hash).expect("pulled op must be one we sent");
+        assert_eq!(
+            &pulled_op.to_cbor().expect("cbor"),
+            expected,
+            "relay changed a version-2 op in transit"
+        );
+        assert!(pulled_op.op().key_id().is_some());
     }
 }
 
@@ -1080,6 +1123,7 @@ fn make_sized_chain(
             OpKind::Create,
             Some(item_id),
             envelope,
+            studge_core::crypto::keys::vault_key_id(dev.vk, &dev.vault_id),
         )
         .expect("op")
         .sign(dev.key)
@@ -2830,6 +2874,7 @@ async fn late_low_lamport_op_with_push_during_pull_converges_with_one_refetch() 
             OpKind::Create,
             Some(item_id),
             envelope,
+            studge_core::crypto::keys::vault_key_id(dev_a.vk, &dev_a.vault_id),
         )
         .expect("op")
         .sign(dev_a.key)

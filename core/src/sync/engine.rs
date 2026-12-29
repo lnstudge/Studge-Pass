@@ -1027,17 +1027,33 @@ impl SyncEngine {
                 .collect();
             let new_id: [u8; 16] =
                 crate::crypto::random::array().map_err(|_| SyncError::MalformedPayload)?;
-            let new_op = crate::oplog::op::Op::new(
-                *op.op().vault_id(),
-                new_id,
-                new_parents,
-                op.op().lamport(),
-                device_id,
-                now.clone(),
-                op.op().kind(),
-                op.op().item_id().copied(),
-                op.op().payload().clone(),
-            )
+            // K1: the rebuild keeps the same contents, so it keeps the same
+            // key identity — a v2 op keeps its key_id, a v1 op stays v1.
+            let new_op = match op.op().key_id() {
+                Some(kid) => crate::oplog::op::Op::new(
+                    *op.op().vault_id(),
+                    new_id,
+                    new_parents,
+                    op.op().lamport(),
+                    device_id,
+                    now.clone(),
+                    op.op().kind(),
+                    op.op().item_id().copied(),
+                    op.op().payload().clone(),
+                    *kid,
+                ),
+                None => crate::oplog::op::Op::new_v1(
+                    *op.op().vault_id(),
+                    new_id,
+                    new_parents,
+                    op.op().lamport(),
+                    device_id,
+                    now.clone(),
+                    op.op().kind(),
+                    op.op().item_id().copied(),
+                    op.op().payload().clone(),
+                ),
+            }
             .map_err(SyncError::from)?
             .sign(signing_key)
             .map_err(SyncError::from)?;
@@ -1266,6 +1282,7 @@ mod tests {
                 kind,
                 Some(ITEM),
                 payload,
+                crate::crypto::keys::vault_key_id(&self.vk, &VAULT),
             )
             .unwrap()
             .sign(key)
@@ -1314,6 +1331,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&fix.vk, &VAULT),
         )
         .unwrap()
         .sign(key)
@@ -2496,6 +2514,7 @@ mod tests {
                 OpKind::Create,
                 Some(item),
                 payload,
+                crate::crypto::keys::vault_key_id(&fix.vk, &VAULT),
             )
             .unwrap()
             .sign(&fix.dev1_key)
@@ -3327,6 +3346,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&fix.vk, &VAULT),
         )
         .unwrap()
         .sign(&fix.dev1_key)

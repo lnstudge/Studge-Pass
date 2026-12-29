@@ -247,6 +247,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             payload,
+            studge_core::crypto::keys::vault_key_id(&vk, &VAULT),
         )
         .unwrap()
         .sign(device)
