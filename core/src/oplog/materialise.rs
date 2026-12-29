@@ -41,11 +41,15 @@ pub struct ConflictVersion {
     pub item: Option<Item>,
 }
 
-/// S2-C.3: an item whose latest ops are not ancestors of each other.
+/// S2-C.3: an item with more than one open version (SPEC §6.6).
 ///
-/// The conflict ends only when an explicit `resolve` op whose parents are
-/// the competing tips enters the DAG; until then every device computes the
-/// same conflict from the same DAG, whatever order the ops arrived in.
+/// Only an explicit `resolve` op ends a conflict, and only for the versions
+/// in its OWN history: a resolve supersedes every version of the item in
+/// its history (so a conflict can never become impossible to resolve) and
+/// never a version it has not seen. A non-resolve op built on several
+/// competing versions supersedes nothing and is itself shown as one more
+/// version. Until a resolve covers them, every device computes the same
+/// conflict from the same DAG, whatever order the ops arrived in.
 #[derive(Debug, Clone)]
 pub struct ItemConflict {
     /// The conflicted item.

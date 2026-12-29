@@ -58,8 +58,9 @@ pub enum ApiError {
     ItemConflicted,
     #[error("internal error")]
     Internal,
-    /// B1 (founder): member removal is off until the key-epoch retention
-    /// fix (B2) and the single-transaction write (B3) land.
+    /// K8 (founder): member removal stays off — K6 showed a removed
+    /// member's post-removal ops still verify and open (R-0120); the
+    /// signed revocation record (R-0107/R-0120, S5/S9) is REQUIRED first.
     #[error("Removing a member is not available yet")]
     RemovalDisabled,
 }
@@ -1637,14 +1638,18 @@ pub fn share_remove_member(
     member_hex: String,
     wraps: Vec<String>,
 ) -> Result<ShareOverview, ApiError> {
-    // B1 (founder): member removal is OFF — refuse before any state is
-    // read or written (see share_remove_member_impl for the pre-B1 body).
+    // K8 (founder): member removal is OFF — K6 showed a removed member's
+    // post-removal ops still verify and open (R-0120); the signed
+    // revocation record (R-0107/R-0120, S5/S9) is REQUIRED before removal
+    // ships. Refuse before any state is read or written (see
+    // share_remove_member_impl for the K3 body).
     let _ = (state, member_hex, wraps);
     Err(ApiError::RemovalDisabled)
 }
 
-/// The pre-B1 removal implementation, kept for the B2/B3 fix. Dead code
-/// while removal is off (B1).
+/// The K3 removal implementation (build_removal_ops + commit_removal,
+/// one transaction). Dead code while removal is off (K8): it goes live
+/// only when the signed revocation record (R-0107/R-0120) lands.
 #[allow(dead_code)]
 fn share_remove_member_impl(
     state: &AppState,

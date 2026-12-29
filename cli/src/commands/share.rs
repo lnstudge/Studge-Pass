@@ -406,15 +406,19 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
 }
 
 pub fn remove(vault: String, member: String, wraps: Vec<String>) -> Result<()> {
-    // B1 (founder): member removal is turned OFF until the key-epoch
-    // retention fix (B2) and the single-transaction write (B3) land.
-    // This returns before App::new, so nothing is read or written.
+    // K8 (founder): member removal stays OFF. K6 showed that a removed
+    // member's post-removal ops still verify and open for the remaining
+    // members (R-0120, docs/THREAT_MODEL.md); the signed revocation record
+    // (R-0107/R-0120, designed with S5/S9) is REQUIRED before removal
+    // ships. The K2/K3 machinery behind remove_impl has landed. This
+    // returns before App::new, so nothing is read or written.
     let _ = (vault, member, wraps);
     Err(anyhow::anyhow!("Removing a member is not available yet"))
 }
 
-/// The pre-B1 removal implementation, kept for the B2/B3 fix. Dead code
-/// while removal is off (B1).
+/// The K3 removal implementation (build_removal_ops + commit_removal,
+/// one transaction). Dead code while removal is off (K8): it goes live
+/// only when the signed revocation record (R-0107/R-0120) lands.
 #[allow(dead_code)]
 fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> {
     let app = App::new()?;
@@ -520,7 +524,7 @@ fn remove_impl(vault: String, member: String, wraps: Vec<String>) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    /// B1: removal is off — it refuses with the clear message before
+    /// K8: removal is off — it refuses with the clear message before
     /// opening the app or the store, so nothing can be written.
     #[test]
     fn remove_is_off_and_writes_nothing() {
