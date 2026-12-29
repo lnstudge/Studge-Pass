@@ -1588,3 +1588,22 @@ with the approved SPEC; the founder approves them by merging PR #47.
   THREAT_MODEL.md change only when each part is approved, before its code.
 - **Options considered:** leaving out account sign-in and the PIN.
 - **Status:** Options requested by founder (2026-12-22). Design details Proposed.
+
+## D-0608 — Ops name their vault key (op schema version 2, `key_id`)
+
+- **Decision:** every newly written op is schema_version 2 and carries a signed
+  `key_id` field: the first 16 bytes of a BLAKE3 derive-key hash with the label
+  `studge/v1/vault-key-id` over `vault_key || vault_id`. Version-1 ops stay
+  valid forever with their old bytes and hash and are always opened with the
+  vault's first key. A client opens an op only with the key whose `key_id`
+  matches and never tries one key after another; a non-matching key gives its
+  own clear error that names no secret. `key_epoch` keeps its present meaning
+  for membership only. SPEC §6.1a and §9.5.
+- **Why:** an epoch number does not name a key — `share add` raises `key_epoch`
+  without creating a new key, and two offline owner devices can create the same
+  number with different keys. Naming the key is what makes "ops written by a
+  removed member after the removal are refused" enforceable.
+- **Options considered:** `key_epoch` in the op (rejected: does not name a
+  key); trying each known key until one opens (rejected: ambiguous errors that
+  look like damaged data and hide which key is missing).
+- **Status:** Approved by founder (2026-12-28).

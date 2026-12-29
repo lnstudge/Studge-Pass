@@ -95,6 +95,32 @@ pub enum CoreError {
     #[error("vault is locked")]
     Locked,
 
+    /// K1 (op format v2): the op names a vault key (key_id) this client
+    /// cannot open it with — the key is missing, or a different key was
+    /// offered. Its own clear error that names no secret and does not look
+    /// like damaged data: the history verifies, the key is absent.
+    #[error("operation needs a vault key this client does not have")]
+    VaultKeyUnavailable,
+
+    /// K2: a stored vault key does not match the key id it is stored
+    /// under, or a different key is already stored under that id — the
+    /// local key store is corrupt or was tampered with. Names no secret.
+    #[error("a stored vault key does not match its key id")]
+    VaultKeyMismatch,
+
+    /// K4: two rotations were made at the same time, neither having seen
+    /// the other, so two held keys are candidates for writing and each
+    /// removed member may hold the other one. The owner must make a new
+    /// rotation before anything new is written; until then writes are
+    /// refused with this clear message instead of guessing.
+    #[error("concurrent key rotations; a new rotation is required before writing")]
+    ConcurrentRotations,
+
+    /// K4: every vault key this client holds was retired by a rotation —
+    /// the client has no current write key (for example a removed member).
+    #[error("no current vault key: every held key was retired by a rotation")]
+    NoCurrentVaultKey,
+
     /// A vault id the account does not hold a key for.
     #[error("unknown vault")]
     UnknownVault,

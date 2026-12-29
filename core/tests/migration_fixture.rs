@@ -70,7 +70,7 @@ fn real_v1_database_migrates_and_syncs_to_a_second_device() {
     ));
     std::fs::copy(fixture, &tmp).expect("copy fixture");
 
-    // 1. The real v1 file opens with this build and is stamped v2; all
+    // 1. The real v1 file opens with this build and is stamped v3; all
     //    v1 data (ops, head) is kept; no sync record existed in v1.
     let (registry, device_a, device_b) = demo_registry();
     let vk = VaultKey::from_bytes([3u8; 32]);
@@ -79,7 +79,7 @@ fn real_v1_database_migrates_and_syncs_to_a_second_device() {
     {
         let store = SqliteStore::open(&tmp).expect("migrated open");
         assert_eq!(store.schema_version().expect("schema"), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2, "this build writes schema v2");
+        assert_eq!(SCHEMA_VERSION, 3, "this build writes schema v3 (K2)");
         assert_eq!(
             store.count_ops(&VAULT).expect("count"),
             6,
@@ -164,5 +164,163 @@ fn real_v1_database_migrates_and_syncs_to_a_second_device() {
         "second device gets every item"
     );
 
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// K2: a storage-schema-v2 database written by the pre-K2 code (main
+/// 392ed63 - the same database code as 18f53ce) migrates to v3 in one
+/// transaction. Its vault-key row carries no key id (computing one needs
+/// the unwrapped key), so it migrates under the legacy sentinel and is
+/// re-keyed at first unlock.
+#[test]
+fn real_v2_database_migrates_and_rekeys_its_vault_key() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/v2-real-database.sqlite"
+    );
+    let mut tmp = std::env::temp_dir();
+    tmp.push(format!(
+        "studge-migrate-v2-fixture-{}.sqlite",
+        std::process::id()
+    ));
+    std::fs::copy(fixture, &tmp).expect("copy fixture");
+
+    let (registry, _device_a, _device_b) = demo_registry();
+    let ak = studge_core::crypto::keys::AccountKey::from_bytes([5u8; 32]);
+    let vk = VaultKey::from_bytes([3u8; 32]);
+    let expected_kid = studge_core::crypto::keys::vault_key_id(&vk, &VAULT);
+
+    {
+        let mut store = SqliteStore::open(&tmp).expect("migrated open");
+        assert_eq!(store.schema_version().expect("schema"), 3, "stamped v3");
+        assert_eq!(
+            store.count_ops(&VAULT).expect("count"),
+            2,
+            "both v2 ops kept"
+        );
+        assert!(
+            store.get_head(&VAULT).expect("head").is_some(),
+            "v2 head kept"
+        );
+
+        // The pre-v3 key row migrated under the legacy sentinel.
+        let rows = store.list_vault_keys(&VAULT).expect("list keys");
+        assert_eq!(rows.len(), 1, "one key row");
+        assert_eq!(
+            rows[0].0,
+            studge_core::storage::LEGACY_VAULT_KEY_ID,
+            "legacy sentinel"
+        );
+
+        // Build the DAG from the migrated ops (signed by the demo device).
+        let mut dag = Dag::new(VAULT);
+        for op in store.list_ops(&VAULT).expect("list ops") {
+            dag.add(op, &registry).expect("op verifies after migration");
+        }
+
+        // First unlock: the ring unwraps the row, recomputes its key id and
+        // re-keys it in one transaction.
+        let ring = studge_core::oplog::load_vault_keyring(&mut store, &ak, &VAULT, &dag)
+            .expect("load keyring");
+        assert_eq!(
+            ring.key_ids(),
+            vec![expected_kid],
+            "re-keyed under the computed id"
+        );
+
+        let rows = store.list_vault_keys(&VAULT).expect("list after rekey");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, expected_kid, "sentinel row replaced");
+        assert!(
+            store
+                .get_vault_key(&VAULT, &studge_core::storage::LEGACY_VAULT_KEY_ID)
+                .expect("sentinel gone")
+                .is_none(),
+            "no row left under the sentinel"
+        );
+
+        // The migrated vault materialises through the ring (the fixture ops
+        // are version-1 ops, so this also exercises first-key identification
+        // from the genesis op).
+        let state = materialise(&dag, &ring).expect("materialise migrated vault");
+        assert_eq!(
+            expected_titles(&state),
+            vec!["Fixture V2 Item".to_string()],
+            "the migrated item is readable"
+        );
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// K2: the v2 -> v3 migration runs in ONE transaction. A fault in the
+/// middle (here: a conflicting table name that makes the ALTER TABLE
+/// fail) must leave the old database completely unchanged.
+#[test]
+fn a_fault_in_the_middle_of_the_migration_leaves_the_old_database_unchanged() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/v2-real-database.sqlite"
+    );
+    let mut tmp = std::env::temp_dir();
+    tmp.push(format!(
+        "studge-migrate-v2-fault-{}.sqlite",
+        std::process::id()
+    ));
+    std::fs::copy(fixture, &tmp).expect("copy fixture");
+
+    // Inject the fault: a table that collides with the migration's
+    // temporary rename target.
+    {
+        let conn = rusqlite::Connection::open(&tmp).expect("open raw");
+        conn.execute_batch("CREATE TABLE vault_keys_pre_v3 (x INTEGER);")
+            .expect("inject fault");
+    }
+
+    // The migration must fail...
+    assert!(
+        SqliteStore::open(&tmp).is_err(),
+        "migration must fail on the injected fault"
+    );
+
+    // ...and leave the old database completely unchanged.
+    {
+        let conn = rusqlite::Connection::open(&tmp).expect("open raw");
+        let version: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("version");
+        assert_eq!(version, 2u32.to_be_bytes().to_vec(), "still stamped v2");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(vault_keys)")
+            .expect("pragma");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("cols")
+            .map(|c| c.expect("col"))
+            .collect();
+        assert_eq!(
+            cols,
+            vec!["vault_id".to_string(), "envelope".to_string()],
+            "old vault_keys shape kept"
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ops", [], |r| r.get(0))
+            .expect("ops");
+        assert_eq!(n, 2, "ops untouched");
+        let keys: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vault_keys", [], |r| r.get(0))
+            .expect("keys");
+        assert_eq!(keys, 1, "key row untouched");
+        // Remove the fault again.
+        conn.execute_batch("DROP TABLE vault_keys_pre_v3;")
+            .expect("remove fault");
+    }
+
+    // With the fault gone the same file migrates cleanly.
+    let store = SqliteStore::open(&tmp).expect("migrated open after fault removed");
+    assert_eq!(store.schema_version().expect("schema"), 3);
     let _ = std::fs::remove_file(&tmp);
 }

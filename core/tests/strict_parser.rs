@@ -115,6 +115,10 @@ fn oplog_stored_op_round_trips() {
         OpKind::Create,
         Some(ITEM),
         payload,
+        studge_core::crypto::keys::vault_key_id(
+            &studge_core::crypto::keys::VaultKey::from_bytes([0x55; 32]),
+            &VAULT,
+        ),
     )
     .expect("op");
     let stored = op
@@ -268,6 +272,10 @@ fn relay_ops_push_array_round_trips() {
         OpKind::Create,
         Some(ITEM),
         payload,
+        studge_core::crypto::keys::vault_key_id(
+            &studge_core::crypto::keys::VaultKey::from_bytes([0x55; 32]),
+            &VAULT,
+        ),
     )
     .expect("op");
     let stored = op

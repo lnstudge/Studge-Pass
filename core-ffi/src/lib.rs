@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
-use studge_core::crypto::keys::{unwrap_vault_key, AccountKey, VaultKey};
+use studge_core::crypto::keys::AccountKey;
 use studge_core::crypto::secret_key::SecretKey;
 use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
 use studge_core::health::sites::{verify_dataset, SiteDataset, SITES_SIGNING_PUBLIC_KEY};
@@ -60,7 +60,7 @@ fn now_unix_seconds() -> u64 {
 /// update or delete on a conflicted item would silently pick a side, so every
 /// client refuses it with a clear error.
 fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> FResult<()> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(FfiError::from)?;
     if materialised.is_conflicted(id) {
         return Err(FfiError::ItemConflicted);
     }
@@ -295,13 +295,26 @@ struct ConfigView {
     identity_public: String,
 }
 
+/// One vault-key row in a persistence snapshot (K2). The untagged enum
+/// keeps snapshots written before K2 opening: the two-string form carries
+/// no key id and imports under `LEGACY_VAULT_KEY_ID`, re-keyed at first
+/// unlock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum VaultKeyEntry {
+    Legacy(String, String),
+    Keyed(String, String, String),
+}
+
 /// Persistence snapshot: ciphertext and non-secret metadata only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoreSnapshot {
     ops: Vec<(String, String)>,
     heads: Vec<(String, String)>,
     bundles: Vec<(String, String)>,
-    vault_keys: Vec<(String, String)>,
+    /// Wrapped vault keys (K2). See [`VaultKeyEntry`].
+    #[serde(default)]
+    vault_keys: Vec<VaultKeyEntry>,
     meta: Vec<(String, String)>,
     /// Accepted-op marks (S2-C.6): (vault_id hex, op hash hex). Absent in
     /// snapshots written before A3; the serde default keeps them opening.
@@ -343,8 +356,12 @@ fn export_store_from(app: &App) -> FResult<String> {
                 hex(&record.to_cbor().map_err(FfiError::from)?),
             ));
         }
-        if let Some(env) = store.get_vault_key(&vid).map_err(FfiError::from)? {
-            vault_keys.push((vid_hex, hex(&env.to_cbor().map_err(FfiError::from)?)));
+        for (key_id, env) in store.list_vault_keys(&vid).map_err(FfiError::from)? {
+            vault_keys.push(VaultKeyEntry::Keyed(
+                vid_hex.clone(),
+                hex(&key_id),
+                hex(&env.to_cbor().map_err(FfiError::from)?),
+            ));
         }
     }
     let mut bundles = Vec::new();
@@ -414,13 +431,25 @@ fn import_store_into(app: &mut App, json: &str) -> FResult<()> {
             .map_err(FfiError::from)?;
         store.put_bundle(&bundle).map_err(FfiError::from)?;
     }
-    for (vid_hex, cbor_hex) in &snap.vault_keys {
+    for entry in &snap.vault_keys {
+        let (vid_hex, key_id_hex, cbor_hex) = match entry {
+            VaultKeyEntry::Legacy(vid_hex, cbor_hex) => (vid_hex, None, cbor_hex),
+            VaultKeyEntry::Keyed(vid_hex, kid_hex, cbor_hex) => (vid_hex, Some(kid_hex), cbor_hex),
+        };
         let vid: [u8; 16] = hex_decode(vid_hex)?
             .try_into()
             .map_err(|_| FfiError::Internal)?;
+        let key_id: [u8; 16] = match key_id_hex {
+            Some(kid_hex) => hex_decode(kid_hex)?
+                .try_into()
+                .map_err(|_| FfiError::Internal)?,
+            None => studge_core::storage::LEGACY_VAULT_KEY_ID,
+        };
         let env = studge_core::crypto::aead::Envelope::from_cbor(&hex_decode(cbor_hex)?)
             .map_err(FfiError::from)?;
-        store.put_vault_key(&vid, &env).map_err(FfiError::from)?;
+        store
+            .put_vault_key(&vid, &key_id, &env)
+            .map_err(FfiError::from)?;
     }
     for (key, value_hex) in &snap.meta {
         if key == studge_core::storage::META_SCHEMA_VERSION {
@@ -488,7 +517,7 @@ fn put_config(app: &mut App, cfg: &ConfigView) -> FResult<()> {
 
 struct VaultCtx {
     vault_id: [u8; 16],
-    vk: VaultKey,
+    ring: studge_core::oplog::VaultKeyRing,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
 }
@@ -567,16 +596,15 @@ fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
         .map_err(FfiError::from)?
         .ok_or(FfiError::NoAccount)?;
     let account_key = session.account_key();
-    let vk_env = app
-        .store
-        .get_vault_key(&session.vault_id)
-        .map_err(FfiError::from)?
-        .ok_or(FfiError::NoAccount)?;
-    let vk = unwrap_vault_key(&account_key, &session.vault_id, &vk_env).map_err(FfiError::from)?;
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(FfiError::from)?;
     let vault_id = session.vault_id;
     let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
+    // K2: load every stored vault key (verified against its key id); each
+    // op opens with the key it names.
+    let ring =
+        studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vault_id, &dag)
+            .map_err(FfiError::from)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
@@ -592,7 +620,7 @@ fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
         session,
         VaultCtx {
             vault_id,
-            vk,
+            ring,
             devices,
             dag,
         },
@@ -600,7 +628,7 @@ fn open_vault(app: &mut App) -> FResult<(Session, VaultCtx)> {
 }
 
 fn refresh_items(app: &mut App, ctx: &VaultCtx) -> FResult<()> {
-    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+    let materialised = materialise(&ctx.dag, &ctx.ring).map_err(FfiError::from)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
     if let Some(session) = app.session.as_mut() {
         session.items = items;
@@ -619,8 +647,14 @@ fn commit_op(
     let now = now_ts()?;
     let parents = ctx.dag.heads();
     let lamport = ctx.dag.lamport_max() + 1;
-    let envelope = Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, kind, payload)
-        .map_err(FfiError::from)?;
+    let envelope = Op::seal_payload(
+        ctx.ring.write_key().map_err(FfiError::from)?,
+        &ctx.vault_id,
+        &item_id,
+        kind,
+        payload,
+    )
+    .map_err(FfiError::from)?;
     let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(FfiError::from)?;
     let device_key = session.device_key();
     let stored = Op::new(
@@ -633,6 +667,10 @@ fn commit_op(
         kind,
         Some(item_id),
         envelope,
+        studge_core::crypto::keys::vault_key_id(
+            ctx.ring.write_key().map_err(FfiError::from)?,
+            &ctx.vault_id,
+        ),
     )
     .map_err(FfiError::from)?
     .sign(&device_key)
@@ -832,12 +870,16 @@ impl VaultClient {
             let _cert = account
                 .certify_device(device_id, device_key.public_bytes(), &now)
                 .map_err(FfiError::from)?;
-            let (vault_id, _vk, vk_env) = account.create_vault().map_err(FfiError::from)?;
+            let (vault_id, vk, vk_env) = account.create_vault().map_err(FfiError::from)?;
             bundle = account.seal().map_err(FfiError::from)?;
 
             app.store.put_bundle(&bundle).map_err(FfiError::from)?;
             app.store
-                .put_vault_key(&vault_id, &vk_env)
+                .put_vault_key(
+                    &vault_id,
+                    &studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
+                    &vk_env,
+                )
                 .map_err(FfiError::from)?;
             let account_id_hex = hex(bundle.account_id());
             put_config(
@@ -890,16 +932,14 @@ impl VaultClient {
                 .map_err(|_| FfiError::WrongCredentials)?;
             let account_key = AccountKey::from_bytes(account.account_key_bytes());
             let account_key_bytes = Zeroizing::new(account.account_key_bytes());
-            let vk_env = app
-                .store
-                .get_vault_key(&vid)
-                .map_err(FfiError::from)?
-                .ok_or(FfiError::NoAccount)?;
-            let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(FfiError::from)?;
             let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
                 .map_err(FfiError::from)?;
             let (dag, rejected_ops) = load_dag(&mut app.store, vid, &devices)?;
-            let materialised = materialise(&dag, &vk).map_err(FfiError::from)?;
+            // K2: load every stored vault key (verified against its key id).
+            let ring =
+                studge_core::oplog::load_vault_keyring(&mut app.store, &account_key, &vid, &dag)
+                    .map_err(FfiError::from)?;
+            let materialised = materialise(&dag, &ring).map_err(FfiError::from)?;
             let items: Vec<Item> = materialised.items().cloned().collect();
             let account_id_hex = cfg.account_id.clone();
             app.session = Some(Session {
@@ -1505,6 +1545,7 @@ mod tests {
             OpKind::Create,
             Some(item),
             env,
+            studge_core::crypto::keys::vault_key_id(&vk, &vault),
         )
         .expect("op")
         .sign(&device_a)
@@ -1582,11 +1623,11 @@ mod tests {
                     "the fixture ops survived"
                 );
                 assert!(app.store.get_head(&vid).map_err(FfiError::from)?.is_some());
-                assert!(app
+                assert!(!app
                     .store
-                    .get_vault_key(&vid)
+                    .list_vault_keys(&vid)
                     .map_err(FfiError::from)?
-                    .is_some());
+                    .is_empty());
                 let cfg = get_config(app)?.ok_or(FfiError::NoAccount)?;
                 let aid: [u8; 16] = hex_decode(&cfg.account_id)?
                     .try_into()
@@ -1941,9 +1982,14 @@ mod tests {
                 item.set_field("title", title, &now)
                     .map_err(FfiError::from)?;
                 let payload = item.to_payload_bytes().map_err(FfiError::from)?;
-                let envelope =
-                    Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
-                        .map_err(FfiError::from)?;
+                let envelope = Op::seal_payload(
+                    ctx.ring.write_key().map_err(FfiError::from)?,
+                    &ctx.vault_id,
+                    &item_id,
+                    OpKind::Update,
+                    &payload,
+                )
+                .map_err(FfiError::from)?;
                 let op_id: [u8; 16] =
                     studge_core::crypto::random::array().map_err(FfiError::from)?;
                 let stored = Op::new(
@@ -1956,6 +2002,10 @@ mod tests {
                     OpKind::Update,
                     Some(item_id),
                     envelope,
+                    studge_core::crypto::keys::vault_key_id(
+                        ctx.ring.write_key().map_err(FfiError::from)?,
+                        &ctx.vault_id,
+                    ),
                 )
                 .map_err(FfiError::from)?
                 .sign(&session.device_key())
@@ -1998,7 +2048,7 @@ mod tests {
         client
             .with_app(|app| {
                 let (_, ctx) = open_vault(app)?;
-                let state = materialise(&ctx.dag, &ctx.vk).map_err(FfiError::from)?;
+                let state = materialise(&ctx.dag, &ctx.ring).map_err(FfiError::from)?;
                 let conflict = state
                     .conflicts()
                     .iter()
@@ -2059,6 +2109,7 @@ mod tests {
                 OpKind::Create,
                 Some(item),
                 env,
+                studge_core::crypto::keys::vault_key_id(&vk, &vault),
             )
             .expect("op")
             .sign(signer)
@@ -2128,5 +2179,108 @@ mod tests {
             dag4.has(&genesis_hash),
             "the removed device's accepted op survived the reopen"
         );
+    }
+
+    /// K2: a REAL pre-K2 snapshot export (written by the old code at main
+    /// 392ed63; fixture tests/fixtures/pre-k2-snapshot.json) imports into a
+    /// new client, and its key rows - which carry no key id - land under
+    /// the legacy sentinel, ready to be re-keyed at first unlock.
+    #[test]
+    fn pre_k2_snapshot_imports_under_the_legacy_sentinel() {
+        let old_snap = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pre-k2-snapshot.json"
+        ))
+        .expect("read pre-K2 fixture");
+        // The fixture really is the old shape: two-string vault_keys rows.
+        let value: serde_json::Value = serde_json::from_str(&old_snap).expect("parse");
+        let entries = value["vault_keys"].as_array().expect("vault_keys");
+        assert!(!entries.is_empty(), "fixture has key rows");
+        for entry in entries {
+            assert_eq!(
+                entry.as_array().expect("row").len(),
+                2,
+                "old two-string shape"
+            );
+        }
+
+        let fresh = VaultClient::new();
+        fresh.import_store(old_snap).expect("import old snapshot");
+        assert!(fresh.has_account());
+        fresh
+            .with_app(|app| {
+                let cfg = get_config(app)?.ok_or(FfiError::NoAccount)?;
+                let vid: [u8; 16] = hex_decode(&cfg.vault_id)?
+                    .try_into()
+                    .map_err(|_| FfiError::Internal)?;
+                let rows = app.store.list_vault_keys(&vid).map_err(FfiError::from)?;
+                assert_eq!(rows.len(), 1, "one key row imported");
+                assert_eq!(
+                    rows[0].0,
+                    studge_core::storage::LEGACY_VAULT_KEY_ID,
+                    "old rows import under the legacy sentinel"
+                );
+                Ok(())
+            })
+            .expect("sentinel rows");
+    }
+
+    /// K2: an old-SHAPED snapshot (vault_keys rows without a key id, exactly
+    /// what the pre-K2 exporter wrote for the same store state) unlocks in a
+    /// new client: the sentinel rows are re-keyed at first unlock and the
+    /// items are readable.
+    #[test]
+    fn old_shaped_snapshot_unlocks_and_rekeys() {
+        let (client, init) = unlocked_client();
+        client
+            .add_item(login_input("Demo Bank", &demo_value()))
+            .expect("add");
+        let snap = client.export_store().expect("export");
+
+        // Rewrite the vault_keys entries to the pre-K2 two-string shape.
+        // Every other part of the snapshot is format-identical between old
+        // and new code, so this is byte-identical to an old export of the
+        // same store state.
+        let mut value: serde_json::Value = serde_json::from_str(&snap).expect("parse");
+        let entries = value["vault_keys"].as_array_mut().expect("vault_keys");
+        assert!(!entries.is_empty());
+        for entry in entries.iter_mut() {
+            let row = entry.as_array_mut().expect("row");
+            assert_eq!(row.len(), 3, "new shape carries the key id");
+            row.remove(1);
+        }
+        let old_shaped = serde_json::to_string(&value).expect("old-shaped snapshot");
+
+        let fresh = VaultClient::new();
+        fresh.import_store(old_shaped).expect("import");
+        let status = fresh
+            .unlock(demo_value(), init.secret_key.clone())
+            .expect("unlock");
+        assert!(status.unlocked);
+        fresh
+            .set_device_seed(init.device_seed.clone())
+            .expect("seed");
+        assert_eq!(
+            fresh.list_items().expect("list").len(),
+            1,
+            "items readable after re-key"
+        );
+
+        fresh
+            .with_app(|app| {
+                let session = app.session.as_ref().ok_or(FfiError::Locked)?;
+                let rows = app
+                    .store
+                    .list_vault_keys(&session.vault_id)
+                    .map_err(FfiError::from)?;
+                assert_eq!(rows.len(), 1);
+                assert_ne!(
+                    rows[0].0,
+                    studge_core::storage::LEGACY_VAULT_KEY_ID,
+                    "re-keyed at first unlock"
+                );
+                Ok(())
+            })
+            .expect("re-keyed rows");
     }
 }

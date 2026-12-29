@@ -53,15 +53,6 @@ pub fn load_items(app: &App, cfg: &Config) -> Result<(Vec<Item>, [u8; 16])> {
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .context("no bundle")?;
 
-    // open vault key using account_key directly (no MUK needed)
-    let vk_env = store
-        .get_vault_key(&vid)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .context("no vault key")?;
-    // unwrap vault key manually via core helper that takes AccountKey
-    let vk = studge_core::crypto::keys::unwrap_vault_key(&account_key, &vid, &vk_env)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
     // build dag (1.7: rejected ops are counted and surfaced, never silently
     // dropped; accepted marks are honoured so a removed device's accepted
     // ops stay visible)
@@ -73,7 +64,11 @@ pub fn load_items(app: &App, cfg: &Config) -> Result<(Vec<Item>, [u8; 16])> {
             "warning: {rejected} op(s) failed verification and were not loaded; they remain on disk"
         );
     }
-    let state = materialise(&dag, &vk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // K2: every stored vault key is unwrapped and verified against its key
+    // id (legacy rows are re-keyed); each op opens with the key it names.
+    let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vid, &dag)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let state = materialise(&dag, &ring).map_err(|e| anyhow::anyhow!("{e}"))?;
     let items: Vec<Item> = state.items().cloned().collect();
     let _ = bundle;
     Ok((items, vid))
@@ -218,6 +213,7 @@ mod tests {
                 OpKind::Create,
                 Some(self.item),
                 env,
+                studge_core::crypto::keys::vault_key_id(&self.vk, &self.vault),
             )
             .expect("op")
             .sign(signer)

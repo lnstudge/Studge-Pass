@@ -35,6 +35,10 @@ pub const ITEM_FIELD: &str = "studge/v1/item-field";
 /// Operation payload key derived from the VK (salt: vault id).
 pub const OP_PAYLOAD: &str = "studge/v1/op-payload";
 
+/// Vault-key identifier (K1, op format v2): BLAKE3 derive-key context for
+/// key_id = first 16 bytes of the hash over the vault key and the vault id.
+pub const VAULT_KEY_ID: &str = "studge/v1/vault-key-id";
+
 /// HPKE `info` context for a shared vault key (Phase 11).
 pub const VK_SHARE: &str = "studge/v1/vk-share";
 

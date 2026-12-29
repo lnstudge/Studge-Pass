@@ -49,7 +49,6 @@ export function Share({
   const [newMember, setNewMember] = useState("");
   const [newMemberFp, setNewMemberFp] = useState("");
   const [newMemberRole, setNewMemberRole] = useState("editor");
-  const [removeWraps, setRemoveWraps] = useState("");
   const [busy, setBusy] = useState(false);
 
   const run = async (f: () => Promise<void>) => {
@@ -83,16 +82,12 @@ export function Share({
               verified: false,
             }))}
             canManage={isOwner}
-            onRemove={(accountId) =>
+            onRemove={() =>
               void run(async () => {
-                // Local-only desktop: the owner pastes each remaining member's
-                // X-Wing pubkey (from their KT entry) as MEMBER=XWING_PUB lines.
-                const wraps = removeWraps
-                  .split("\n")
-                  .map((l) => l.trim())
-                  .filter(Boolean);
-                const o = await api.shareRemoveMember(accountId, wraps);
-                onChanged(o);
+                // B1 (founder): member removal is off until the key-epoch
+                // retention fix lands. Nothing is sent or written; the
+                // screen shows this message through its error path.
+                throw new Error("Removing a member is not available yet");
               })
             }
           />
@@ -125,9 +120,6 @@ export function Share({
                   {t("share.add")}
                 </Button>
               </div>
-              <Field label={t("share.removeWrapsHint")}>
-                <Input value={removeWraps} onChange={(e) => setRemoveWraps(e.target.value)} placeholder={"aa…=bb…"} />
-              </Field>
             </>
           )}
         </div>

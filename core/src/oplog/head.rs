@@ -399,6 +399,7 @@ mod tests {
                 OpKind::Create,
                 Some(ITEM),
                 payload,
+                crate::crypto::keys::vault_key_id(&self.vk, &VAULT),
             )
             .expect("op")
             .sign(&self.device)

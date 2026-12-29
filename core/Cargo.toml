@@ -67,6 +67,9 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 # reqwest removed: moved to studge-sync-transports (D-0501).
 
 [dev-dependencies]
+# Test-only: raw SQL access for the migration fault-injection test (same
+# pinned version as the runtime dependency; no new crate in the tree).
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 proptest = "1.12.0"
 tempfile = "3.23.0"
 # Test-only: pins the X-Wing implementation to the published

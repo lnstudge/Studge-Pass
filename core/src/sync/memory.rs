@@ -234,6 +234,7 @@ mod tests {
             OpKind::Create,
             Some(ITEM),
             payload,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
         )
         .unwrap()
         .sign(device)
@@ -283,6 +284,7 @@ mod tests {
             OpKind::Update,
             Some(ITEM),
             payload2,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
         )
         .unwrap()
         .sign(&device)

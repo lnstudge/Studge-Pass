@@ -48,7 +48,11 @@ pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) 
         .put_bundle(&bundle)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     store
-        .put_vault_key(&vault_id, &vk_env)
+        .put_vault_key(
+            &vault_id,
+            &studge_core::crypto::keys::vault_key_id(&vk, &vault_id),
+            &vk_env,
+        )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // config
