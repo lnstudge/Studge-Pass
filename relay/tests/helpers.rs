@@ -267,6 +267,23 @@ impl TestAccount {
 
     /// Login with an arbitrary auth secret; returns the token or None on 401.
     pub async fn login_secret(&self, relay: &Relay, auth_secret: &[u8]) -> Option<String> {
+        self.login_as_device_secret(relay, &self.device_id, auth_secret)
+            .await
+    }
+
+    /// Login as a specific device (S1 tests enrol a second device directly in
+    /// the store and then log in as it). Returns the token or None on 401.
+    pub async fn login_as_device(&self, relay: &Relay, device_id: &[u8; 16]) -> Option<String> {
+        self.login_as_device_secret(relay, device_id, &self.auth_secret)
+            .await
+    }
+
+    async fn login_as_device_secret(
+        &self,
+        relay: &Relay,
+        device_id: &[u8; 16],
+        auth_secret: &[u8],
+    ) -> Option<String> {
         let (credential_request, client_state) =
             opaque::client_login_start(auth_secret).expect("login start");
         let resp: Value = relay
@@ -274,7 +291,7 @@ impl TestAccount {
             .post(relay.url("/v1/login/start"))
             .json(&json!({
                 "account_id": hex_id(&self.account_id),
-                "device_id": hex_id(&self.device_id),
+                "device_id": hex_id(device_id),
                 "credential_request": b64(&credential_request),
             }))
             .send()
@@ -299,7 +316,7 @@ impl TestAccount {
             .post(relay.url("/v1/login/finish"))
             .json(&json!({
                 "account_id": hex_id(&self.account_id),
-                "device_id": hex_id(&self.device_id),
+                "device_id": hex_id(device_id),
                 "credential_finalization": b64(&finalization),
             }))
             .send()

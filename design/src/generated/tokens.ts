@@ -21,7 +21,11 @@ export const tokens = {
     "edge": "#DEDFDB",
     "muted": "#EAEAE6",
     "mint": "#E5F3C9",
-    "pure": "#FFFFFF"
+    "pure": "#FFFFFF",
+    "graphite": "#161614",
+    "dusk": "#302C42",
+    "lilac": "#C5B8FF",
+    "scrim": "#0A0A0D8C"
   },
   "font": {
     "family": {
@@ -38,7 +42,15 @@ export const tokens = {
       "xl": "25px",
       "2xl": "31px",
       "3xl": "39px",
-      "4xl": "49px"
+      "4xl": "49px",
+      "overline": "11px",
+      "meta": "13px",
+      "body": "15px",
+      "bodyLarge": "17px",
+      "input": "18px",
+      "title": "22px",
+      "screenTitle": "27px",
+      "code": "48px"
     },
     "weight": {
       "$type": "fontWeight",
@@ -78,6 +90,9 @@ export const tokens = {
     "m": "14px",
     "l": "20px",
     "xl": "26px",
+    "field": "16px",
+    "button": "18px",
+    "sheet": "40px",
     "pill": "999px"
   },
   "elevation": {
@@ -159,7 +174,8 @@ export const tokens = {
     "warningFg": "#FFFFFF",
     "critical": "#B53327",
     "criticalFg": "#FFFFFF",
-    "focusRing": "#5846A0"
+    "focusRing": "#5846A0",
+    "scrim": "#0A0A0D8C"
   }
 } as const;
 
@@ -185,5 +201,6 @@ export const darkColor = {
   "warningFg": "#101112",
   "critical": "#FF9888",
   "criticalFg": "#101112",
-  "focusRing": "#C2BAFF"
+  "focusRing": "#C2BAFF",
+  "scrim": "#0A0A0D8C"
 } as const;

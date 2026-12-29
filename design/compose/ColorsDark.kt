@@ -26,6 +26,10 @@ object StudgeColorsDark {
     val brandMuted = Color(0xFFEAEAE6)
     val brandMint = Color(0xFFE5F3C9)
     val brandPure = Color(0xFFFFFFFF)
+    val brandGraphite = Color(0xFF161614)
+    val brandDusk = Color(0xFF302C42)
+    val brandLilac = Color(0xFFC5B8FF)
+    val brandScrim = Color(0x8C0A0A0D)
     val fontFamilyUi = "Geist"
     val fontFamilyMono = "Geist Mono"
     val fontSizeXs = 12.sp
@@ -36,6 +40,14 @@ object StudgeColorsDark {
     val fontSize2xl = 31.sp
     val fontSize3xl = 39.sp
     val fontSize4xl = 49.sp
+    val fontSizeOverline = 11.sp
+    val fontSizeMeta = 13.sp
+    val fontSizeBody = 15.sp
+    val fontSizeBodyLarge = 17.sp
+    val fontSizeInput = 18.sp
+    val fontSizeTitle = 22.sp
+    val fontSizeScreenTitle = 27.sp
+    val fontSizeCode = 48.sp
     val fontWeightRegular = 400
     val fontWeightMedium = 500
     val fontWeightSemibold = 600
@@ -59,18 +71,21 @@ object StudgeColorsDark {
     val radiusM = 14.dp
     val radiusL = 20.dp
     val radiusXl = 26.dp
+    val radiusField = 16.dp
+    val radiusButton = 18.dp
+    val radiusSheet = 40.dp
     val radiusPill = 999.dp
-    val elevationSmColor = Color(0xFF101112)
+    val elevationSmColor = Color(0x14101112)
     val elevationSmOffsetX = 0.dp
     val elevationSmOffsetY = 1.dp
     val elevationSmBlur = 2.dp
     val elevationSmSpread = 0.dp
-    val elevationMdColor = Color(0xFF101112)
+    val elevationMdColor = Color(0x1F101112)
     val elevationMdOffsetX = 0.dp
     val elevationMdOffsetY = 4.dp
     val elevationMdBlur = 12.dp
     val elevationMdSpread = 0.dp
-    val elevationLgColor = Color(0xFF101112)
+    val elevationLgColor = Color(0x29101112)
     val elevationLgOffsetX = 0.dp
     val elevationLgOffsetY = 12.dp
     val elevationLgBlur = 32.dp
@@ -109,4 +124,5 @@ object StudgeColorsDark {
     val colorCritical = Color(0xFFFF9888)
     val colorCriticalFg = Color(0xFF101112)
     val colorFocusRing = Color(0xFFC2BAFF)
+    val colorScrim = Color(0x8C0A0A0D)
 }

@@ -27,8 +27,10 @@
 
 pub mod engine;
 pub mod memory;
+pub mod state;
 pub mod transport;
 
 pub use engine::SyncEngine;
 pub use memory::MemoryTransport;
+pub use state::SyncStateRecord;
 pub use transport::{SyncError, Transport, VaultOps};
