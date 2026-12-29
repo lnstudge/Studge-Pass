@@ -1671,6 +1671,50 @@ keys only after the waiting period), `GET /v1/emergency/pending`.
 - The relay validates every signature against the account record / KT pins and
   never stores a pad, `S`, a confirmation code, or a request private key.
 
+### 10.12 Verified local backup before first sync (S3, D-0609–D-0614)
+
+The desktop keeps a one-time **verified local backup** of `studge.db`, made
+before the first sync and before any local vault is replaced (sync design §9,
+D-S5). It is a local file only — not cloud, not automatic — and has no screens
+yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
+
+- **Making one (B1):** a consistent snapshot via SQLite's own online backup
+  API — never a copy of the open file — written to a temp file in the same
+  folder (pre-created with the vault's own permissions), flushed, then renamed
+  to a unique `studge-backup-<timestamp>-<random>.db` name. An older backup is
+  never overwritten. The file holds only what the vault DB already stores
+  encrypted (D-0306). The existing `recovery_kit_confirmed` flag must be set
+  first — the required input the later screen collects.
+- **Verification (B2):** the finished file is reopened read-only and must pass
+  SQLite `integrity_check`, the schema-version check, opening with the
+  unlocked vault's keys (same account: the bundle unwraps with the session's
+  account key; same vault: every vault id in the file is the session's),
+  signed-history verification (ops, vault keys, items, the signed local head),
+  and an exact item-count / op-count / Lamport / heads comparison with the
+  live vault. Any failure is a clear error and the file is removed — never a
+  reported success. A verification record is written to the store's meta only
+  after all checks pass.
+- **Restore (B3):** the backup is verified first with the same checks on a
+  working copy (the original file is never modified; an older schema migrates
+  there, a newer one is refused). The present vault is kept as
+  `studge.db.pre-restore-<timestamp>-<random>` (never auto-deleted) until the
+  restored vault has opened successfully through the normal unlock path; a
+  failure at any point rolls the present vault back. A different account or
+  vault is refused, and path-like file names are refused.
+- **Server head across restore (B4):** the newest known server head
+  (`pinned_head`, §6.9) survives the restore, kept separate from the local
+  head; a server showing an older history afterwards is still detected as a
+  rollback. Pins that cannot be ordered (a possible fork) refuse the restore.
+- **Guard (B5):** `require_verified_backup` is the one function the later sync
+  code must call before the first sync or any local-vault replacement; it
+  re-verifies the recorded backup file standalone against its record.
+- **What a local backup does NOT protect against:** a lost or stolen computer
+  (the file sits next to the vault with the same permissions — R-1211), a disk
+  failure that takes both files (R-1212), malware running as the user (A6, out
+  of scope by design, §3), and unsynced local edits made after the backup
+  (they remain only in the kept pre-restore file, D-0612). The recovery kit
+  (§10.1) remains the off-device recovery path.
+
 ## 11. Crypto inventory and versioning
 
 ### 11.1 Inventory

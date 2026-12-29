@@ -1509,3 +1509,113 @@ with the approved SPEC; the founder approves them by merging PR #47.
   key); trying each known key until one opens (rejected: ambiguous errors that
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
+
+## D-0609 — S3 verified local backup uses SQLite's own online backup API
+
+- **Decision:** the desktop local backup (S3, work order 2026-12-30 part B) is
+  a consistent snapshot of `studge.db` taken with SQLite's online backup API
+  (rusqlite's `backup` feature on the already-pinned rusqlite 0.44 — a feature
+  flag, not a new crate), written to a temp file in the same folder, flushed
+  (`sync_all`), then renamed to a unique name. An older backup is never
+  overwritten (unique timestamp+random names, an exists-check before the
+  rename, and `snapshot_to` refuses any target that already holds data). The
+  temp file is pre-created with the vault file's own permissions so the
+  ciphertext is restricted from its first byte.
+- **Why:** copying an open SQLite file can produce a torn mix of pages;
+  `VACUUM INTO` needs an exclusive lock and cannot run alongside writers; the
+  online backup API is SQLite's own answer for a consistent copy of a live
+  database, and it re-copies a source that changes mid-backup (tested:
+  `snapshot_includes_a_write_made_between_steps`).
+- **Options considered:** file copy of the open DB (rejected: torn copies);
+  `VACUUM INTO` (rejected: exclusive lock, no concurrent writers); a new
+  backup crate (rejected: supply-chain surface for something SQLite already
+  does).
+- **Status:** Proposed (S3 draft PR).
+
+## D-0610 — A backup counts only after read-only re-verification against the live vault
+
+- **Decision:** after the snapshot is renamed, the finished file is reopened
+  READ-ONLY and must pass: SQLite `integrity_check`, the schema-version check,
+  opening with the unlocked session's keys (the account bundle must unwrap
+  with the session's account key; every vault id in the file must be the
+  session's vault), signed-history verification (every op into the DAG, every
+  vault key against its key id, every item decrypting, the signed local head
+  verifying and naming only ops in the DAG), and an exact comparison of item
+  count, op count, Lamport clock and DAG heads with the live vault. Any
+  failure removes the file and returns a clear error — never a reported
+  success. A verification record (file name, counts, heads, local head) is
+  written into the live store's meta table only after all checks pass.
+- **Why:** "the file exists" is not "the backup works"; the record lets the
+  later guard re-verify the file standalone (against the record, not the live
+  vault, which may have moved on) and so detect a cut-off or changed file.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0611 — Restore works on a copy, keeps the present vault, and rolls back on any failure
+
+- **Decision:** restore verifies the backup on a working COPY in the same
+  folder (the original backup file is never opened for writing and never
+  modified — it stays the user's untouched recovery evidence; an older schema
+  migrates on the copy, a newer one is refused). The present vault is copied
+  to `studge.db.pre-restore-<timestamp>-<random>` BEFORE the swap and is never
+  auto-deleted. The verified working copy then takes the vault's place by
+  rename (one step on platforms whose rename replaces an existing target —
+  pinned by the core test `rename_replaces_an_existing_file_on_this_platform`;
+  a rename-aside fallback with rollback exists for other platforms). The
+  restored vault must then open successfully through the normal unlock path
+  and match the pre-swap verification; any failure at any point rolls the
+  present vault back to its expected path and resyncs the session. A different
+  account or vault, and an unsupported schema, are refused.
+- **Why:** B3 requires a failure at ANY point to leave the present vault
+  usable; working on a copy plus a keep-copy plus rollback gives that without
+  ever deleting user data.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0612 — A restore keeps the newest known server head, separate from the local head
+
+- **Decision:** the sync-state `pinned_head` (S2-C.1) is the newest known
+  SERVER head and stays strictly separate from the local head (heads table).
+  On restore, the pinned heads of the present vault and of the backup are both
+  read (each verified against its own store's account bundle; unreadable or
+  unverifiable data is treated as absent — a restore must remain possible
+  exactly when the present vault is damaged, and unverifiable data is never
+  kept). The strictly newer head (by op count and Lamport clock) is written
+  into the restored vault's sync state; heads that cannot be ordered (equal
+  counters, different hashes — a possible fork) REFUSE the restore before any
+  file is touched. Unsynced local ops (the pending queue) are NOT merged: they
+  remain in the kept pre-restore file.
+- **Why:** B4 — a restore must never make the client forget what it has seen
+  from the server, so a server showing an older history afterwards is still
+  detected as a rollback (`check_head_update` → `RollbackDetected`, tested in
+  `server_rollback_after_a_restore_is_still_detected`). Merging pending ops
+  would need re-verification against the restored history; deferring that is
+  the safest undoable choice and is listed for the founder.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0613 — One guard function for the later sync code, re-verifying against the record
+
+- **Decision:** `require_verified_backup(state, operation)` is the one backend
+  guard the later sync code must call before the first sync and before any
+  local-vault replacement. It refuses unless a verification record for this
+  vault exists in the store's meta, the named file exists, and the file
+  re-verifies standalone on a working copy (older schemas may migrate there)
+  with counts and heads matching the RECORD — not the live vault, which may
+  have moved on since the backup. A restore writes a fresh record for the file
+  it restored from, so the guard passes after a restore.
+- **Why:** B5; checking against the record (not the live vault) is what makes
+  "the user edited items after the backup" not lock the guard forever, while
+  still detecting a cut-off or changed backup file.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0614 — The backup requires the existing recovery-kit-confirmed flag; no screens, no command wiring yet
+
+- **Decision:** `create_verified_backup` refuses unless the existing
+  `recovery_kit_confirmed` config flag (set by `recovery_kit_confirm`) is true
+  — this is the required "recovery kit confirmed" input prepared for the later
+  screen, which needs no new mechanism. The S3 functions are backend-only: no
+  Tauri commands are registered and no screen exists yet; the later screen
+  wires them. Only the latest backup per vault is recorded (older backup files
+  are never deleted but are no longer "the" verified backup for the guard).
+- **Why:** reusing the existing flag avoids a second confirmation mechanism
+  that could drift; keeping the PR backend-only matches the work order ("no
+  new screens… prepare a required input, do not design a screen").
+- **Status:** Proposed (S3 draft PR).
