@@ -59,6 +59,7 @@
     "symbols": "Symbols",
     "regenerate": "Regenerate",
     "copy": "Copy",
+    "generated": "Generated password",
     "passphrase": "Passphrase"
   },
   "import": {

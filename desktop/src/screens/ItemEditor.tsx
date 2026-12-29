@@ -114,9 +114,9 @@ export function ItemEditor({
           />
           {t("editor.favourite")}
         </label>
-        <div className="sd-row" style={{ justifyContent: "flex-end" }}>
-          <Button onClick={onCancel}>{t("editor.cancel")}</Button>
+        <div className="sd-form-actions">
           <Button variant="primary" onClick={save}>{t("editor.save")}</Button>
+          <Button onClick={onCancel}>{t("editor.cancel")}</Button>
         </div>
       </div>
     </Card>

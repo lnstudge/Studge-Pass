@@ -63,7 +63,9 @@ export const Inputs: StoryObj = {
       <Field label="Vault name" error="Name is already used.">
         <Input defaultValue="Personal" invalid />
       </Field>
-      <PasswordField aria-label="Master password" placeholder="Master password" showStrength value="Tr0ub4dor&3-long!" onChange={() => {}} />
+      <Field label="Master password">
+        <PasswordField showStrength value="Tr0ub4dor&3-long!" onChange={() => {}} />
+      </Field>
     </div>
   ),
 };
@@ -215,7 +217,7 @@ export const VaultRows: StoryObj = {
       <VaultListRow title="Tax portal" subtitle="asha@demo.example" />
       <VaultListRow title="Demo Bank" subtitle="user@demo.example" selected trailing={<KeyRound size={16} className="sd-muted" />} />
       <VaultListRow title="Passport" subtitle="Travel documents" trailing={<Badge tone="accent">Secure note</Badge>} />
-      <VaultListRow title="GitHub" subtitle="lnstudge" />
+      <VaultListRow title="GitHub" subtitle="alex.chen@example.com" />
       <VaultListRow title="Very long item title that must ellipsize instead of breaking the layout across two lines" subtitle="a very long subtitle as well" />
     </div>
   ),

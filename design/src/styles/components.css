@@ -51,6 +51,11 @@
 .sd-btn--danger-text:hover { background: var(--color-bg-sunken); border-color: transparent; }
 /* E5: the main action of a form is full width (figma: 328 of the 368 popup). */
 .sd-stack > .sd-btn--primary { width: 100%; }
+/* E5b: form action areas whose main button is wrapped (row or plain div) —
+   the main action is full width and secondary actions sit below it
+   (figma edit-login: "Save changes" full width, red text button below). */
+.sd-form-actions { display: flex; flex-direction: column; gap: var(--space-3); }
+.sd-form-actions .sd-btn--primary { width: 100%; }
 /* E6: desktop pane titles — Geist SemiBold 24px per the export (TOKENS.md). */
 .sd-pane-title {
   margin: 0;

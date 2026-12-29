@@ -32,7 +32,7 @@ function Page({ children }: { children: React.ReactNode }) {
 const demoItems = [
   { id: "1", title: "Demo Bank", sub: "Login" },
   { id: "2", title: "GitHub", sub: "Login" },
-  { id: "3", title: "PAN card", sub: "Identity" },
+  { id: "3", title: "Identity card", sub: "Identity" },
 ];
 
 export const SearchAndList: StoryObj = {
@@ -114,9 +114,9 @@ export const ItemEditor: StoryObj = {
             </Field>
             <Field label="URL"><Input defaultValue="https://demo.example/login" /></Field>
             <Field label="Tags (comma separated)"><Input defaultValue="banking, demo" /></Field>
-            <div className="sd-row" style={{ justifyContent: "flex-end" }}>
-              <Button>Cancel</Button>
+            <div className="sd-form-actions">
               <Button variant="primary">Save</Button>
+              <Button>Cancel</Button>
             </div>
           </div>
         </Card>
@@ -132,7 +132,9 @@ export const Generator: StoryObj = {
         <div className="sd-stack">
           <h2 style={{ margin: 0 }}>Generate password</h2>
           <Field label="Length"><Input type="number" defaultValue="20" /></Field>
-          <PasswordField aria-label="Generated password" showStrength value="kX9!vQ2#mP8$zL4&nR7@wT" onChange={() => {}} />
+          <Field label="Generated password">
+            <PasswordField showStrength value="kX9!vQ2#mP8$zL4&nR7@wT" onChange={() => {}} />
+          </Field>
           <ProgressBar segments={[{ value: 100, color: "var(--color-good)" }]} />
           <div className="sd-row">
             <Button>Regenerate</Button>
@@ -196,7 +198,7 @@ export const Settings: StoryObj = {
             <Field label="Auto-lock after (minutes)"><Input type="number" defaultValue="10" /></Field>
             <Field label="Clipboard clears after (seconds)"><Input type="number" defaultValue="30" /></Field>
             <SelectField label="Theme" value={theme} onValueChange={setTheme} options={[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]} />
-            <div><Button variant="primary">Save</Button></div>
+            <div className="sd-form-actions"><Button variant="primary">Save</Button></div>
           </div>
         </Card>
       </Page>

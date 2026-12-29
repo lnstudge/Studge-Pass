@@ -32,8 +32,8 @@ export default meta;
 
 const demoItems = [
   { id: "1", title: "Demo Bank", sub: "user@demo.example" },
-  { id: "2", title: "GitHub", sub: "lnstudge" },
-  { id: "3", title: "Income tax portal", sub: "PAN AAAA…" },
+  { id: "2", title: "GitHub", sub: "alex.chen@example.com" },
+  { id: "3", title: "Cloud storage", sub: "alex@demo.example" },
   { id: "4", title: "Flight bookings", sub: "user@mail.example" },
 ];
 
@@ -63,8 +63,12 @@ export const Onboarding: StoryObj = {
             <div className="sd-stack">
               <h1 className="sd-page-title">Create your account</h1>
               <p className="sd-muted">The master password never leaves this device. We can't reset it — write it down.</p>
-              <PasswordField aria-label="Master password" placeholder="Master password" showStrength value="" onChange={() => {}} />
-              <PasswordField aria-label="Repeat master password" placeholder="Repeat master password" value="" onChange={() => {}} />
+              <Field label="Master password">
+                <PasswordField showStrength value="" onChange={() => {}} />
+              </Field>
+              <Field label="Repeat master password">
+                <PasswordField value="" onChange={() => {}} />
+              </Field>
               <SwitchField label="Sync with the relay (end-to-end encrypted)" checked onCheckedChange={() => {}} />
               <Button variant="primary" onClick={() => setStep(1)}>Create account</Button>
             </div>
@@ -99,7 +103,9 @@ export const Unlock: StoryObj = {
       <Card style={{ maxWidth: 400, margin: "64px auto" }}>
         <div className="sd-stack">
           <div className="sd-row"><Lock size={20} /><h1 className="sd-page-title">Unlock</h1></div>
-          <PasswordField aria-label="Master password" placeholder="Master password" value="" onChange={() => {}} />
+          <Field label="Master password">
+            <PasswordField value="" onChange={() => {}} />
+          </Field>
           <Banner variant="critical" title="Wrong password">Try again, or use your Secret Key.</Banner>
           <Button variant="primary">Unlock</Button>
           <Button variant="ghost">Use Secret Key instead</Button>
@@ -163,12 +169,14 @@ export const ItemEditor: StoryObj = {
       <div className="sd-stack" style={{ maxWidth: 480 }}>
         <Field label="Title"><Input defaultValue="Demo Bank" /></Field>
         <Field label="Username"><Input defaultValue="user@demo.example" /></Field>
-        <PasswordField aria-label="Password" showStrength value="demo-only-password" onChange={() => {}} />
+        <Field label="Password">
+          <PasswordField showStrength value="demo-only-password" onChange={() => {}} />
+        </Field>
         <Field label="URL"><Input defaultValue="https://demo.example/login" /></Field>
         <SelectField label="Vault" value="personal" onValueChange={() => {}} options={[{ value: "personal", label: "Personal" }, { value: "work", label: "Work" }]} />
-        <div className="sd-row" style={{ justifyContent: "flex-end" }}>
-          <Button>Cancel</Button>
+        <div className="sd-form-actions">
           <Button variant="primary">Save</Button>
+          <Button>Cancel</Button>
         </div>
       </div>
     </Page>
@@ -181,7 +189,9 @@ export const Generator: StoryObj = {
       <Header title="Generate password" />
       <Card style={{ maxWidth: 480 }}>
         <div className="sd-stack">
-          <PasswordField aria-label="Generated password" showStrength value="kX9!vQ2#mP8$zL4&nR7@wT" onChange={() => {}} />
+          <Field label="Generated password">
+            <PasswordField showStrength value="kX9!vQ2#mP8$zL4&nR7@wT" onChange={() => {}} />
+          </Field>
           <ProgressBar segments={[{ value: 100, color: "var(--color-good)" }]} />
           <div className="sd-row">
             <Button>Regenerate</Button>

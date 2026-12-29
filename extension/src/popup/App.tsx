@@ -604,10 +604,9 @@ function Settings({ onBack }: { onBack: () => void }) {
           { value: "dark", label: "Dark" },
         ]}
       />
-      <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
+      <div className="sd-form-actions">
         <Button
           variant="primary"
-          size="sm"
           onClick={async () => {
             await call({ type: "set-settings", settings });
             onBack();
@@ -615,6 +614,7 @@ function Settings({ onBack }: { onBack: () => void }) {
         >
           Save
         </Button>
+        <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
         <Button
           size="sm"
           variant="ghost"
@@ -659,6 +659,7 @@ function Settings({ onBack }: { onBack: () => void }) {
         <Button size="sm" variant="ghost" onClick={onBack}>
           Back
         </Button>
+        </div>
       </div>
     </div>
   );

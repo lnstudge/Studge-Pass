@@ -52,7 +52,7 @@ export function Settings({
             {t("settings.hibpToggle")}
           </label>
         </Field>
-        <div>
+        <div className="sd-form-actions">
           <Button variant="primary" onClick={() => onSave(draft)}>
             {t("settings.save")}
           </Button>
