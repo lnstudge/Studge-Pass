@@ -37,3 +37,7 @@ test-keystore = []
 
 [dev-dependencies]
 tempfile = "3.23.0"
+# Test-only: raw SQL for building an older-schema backup file in the S3
+# restore tests (same pinned version as core's runtime dependency; no new
+# crate in the tree).
+rusqlite = { version = "0.44.0", features = ["bundled"] }

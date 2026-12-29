@@ -33,6 +33,10 @@ use zeroize::Zeroizing;
 
 use crate::keystore;
 
+/// S3 verified local backup (work order 2026-12-30, part B): backend
+/// functions and their tests only — no screens, no sync wiring yet.
+pub mod backup;
+
 /// Errors surfaced to the frontend. Never contain secret material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
@@ -63,6 +67,25 @@ pub enum ApiError {
     /// signed revocation record (R-0107/R-0120, S5/S9) is REQUIRED first.
     #[error("Removing a member is not available yet")]
     RemovalDisabled,
+    /// S3 (B1/B2): the recovery kit must be confirmed before a backup.
+    #[error("confirm your recovery kit before making a backup")]
+    RecoveryKitNotConfirmed,
+    /// S3 (B2/B3): a backup file failed verification — integrity, schema,
+    /// signatures, keys or the content comparison. Never a reported success.
+    #[error("the backup file failed verification")]
+    BackupVerificationFailed,
+    /// S3 (B3): the backup belongs to a different account or vault.
+    #[error("this backup belongs to a different account or vault")]
+    BackupAccountMismatch,
+    /// S3 (B3): the backup's schema version is not supported by this build.
+    #[error("this backup's schema version is not supported by this build")]
+    BackupSchemaUnsupported,
+    /// S3 (B5): the guarded operation requires a verified backup of this vault.
+    #[error("a verified backup of this vault is required first")]
+    NoVerifiedBackup,
+    /// S3 (B3): the name is not a plain backup file of this vault's folder.
+    #[error("not a valid backup file of this vault")]
+    BackupFileInvalid,
 }
 
 impl From<studge_core::CoreError> for ApiError {

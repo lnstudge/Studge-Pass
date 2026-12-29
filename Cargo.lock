@@ -4981,6 +4981,7 @@ dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
  "linux-keyutils-keyring-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "studge-core",
