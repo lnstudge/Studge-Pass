@@ -554,15 +554,4 @@ class AutofillFlowsSmokeTest {
             }
         }
     }
-
-    @Test
-    fun forcedD1Proof_throwaway() {
-        // D1 proof (THROWAWAY commit, removed in the next one): the capture
-        // must write every file to /sdcard so CI's collect-evidence step
-        // pulls them into the uploaded artifact. This test fails on
-        // purpose so the failure-evidence step runs.
-        captureTimeoutEvidence("forced-d1-proof")
-        throw AssertionError("FORCED D1 PROOF - throwaway commit, removed next")
-    }
-
 }
