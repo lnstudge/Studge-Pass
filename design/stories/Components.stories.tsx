@@ -70,6 +70,30 @@ export const Inputs: StoryObj = {
   ),
 };
 
+/** E4 (2026-12-30): every ring size in use (36 row, 64 hero, 112 health)
+ *  x scores 0/34/98/100. visual/score-ring-fit.spec.ts measures that the
+ *  number stays fully inside the ring's inner edge for every combination,
+ *  in both themes. */
+export const ScoreRingFit: StoryObj = {
+  render: () => (
+    <div className="sd-stack" style={{ maxWidth: 480 }}>
+      {[36, 64, 112].map((size) => (
+        <div className="sd-row" key={size} data-ring-size={size}>
+          {[0, 34, 98, 100].map((score) => (
+            <ScoreRing
+              key={score}
+              score={score}
+              size={size}
+              showCaption={false}
+              caption={`Score ${score}`}
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  ),
+};
+
 export const Controls: StoryObj = {
   render: () => {
     const [sync, setSync] = useState(true);

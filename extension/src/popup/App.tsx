@@ -78,6 +78,18 @@ const RECOVERY_STRINGS = {
   armed: "Guardian recovery is armed (epoch {epoch}). {ways} way(s) to unlock.",
 } as const;
 
+// E3f (2026-12-30): labels passed into the shared components come from the
+// app's own text, not from fixed strings inside the components.
+const POPUP_STRINGS = {
+  fill: "Fill",
+  pinned: "Pinned",
+  passwordHidden: "Password hidden",
+} as const;
+
+// E3e: hidden-password dots only on items that have a password (logins);
+// never on notes, cards, passkeys or identity items.
+const hasPassword = (kind: string): boolean => kind === "login";
+
 function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
   const [recovery, setRecovery] = useState<RecoveryStatus | null>(null);
@@ -223,6 +235,10 @@ function MainApp() {
                     title={m.title}
                     username={m.username}
                     favourite={m.favourite}
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
+                    fillLabel={POPUP_STRINGS.fill}
+                    pinnedLabel={POPUP_STRINGS.pinned}
                     onOpen={() => setSelected(m)}
                     onFill={() => void fill(m)}
                   />
@@ -231,10 +247,11 @@ function MainApp() {
                     key={m.id}
                     title={m.title}
                     subtitle={m.username}
-                    dots
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
                     trailing={
                       <Button size="sm" variant="primary" onClick={() => void fill(m)}>
-                        Fill
+                        {POPUP_STRINGS.fill}
                       </Button>
                     }
                     onClick={() => setSelected(m)}
@@ -304,10 +321,11 @@ function MainApp() {
                   <VaultListRow
                     title={m.title}
                     subtitle={m.username || m.urls[0] || m.kind}
-                    dots
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
                     trailing={
                       <>
-                        {m.favourite && <Badge tone="accent">Pinned</Badge>}
+                        {m.favourite && <Badge tone="accent">{POPUP_STRINGS.pinned}</Badge>}
                         {m.has_totp ? <Badge tone="accent">TOTP</Badge> : undefined}
                       </>
                     }

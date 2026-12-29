@@ -25,7 +25,12 @@ export function ScoreRing({ score, caption = "Health score", size = 96, showCapt
         />
       </svg>
       <span className="sd-score-ring-label">
-        <span className="sd-score-ring-value">{clamped}</span>
+        <span
+          className="sd-score-ring-value"
+          style={{ fontSize: Math.max(8, size * 0.24) }}
+        >
+          {clamped}
+        </span>
         {showCaption && <span className="sd-score-ring-caption">{caption}</span>}
       </span>
     </span>

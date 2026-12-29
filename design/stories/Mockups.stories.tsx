@@ -20,7 +20,7 @@ import {
   rfc6238TestSecret,
   VaultListRow,
 } from "../src/index";
-import { ArrowLeft, KeyRound, Lock, Plus, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Copy, KeyRound, Lock, Plus, ShieldCheck } from "lucide-react";
 
 // Full-page mockups with DEMO data only. Each story has a desktop and a
 // 360px extension-popup variant via the viewportWidth parameter.
@@ -254,9 +254,15 @@ export const CardsRows: StoryObj = {
           title="GitHub"
           username="alex.chen@example.com"
           favourite
+          dots
           score={98}
           onOpen={() => {}}
           onFill={() => {}}
+          actions={
+            <IconButton label="Copy password">
+              <Copy size={18} />
+            </IconButton>
+          }
         />
         <div role="list" aria-label="Vault" className="sd-list">
           <div role="listitem">
@@ -281,7 +287,8 @@ export const CardsRows: StoryObj = {
 };
 
 // 360px extension-popup variants of every mockup.
-export const PopupOnboarding: StoryObj = { ...Onboarding, parameters: { viewportWidth: 360 } };export const PopupUnlock: StoryObj = { ...Unlock, parameters: { viewportWidth: 360 } };
+export const PopupOnboarding: StoryObj = { ...Onboarding, parameters: { viewportWidth: 360 } };
+export const PopupUnlock: StoryObj = { ...Unlock, parameters: { viewportWidth: 360 } };
 export const PopupVaultList: StoryObj = { ...VaultList, parameters: { viewportWidth: 360 } };
 export const PopupItemDetail: StoryObj = { ...ItemDetail, parameters: { viewportWidth: 360 } };
 export const PopupItemEditor: StoryObj = { ...ItemEditor, parameters: { viewportWidth: 360 } };

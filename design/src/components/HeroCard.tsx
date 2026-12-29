@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Pin } from "lucide-react";
+import { LogIn, Pin } from "lucide-react";
 import { cx } from "../lib/cx";
 import { MonogramAvatar } from "./MonogramAvatar";
 import { ScoreRing } from "./ScoreRing";
@@ -14,12 +14,19 @@ export interface HeroCardProps {
    *  function exists. */
   onFill?: () => void;
   fillLabel?: string;
+  pinnedLabel?: string;
+  /** Hidden-password dots in the body. Only pass when the item has a
+   *  password (E3e: never on notes or cards). */
+  dots?: boolean;
+  /** Accessible name of the dots (each app passes its own text). */
+  dotsLabel?: string;
   /** Renders the score ring in the body. Only pass when per-item score data
    *  exists. */
   score?: number;
   /** Makes the title area a button that selects/opens the item. */
   onOpen?: () => void;
-  /** Extra content in the body actions row (e.g. a copy button). */
+  /** Extra content in the body actions row, between the dots and the ring
+   *  (e.g. a copy button, as in the design). */
   actions?: ReactNode;
   className?: string;
 }
@@ -36,6 +43,9 @@ export function HeroCard({
   favourite = false,
   onFill,
   fillLabel = "Fill",
+  pinnedLabel = "Pinned",
+  dots = false,
+  dotsLabel = "Password hidden",
   score,
   onOpen,
   actions,
@@ -69,19 +79,22 @@ export function HeroCard({
         {favourite && !onFill && (
           <span className="sd-pill-dark sd-pill-static">
             <Pin size={13} aria-hidden="true" />
-            Pinned
+            {pinnedLabel}
           </span>
         )}
         {onFill && (
           <button type="button" className="sd-pill-dark" onClick={onFill}>
+            <LogIn size={14} aria-hidden="true" />
             {fillLabel}
           </button>
         )}
       </div>
       <div className="sd-hero-card-body">
-        <span className="sd-password-dots" role="img" aria-label="Password hidden">
-          •••• ••••
-        </span>
+        {dots && (
+          <span className="sd-password-dots" role="img" aria-label={dotsLabel}>
+            ●●●● ●●●●
+          </span>
+        )}
         <span className="sd-hero-card-actions">
           {actions}
           {typeof score === "number" && (

@@ -85,7 +85,8 @@ export function VaultList({
                 subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
                 selected={i === activeIndex}
                 feature={i === featured}
-                dots
+                dots={item.kind === "login"}
+                dotsLabel={t("vault.passwordHidden")}
                 onClick={() => onSelect(item.id)}
                 trailing={
                   <>

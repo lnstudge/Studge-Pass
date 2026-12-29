@@ -509,7 +509,7 @@
   align-items: center;
   line-height: var(--font-line-height-tight);
 }
-.sd-score-ring-value { font-size: var(--font-size-xl); font-weight: var(--font-weight-semibold); letter-spacing: var(--font-letter-spacing-tight); }
+.sd-score-ring-value { font-weight: var(--font-weight-semibold); letter-spacing: var(--font-letter-spacing-tight); }
 .sd-score-ring-caption { max-width: 8ch; text-align: center; font-size: var(--font-size-xs); color: var(--color-fg-muted); }
 
 .sd-progress { display: flex; height: 8px; border-radius: var(--radius-pill); overflow: hidden; background: var(--color-line); }
@@ -605,9 +605,9 @@
   background-image: repeating-radial-gradient(
     circle at 85% 60%,
     transparent 0,
-    transparent 18px,
-    rgba(16, 17, 18, 0.06) 18px,
-    rgba(16, 17, 18, 0.06) 20px
+    transparent 10px,
+    rgba(16, 17, 18, 0.07) 10px,
+    rgba(16, 17, 18, 0.07) 11px
   );
   color: var(--color-accent-fg);
   padding: var(--space-4);
@@ -619,8 +619,19 @@
 .sd-hero-card-head { display: flex; align-items: center; gap: var(--space-3); }
 .sd-hero-card-title { font-weight: var(--font-weight-bold); font-size: var(--font-size-lg); line-height: 1.2; }
 .sd-hero-card-sub { font-size: var(--font-size-sm); opacity: 0.75; }
-.sd-hero-card-body { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-3); margin-top: auto; }
+.sd-hero-card-body { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: auto; }
 .sd-hero-card-actions { display: flex; align-items: center; gap: var(--space-2); }
+
+/* E3b/c/d (2026-12-30): on the lime hero card the ring and its number are
+   dark in BOTH themes (the design has a dark ring on lime, never a green or
+   teal one), the logo sits on a white tile, and the hidden-password dots are
+   large and centred in line with the ring. */
+.sd-hero-card .sd-score-ring-fg,
+.sd-hero-card .sd-score-ring-fg[data-tone] { stroke: var(--color-accent-fg); }
+.sd-hero-card .sd-score-ring-bg { stroke: rgba(16, 17, 18, 0.16); }
+.sd-hero-card .sd-score-ring-value { color: var(--color-accent-fg); }
+.sd-hero-card .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
+.sd-hero-card .sd-password-dots { font-size: 16px; letter-spacing: 0.25em; }
 
 /* Hidden-password dots: decorative, the accessible name says "hidden". */
 .sd-password-dots {

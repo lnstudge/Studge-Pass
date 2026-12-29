@@ -25,6 +25,7 @@ const componentStories = [
   "components--dialogs",
   "components--domain",
   "components--vault-rows",
+  "components--score-ring-fit",
 ];
 
 const pageStories = [
