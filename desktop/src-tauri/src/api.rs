@@ -2317,6 +2317,16 @@ pub fn emergency_revoke(state: &AppState, grant_hex: &str) -> Result<(), ApiErro
     write_config(&state.home, &cfg)
 }
 
+/// Process-global `STUDGE_HOME` is read by the test keystore at call time,
+/// so every test in this binary that sets it must take this ONE lock.
+/// Per-module locks raced with each other and failed CI on ubuntu
+/// (`restore_upgrades_an_older_schema_and_refuses_a_newer_one` re-unlocked
+/// into another test's keystore home). The S3 backup tests in
+/// `api::backup::tests` take this same lock. Integration-test binaries are
+/// separate processes and keep their own locks.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2327,10 +2337,8 @@ mod tests {
     /// `cargo test -p studge-desktop --features test-keystore`).
     #[cfg(feature = "test-keystore")]
     mod conflict_guard {
+        use super::super::TEST_ENV_LOCK as ENV_LOCK;
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
 
         /// Run-time-built test password (CodeQL: no credential literals).
         fn pw() -> String {
@@ -2420,7 +2428,7 @@ mod tests {
         /// the test-keystore helpers; it belongs to Part B, not A2.)
         #[test]
         fn removal_is_off_and_writes_nothing() {
-            let _guard = ENV_LOCK.lock().expect("env lock");
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("home");
             std::env::set_var("STUDGE_HOME", &home);
@@ -2439,7 +2447,7 @@ mod tests {
 
         #[test]
         fn update_and_delete_refuse_a_conflicted_item() {
-            let _guard = ENV_LOCK.lock().expect("env lock");
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("home");
             std::env::set_var("STUDGE_HOME", &home);

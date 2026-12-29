@@ -691,10 +691,8 @@ pub fn require_verified_backup(
 #[cfg(all(test, feature = "test-keystore"))]
 mod tests {
     use super::*;
+    use crate::api::TEST_ENV_LOCK as ENV_LOCK;
     use crate::api::{add_item, init, list, lock, recovery_kit_confirm, unlock};
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Run-time-built test password (CodeQL: no credential literals).
     fn pw() -> String {
