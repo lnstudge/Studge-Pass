@@ -137,8 +137,6 @@ pub fn apply_membership_op(
     view.apply_membership(&payload, owner_public)
 }
 
-/// Applies a verified `key_rotation` op: checks the epoch rule and returns
-/// the new epoch and the wraps so the caller can unwrap its own.
 /// F1 (founder 2026-12-29): replays every membership op of the vault into
 /// the view in DAG order - (lamport, hash), so a parent always applies before
 /// its children - opening each op with the key the op itself names (K1/K2),
@@ -170,6 +168,8 @@ pub fn replay_membership_ops<K: KeySource>(
     Ok(())
 }
 
+/// Applies a verified `key_rotation` op: checks the epoch rule and returns
+/// the new epoch and the wraps so the caller can unwrap its own.
 pub fn apply_rotation_op(
     view: &mut MembershipView,
     op: &StoredOp,
