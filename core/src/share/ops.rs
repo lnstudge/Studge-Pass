@@ -464,4 +464,147 @@ mod tests {
         assert_eq!(head.op_count(), 3);
         assert_eq!(head.lamport_max(), 3);
     }
+    /// K6 probe: an op written by a removed MEMBER after the removal.
+    ///
+    /// Vault member removal publishes a membership op plus a key rotation
+    /// (K3). It does NOT revoke the member's device certificate - vault
+    /// membership and account device revocation are separate - and the old
+    /// vault key stays readable by design (K2 keeps every key). This test
+    /// documents plainly what the current code does with such an op; the
+    /// control that refuses it (the signed revocation record naming the
+    /// removed device's last accepted ops, S5/S9; R-0107 and the fast-clock
+    /// case) is NOT built yet, so member removal stays OFF (K8).
+    #[test]
+    fn k6_probe_a_removed_members_post_removal_op_still_verifies_and_opens_today() {
+        use crate::oplog::keyring::KeySource;
+
+        let owner_device = SigningKeyPair::from_seed([0x55; 32]);
+        let owner_device_id = [0x08; 16];
+        let member_device = SigningKeyPair::from_seed([0x66; 32]);
+        let member_device_id = [0x09; 16];
+        let account = [0x01; 16];
+        let owner = owner();
+        let vk = VaultKey::from_bytes([0x42; 32]);
+        let new_vk = VaultKey::from_bytes([0x43; 32]);
+
+        // One account registry with BOTH devices certified; the member's
+        // device is never revoked.
+        let mut registry =
+            crate::oplog::devices::DeviceRegistry::new(account, owner.public_bytes());
+        for (dev, id) in [
+            (&owner_device, owner_device_id),
+            (&member_device, member_device_id),
+        ] {
+            let cert = crate::crypto::signing::DeviceCertificate::create(
+                &owner,
+                account,
+                id,
+                dev.public_bytes(),
+                now(),
+            )
+            .expect("cert");
+            registry.certify(&cert, &now()).expect("certify");
+        }
+
+        // Genesis by the owner under the first key.
+        let mut dag = crate::oplog::dag::Dag::new(VAULT);
+        let item_id = [0x33; 16];
+        let sealed =
+            Op::seal_payload(&vk, &VAULT, &item_id, OpKind::Create, b"genesis").expect("seal");
+        let genesis = Op::new(
+            VAULT,
+            [0x01; 16],
+            vec![],
+            1,
+            owner_device_id,
+            now(),
+            OpKind::Create,
+            Some(item_id),
+            sealed,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
+        )
+        .expect("op")
+        .sign(&owner_device)
+        .expect("sign");
+        dag.add(genesis, &registry).expect("add genesis");
+
+        // The owner removes the member (K3 pair), wrapping the new key to
+        // the remaining owner.
+        let caps = vec![cap(account, Role::Owner, 2, &owner)];
+        let recipient = XwingRecipient::from_seed([0x36; 32]);
+        let wraps = vec![VkShareWrap::wrap(
+            &VAULT,
+            account,
+            crate::kt::KtEntry::key_fingerprint(&owner.public_bytes()),
+            &recipient.public_bytes().expect("pub"),
+            2,
+            &new_vk,
+        )
+        .expect("wrap")];
+        let (mop, rop, _head) = build_removal_ops(
+            &dag,
+            &registry,
+            VAULT,
+            owner_device_id,
+            &now(),
+            &vk,
+            caps,
+            2,
+            wraps,
+            &owner_device,
+        )
+        .expect("build removal ops");
+        dag.add(mop, &registry).expect("mop");
+        dag.add(rop.clone(), &registry).expect("rop");
+        let rop_hash = rop.hash().expect("hash");
+
+        // The removed member's device writes a NEW op after the removal:
+        // sealed with the OLD key it still holds, naming the old key_id,
+        // parented on the removal tip, dated after the removal, signed with
+        // its own still-certified device key.
+        let later = Timestamp::parse("2026-12-15T00:00:00Z").expect("ts");
+        let evil_sealed =
+            Op::seal_payload(&vk, &VAULT, &item_id, OpKind::Update, b"post-removal edit")
+                .expect("seal");
+        let evil = Op::new(
+            VAULT,
+            [0x77; 16],
+            vec![rop_hash],
+            rop.op().lamport() + 1,
+            member_device_id,
+            later,
+            OpKind::Update,
+            Some(item_id),
+            evil_sealed,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
+        )
+        .expect("op")
+        .sign(&member_device)
+        .expect("sign");
+
+        // K6 answer, today: NOT refused. The signature verifies (no device
+        // revocation exists for vault member removal) and the op enters the
+        // owner's DAG.
+        let hash = dag
+            .add(evil.clone(), &registry)
+            .expect("K6 probe: a removed member's post-removal op verifies today");
+        assert!(dag.has(&hash));
+
+        // And it still OPENS for the owner: the old key is kept for reading
+        // (K2), so the removed member's post-removal edit decrypts and would
+        // appear in the owner's item list.
+        let old_kid = crate::crypto::keys::vault_key_id(&vk, &VAULT);
+        let new_kid = crate::crypto::keys::vault_key_id(&new_vk, &VAULT);
+        let ring = crate::oplog::keyring::VaultKeyRing::from_pairs(
+            &VAULT,
+            vec![
+                (old_kid, VaultKey::from_bytes([0x42; 32])),
+                (new_kid, VaultKey::from_bytes([0x43; 32])),
+            ],
+        )
+        .expect("ring");
+        let key = ring.key_for(evil.op()).expect("the old key still opens it");
+        let opened = evil.op().open_payload(key, &VAULT).expect("decrypt");
+        assert_eq!(&opened[..], b"post-removal edit");
+    }
 }
