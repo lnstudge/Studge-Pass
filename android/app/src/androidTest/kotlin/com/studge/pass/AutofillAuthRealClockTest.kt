@@ -336,8 +336,8 @@ class AutofillAuthRealClockTest {
     /**
      * Bounded wait until injected key events can actually reach the field:
      * the real field (scoped to the auth window, class- and package-validated)
-     * is stably focused, dumpsys confirms the IME's focused window is this
-     * app, AND the IME window surface is ready.
+     * is stably focused AND the IME window surface is ready (parsed from the
+     * IME window's own dumpsys state section).
      *
      * Why this gate exists (diagnostic evidence on the CI-style emulator,
      * recorded in the PR notes): after the password field gains focus, Gboard
@@ -364,15 +364,16 @@ class AutofillAuthRealClockTest {
         var sawStableField = false
         var sawImeSurfaceReady = false
         while (System.currentTimeMillis() < deadline) {
-            // Scoped read of the field node itself, plus the input-focus
-            // ground truth from dumpsys (the IME's focused window must be
-            // this app). The old global By.focused(true) proxy could sit on
-            // the window's DecorView while the IME was connected to this
-            // field, timing the gate out for 30 s (captured evidence).
+            // Scoped read of the field node itself (class- and
+            // package-validated). An earlier revision also required dumpsys
+            // to name this app as the IME's focused window; CI evidence
+            // showed that heuristic reading a stale per-window list entry
+            // (a settings activity) while the IME was verifiably connected
+            // to this field (onStartInput packageName=com.studge.pass,
+            // inputType=Password), so it was removed as wrong ground truth.
             val field = realFieldNode(device)
             val focusedClass = field?.className?.toString() ?: "null"
-            val windowOk = imeFocusedWindowIsOurs()
-            val fieldOk = field != null && field.isFocused && windowOk &&
+            val fieldOk = field != null && field.isFocused &&
                 runCatching { field.text != null }.getOrDefault(false)
             var stableNow = false
             var imeOk = false
@@ -389,7 +390,7 @@ class AutofillAuthRealClockTest {
             }
             if (stableNow) sawStableField = true
             if (imeOk) sawImeSurfaceReady = true
-            val state = "focused=$focusedClass windowOk=$windowOk stableNow=$stableNow imeSurfaceOk=$imeOk"
+            val state = "focused=$focusedClass stableNow=$stableNow imeSurfaceOk=$imeOk"
             if (state != lastLogged) {
                 Log.i(LOG_TAG, "GATE $state")
                 lastLogged = state
@@ -405,22 +406,22 @@ class AutofillAuthRealClockTest {
         return false
     }
 
-    /** True when dumpsys reports the IME's focused window belongs to this app. */
-    private fun imeFocusedWindowIsOurs(): Boolean {
-        val line = shell("dumpsys input_method").lineSequence()
-            .firstOrNull { it.contains("focusedWindowName=") } ?: return false
-        return line.contains("${context.packageName}/")
-    }
-
-    /** True when the IME window is visible with a ready surface (dumpsys). */
+    /**
+     * True when the IME window is visible with a ready surface (dumpsys).
+     * The section must be targeted by its state header
+     * ("Window #N Window{... u0 InputMethod}:", note the colon): matching
+     * "u0 InputMethod}" without the colon lands on insets-provider lines
+     * first, and the following lines then never contain the surface flags —
+     * CI evidence showed the gate reading imeSurfaceOk=false for 30 s while
+     * logcat proved the IME was up (onStartInputView had fired).
+     */
     private fun imeSurfaceReady(): Boolean {
         val block = shell("dumpsys window windows").lineSequence()
-            .dropWhile { !it.contains("u0 InputMethod}") }
-            .take(40)
+            .dropWhile { !it.contains("u0 InputMethod}:") }
+            .take(60)
             .joinToString("\n")
         if (block.isEmpty()) return false
-        return block.contains("mViewVisibility=0x0") &&
-            block.contains("mHasSurface=true") &&
+        return block.contains("mHasSurface=true") &&
             block.contains("isReadyForDisplay()=true")
     }
 }
