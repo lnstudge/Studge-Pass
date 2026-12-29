@@ -554,4 +554,151 @@ class AutofillFlowsSmokeTest {
             }
         }
     }
+
+    /**
+     * D2 (2026-12-30): a real person can take 15-60 s to type a master
+     * password. Open the unlock screen from the autofill suggestion, wait in
+     * REAL wall-clock time, then unlock and fill; the correct value must
+     * arrive in the real field. No fake clock: the wait is Thread.sleep on
+     * the instrumentation thread.
+     *
+     * Nothing app-side may end the wait: AutofillAuthActivity has no timer
+     * or request expiry, and auto-lock only acts while unlocked
+     * (AutoLockPolicy.idleExpired/backgroundExpired return false when the
+     * vault is locked, which is the state during this wait). If a case
+     * fails, the cause is in the framework session or the flow — the
+     * failure evidence (logcat, dumpsys, hierarchy, screenshot) is saved by
+     * waitForObject/captureTimeoutEvidence and pulled by CI.
+     *
+     * The item uses a unique title/username so its dataset is
+     * distinguishable from any other test's items for the same origin.
+     */
+    @Test
+    fun autofillAuthSurvivesSlowUnlock() {
+        val server = TestHttpServer()
+        server.start()
+        try {
+            val pageUrl = "http://127.0.0.1:${server.port}/login"
+            shell(
+                "settings put secure autofill_service " +
+                    "com.studge.pass/com.studge.pass.autofill.StudgeAutofillService"
+            )
+            assertTrue(
+                "secure setting must point at our service",
+                shell("settings get secure autofill_service")
+                    .contains("StudgeAutofillService")
+            )
+
+            // Vault ready: onboard on a fresh install, otherwise unlock.
+            val onboardingShown = runCatching {
+                composeRule.onNodeWithText(text(R.string.onboarding_title)).assertExists()
+            }.isSuccess
+            if (onboardingShown) {
+                composeRule.onNodeWithText(text(R.string.master_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.confirm_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.create_vault)).performClick()
+                waitForTextStr(text(R.string.secret_key_title), 120_000)
+                composeRule.onNodeWithText(text(R.string.secret_key_confirmed)).performClick()
+                composeRule.onNodeWithText(text(R.string.finish_onboarding)).performClick()
+                waitForTextStr(text(R.string.vault_empty_title), 60_000)
+            } else {
+                waitForTextStr(text(R.string.unlock_title), 30_000)
+                composeRule.onNodeWithText(text(R.string.master_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.unlock)).performClick()
+                waitForTextStr(text(R.string.nav_vault), 120_000)
+            }
+
+            // This test's own item (unique title/username).
+            val itemTitle = "Slow unlock check"
+            val itemUsername = "slow@example.com"
+            composeRule.onNodeWithTag("fab_add").performClick()
+            waitForTextStr(text(R.string.editor_add_title), 30_000)
+            composeRule.onNodeWithTag("field_title").performScrollTo()
+                .performTextInput(itemTitle)
+            composeRule.onNodeWithTag("field_username").performScrollTo()
+                .performTextInput(itemUsername)
+            composeRule.onNodeWithTag("field_password").performScrollTo()
+                .performTextInput(testPassword())
+            composeRule.onNodeWithTag("field_url").performScrollTo()
+                .performTextInput("http://127.0.0.1/")
+            composeRule.onNodeWithTag("editor_save").performScrollTo().performClick()
+            waitForTextStr(itemTitle, 30_000)
+
+            val label = context.getString(
+                R.string.autofill_dataset_label, itemTitle, itemUsername
+            )
+            for (waitMillis in listOf(15_000L, 60_000L)) {
+                slowUnlockCase(pageUrl, label, itemUsername, waitMillis)
+            }
+        } finally {
+            server.stop()
+            runCatching {
+                shell("settings delete secure autofill_service")
+            }
+        }
+    }
+
+    /** One D2 case: lock, open the auth screen from the suggestion, wait
+     *  [waitMillis] of real time, then unlock and fill. */
+    private fun slowUnlockCase(
+        pageUrl: String,
+        label: String,
+        itemUsername: String,
+        waitMillis: Long,
+    ) {
+        SharedVaultSession.drop()
+        bringBrowserToFront(pageUrl)
+        // Force a real reload with an EMPTY field, so the fill below must
+        // really happen (a stale value from a previous case cannot pass).
+        evalJs("location.reload(); 'reloading'")
+        waitForJs(
+            "document.readyState === 'complete' && " +
+                "document.getElementById('username').value === ''",
+            90_000, "page reload with empty field",
+        )
+        tapWebElement("username")
+        hideIme()
+        waitForObject(
+            By.textContains(context.getString(R.string.autofill_unlock_action)),
+            20_000, "auth dataset",
+        ).click()
+        val titleText = context.getString(R.string.unlock_to_fill_title)
+        waitForObject(By.textContains(titleText), 25_000, "auth activity title")
+
+        // REAL time wait — wall clock, no fake clock, no clock pumping.
+        val deadline = System.currentTimeMillis() + waitMillis
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(250L)
+        }
+        Log.i(
+            "AutofillE2E",
+            "slow-unlock case: waited ${waitMillis}ms of real time on the auth screen",
+        )
+
+        // The auth screen must still be there and usable after the wait.
+        waitForObject(By.textContains(titleText), 25_000, "auth activity title after wait")
+        val field = authRoot(titleText)?.findObject(By.clazz("android.widget.EditText"))
+        assertNotNull("password field inside the auth window after wait", field)
+        field!!.text = testPassword()
+        composeRule.waitForIdle()
+        val receipt = authRoot(titleText)?.findObject(By.clazz("android.widget.EditText"))
+        val receivedLen = receipt?.text?.length ?: -1
+        assertEquals(
+            "password field did not receive the full input after wait",
+            testPassword().length, receivedLen,
+        )
+        tapUnlockWhenSettled(titleText)
+        waitForObject(By.textStartsWith(label), 25_000, "post-auth fill dataset").click()
+        waitForJs(
+            "document.getElementById('username').value === '$itemUsername'",
+            15_000, "username filled after slow unlock",
+        )
+        assertEquals(
+            "\"${testPassword()}\"",
+            evalJs("document.getElementById('password').value"),
+        )
+    }
 }
