@@ -193,7 +193,6 @@ fn load_vault_view(
     let ring =
         studge_core::oplog::load_vault_keyring(&mut store, &ctx.account_key, &vault_id, &dag)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let vk = ring.write_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
     let mut view = MembershipView::genesis(
         vault_id,
@@ -201,21 +200,18 @@ fn load_vault_view(
         fp,
         &Timestamp::now().map_err(|e| anyhow::anyhow!("{e}"))?,
     );
-    // Replay membership ops in DAG order.
-    let mut ordered: Vec<_> = dag
-        .reachable_from(&dag.heads())
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .into_iter()
-        .collect();
-    ordered.sort_unstable();
-    for hash in ordered {
-        if let Some(stored) = dag.get(&hash) {
-            if stored.op().kind() == studge_core::oplog::op::OpKind::Membership {
-                apply_membership_op(&mut view, stored, vk, &ctx.identity.public_bytes())
-                    .map_err(|e| anyhow::anyhow!("membership op failed to apply: {e}"))?;
-            }
-        }
-    }
+    // F1: replay in DAG order ((lamport, hash)) through the ONE shared core
+    // function; each op opens with the key it names. The old code sorted the
+    // reachable hashes (random order) and applied in that order, so after two
+    // share-adds about half the vaults failed with "membership rollback
+    // rejected". A failing membership op stays a hard error.
+    studge_core::share::ops::replay_membership_ops(
+        &mut view,
+        &dag,
+        &ring,
+        &ctx.identity.public_bytes(),
+    )
+    .map_err(|e| anyhow::anyhow!("membership op failed to apply: {e}"))?;
     Ok((view, dag, ring, devices))
 }
 
