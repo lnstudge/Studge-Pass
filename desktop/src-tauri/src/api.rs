@@ -1288,7 +1288,6 @@ use studge_core::account::{
 use studge_core::crypto::hpke::XwingRecipient;
 use studge_core::crypto::keys::{derive_xwing_seed, wrap_vault_key};
 use studge_core::kt::KtEntry;
-use studge_core::oplog::op::StoredOp;
 use studge_core::share::capability::{Capability, Role, SignedCapability};
 use studge_core::share::invite::{verify_acceptance, Acceptance, Invite, InviteCode};
 use studge_core::share::ops::{apply_membership_op, build_membership_op, build_removal_ops};
@@ -1400,21 +1399,34 @@ fn with_share<R>(
 /// The current membership view, rebuilt from the signed ops (D-1102).
 fn load_membership_view(
     session: &Session,
-    store: &SqliteStore,
+    store: &mut SqliteStore,
     ctx: &ShareCtx,
 ) -> Result<MembershipView, ApiError> {
     let owner_fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
     let now = Timestamp::now().map_err(|_| ApiError::Internal)?;
     let mut view = MembershipView::genesis(session.vault_id, ctx.account_id, owner_fp, &now);
-    let mut ops: Vec<StoredOp> = store
-        .list_ops(&session.vault_id)
+    // F1: replay ONLY DAG-verified ops, in DAG order, each opened with the
+    // key it names - the one shared core function the CLI also uses. The old
+    // code replayed raw stored ops with the single current key. A rejected op
+    // fails loudly instead of being silently skipped.
+    let ak = AccountKey::from_bytes(session.account_key_bytes());
+    let bundle = store
+        .get_bundle(&ctx.account_id)
+        .map_err(|_| ApiError::Internal)?
+        .ok_or(ApiError::NoAccount)?;
+    let devices = studge_core::account::device_registry_from_bundle(&ak, &bundle)
         .map_err(|_| ApiError::Internal)?;
-    ops.sort_by_key(|op| op.op().lamport());
-    for op in &ops {
-        if op.op().kind() == OpKind::Membership {
-            apply_membership_op(&mut view, op, &session.vk, &ctx.identity.public_bytes())?;
-        }
+    let (dag, rejected, _newly) = load_dag(store, session.vault_id, &devices)?;
+    if !rejected.is_empty() {
+        return Err(ApiError::OpRejected);
     }
+    let ring = studge_core::oplog::load_vault_keyring(store, &ak, &session.vault_id, &dag)?;
+    studge_core::share::ops::replay_membership_ops(
+        &mut view,
+        &dag,
+        &ring,
+        &ctx.identity.public_bytes(),
+    )?;
     Ok(view)
 }
 
