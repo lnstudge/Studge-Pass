@@ -15,7 +15,8 @@ use crate::storage::{
     check_schema, LocalStore, LEGACY_VAULT_KEY_ID, META_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use crate::sync::SyncStateRecord;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -197,6 +198,128 @@ impl SqliteStore {
                 params![META_SCHEMA_VERSION, value],
             )
             .map_err(|_| CoreError::StorageFailure)?;
+        Ok(())
+    }
+
+    /// Opens an existing store READ-ONLY (S3, B2): no schema creation, no
+    /// migration, no write of any kind. A file whose recorded schema version
+    /// is not exactly [`SCHEMA_VERSION`] is refused with
+    /// `UnsupportedSchemaVersion` — a read-only open can never migrate, and
+    /// a verification must never modify the file it checks.
+    pub fn open_read_only(path: &Path) -> CoreResult<Self> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| CoreError::StorageFailure)?;
+        let store = Self { connection };
+        store.schema_version()?;
+        Ok(store)
+    }
+
+    /// SQLite's own integrity check (S3, B2): every row of
+    /// `PRAGMA integrity_check` must be the single word `ok`.
+    pub fn integrity_check(&self) -> CoreResult<()> {
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA integrity_check")
+            .map_err(|_| CoreError::StorageFailure)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| CoreError::StorageFailure)?;
+        for row in rows {
+            let result = row.map_err(|_| CoreError::StorageFailure)?;
+            if result != "ok" {
+                return Err(CoreError::StorageFailure);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every vault id present in any vault-scoped table (S3): used to refuse
+    /// a backup file that belongs to a different vault.
+    pub fn vault_ids_present(&self) -> CoreResult<Vec<[u8; 16]>> {
+        let mut ids: Vec<[u8; 16]> = Vec::new();
+        for table in ["ops", "heads", "vault_keys", "sync_state", "accepted_ops"] {
+            let mut statement = self
+                .connection
+                .prepare(&format!("SELECT DISTINCT vault_id FROM {table}"))
+                .map_err(|_| CoreError::StorageFailure)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|_| CoreError::StorageFailure)?;
+            for row in rows {
+                let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+                let id: [u8; 16] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CoreError::StorageFailure)?;
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// S3 (B1): writes a consistent snapshot of this store to `target` with
+    /// SQLite's own online backup API — never a copy of an open file.
+    ///
+    /// `target` must be missing or an empty file the caller pre-created (so
+    /// it can carry the vault's restricted permissions from the first byte);
+    /// a target that already holds data is refused, so an older backup is
+    /// never overwritten. The destination connection is closed before this
+    /// returns, so the caller can flush and rename the file (Windows refuses
+    /// to rename an open file).
+    ///
+    /// `on_step` runs between backup steps — a progress hook; tests use it to
+    /// write through a second connection mid-backup. A source modified
+    /// mid-backup is re-copied by SQLite itself, so the result is always one
+    /// consistent point-in-time state. A source that stays busy or makes no
+    /// progress past the bounded budgets fails with `StorageFailure`: a
+    /// partial copy is never reported as a complete backup.
+    pub fn snapshot_to(&self, target: &Path, mut on_step: impl FnMut()) -> CoreResult<()> {
+        if let Ok(meta) = std::fs::metadata(target) {
+            if meta.len() != 0 {
+                return Err(CoreError::StorageFailure);
+            }
+        }
+        let mut destination = Connection::open(target).map_err(|_| CoreError::StorageFailure)?;
+        let backup = Backup::new(&self.connection, &mut destination)
+            .map_err(|_| CoreError::StorageFailure)?;
+        const MAX_BUSY_RETRIES: u32 = 100;
+        const MAX_STALLED_STEPS: u32 = 1000;
+        let mut busy_retries: u32 = 0;
+        let mut stalled_steps: u32 = 0;
+        let mut last_remaining: i32 = -1;
+        loop {
+            match backup.step(64) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => {
+                    let remaining = backup.progress().remaining;
+                    if last_remaining >= 0 && remaining >= last_remaining {
+                        stalled_steps += 1;
+                        if stalled_steps > MAX_STALLED_STEPS {
+                            return Err(CoreError::StorageFailure);
+                        }
+                    } else {
+                        stalled_steps = 0;
+                    }
+                    last_remaining = remaining;
+                    on_step();
+                }
+                Ok(StepResult::Busy | StepResult::Locked) => {
+                    busy_retries += 1;
+                    if busy_retries > MAX_BUSY_RETRIES {
+                        return Err(CoreError::StorageFailure);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                // StepResult is non-exhaustive: any future variant fails
+                // closed rather than being silently ignored.
+                Ok(_) => return Err(CoreError::StorageFailure),
+                Err(_) => return Err(CoreError::StorageFailure),
+            }
+        }
+        drop(backup);
+        drop(destination);
         Ok(())
     }
 }
@@ -1521,5 +1644,280 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// S3 (B1/B2): a snapshot reopens read-only, passes the integrity check
+    /// and carries exactly the ops and heads of the source.
+    #[test]
+    fn snapshot_reopens_read_only_with_identical_content() {
+        let path = temp_path("snap-src");
+        let target = temp_path("snap-dst");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let op = demo_op(&device, &vk);
+        let head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![op.hash().expect("hash")],
+            1,
+            1,
+            at("2026-11-05T10:05:00Z"),
+        )
+        .expect("head");
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store.put_op(&op).expect("put");
+            store.put_head(&head).expect("head");
+            store.snapshot_to(&target, || {}).expect("snapshot");
+        }
+        {
+            let snapshot = SqliteStore::open_read_only(&target).expect("read-only open");
+            snapshot.integrity_check().expect("integrity");
+            assert_eq!(snapshot.schema_version().expect("schema"), SCHEMA_VERSION);
+            assert_eq!(snapshot.count_ops(&VAULT).expect("count"), 1);
+            assert_eq!(
+                snapshot
+                    .get_head(&VAULT)
+                    .expect("head")
+                    .expect("head")
+                    .hash()
+                    .expect("hash"),
+                head.hash().expect("hash")
+            );
+            assert_eq!(snapshot.vault_ids_present().expect("vaults"), vec![VAULT]);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// S3 (B1): a snapshot target that already holds data is refused — an
+    /// older backup is never overwritten, and the existing content is
+    /// untouched.
+    #[test]
+    fn snapshot_refuses_a_target_that_already_holds_data() {
+        let path = temp_path("snap-src2");
+        let target = temp_path("snap-dst2");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store.put_op(&demo_op(&device, &vk)).expect("put");
+            let mut other = SqliteStore::open(&target).expect("other");
+            other.put_op(&demo_op(&device, &vk)).expect("put other");
+            assert!(store.snapshot_to(&target, || {}).is_err());
+            assert_eq!(other.count_ops(&VAULT).expect("count"), 1);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// S3 (B6): a write through a second connection between backup steps.
+    /// SQLite re-copies a source that changed mid-backup, so the snapshot is
+    /// one consistent state that includes the write — never a torn mix.
+    #[test]
+    fn snapshot_includes_a_write_made_between_steps() {
+        let path = temp_path("snap-src3");
+        let target = temp_path("snap-dst3");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let first = demo_op(&device, &vk);
+        let second = {
+            let payload =
+                Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, b"second").expect("seal");
+            Op::new(
+                VAULT,
+                [2u8; 16],
+                vec![first.hash().expect("hash")],
+                2,
+                DEVICE,
+                at("2026-11-05T10:01:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store.put_op(&first).expect("put");
+            // Pad past one 64-page step so the backup takes several steps
+            // and the hook actually runs between them.
+            let pad = vec![0xAB; 300_000];
+            store.put_meta("pad", &pad).expect("pad");
+            let mut writer = SqliteStore::open(&path).expect("writer");
+            let mut written = false;
+            store
+                .snapshot_to(&target, || {
+                    if !written {
+                        written = true;
+                        writer.put_op(&second).expect("mid-backup write");
+                    }
+                })
+                .expect("snapshot");
+            assert!(written, "the hook ran between steps");
+        }
+        let snapshot = SqliteStore::open_read_only(&target).expect("read-only open");
+        snapshot.integrity_check().expect("integrity");
+        assert_eq!(snapshot.count_ops(&VAULT).expect("count"), 2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// S3 (B2): a read-only open refuses a newer schema and a file that is
+    /// not a store at all — without modifying either.
+    #[test]
+    fn open_read_only_refuses_a_newer_schema_and_a_foreign_file() {
+        let path = temp_path("ro-schema");
+        {
+            let store = SqliteStore::open(&path).expect("open");
+            drop(store);
+            let connection = Connection::open(&path).expect("reopen");
+            connection
+                .execute(
+                    "UPDATE meta SET value = ?1 WHERE key = ?2",
+                    params![
+                        (SCHEMA_VERSION + 1).to_be_bytes().to_vec(),
+                        META_SCHEMA_VERSION
+                    ],
+                )
+                .expect("bump");
+        }
+        assert!(SqliteStore::open_read_only(&path).is_err());
+        // The refused open did not modify the file.
+        {
+            let connection = Connection::open(&path).expect("reopen");
+            let raw: Vec<u8> = connection
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![META_SCHEMA_VERSION],
+                    |row| row.get(0),
+                )
+                .expect("read");
+            assert_eq!(raw, (SCHEMA_VERSION + 1).to_be_bytes().to_vec());
+        }
+        let foreign = temp_path("ro-foreign");
+        std::fs::write(&foreign, b"this is not a sqlite database at all").expect("write");
+        assert!(SqliteStore::open_read_only(&foreign).is_err());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&foreign);
+    }
+
+    /// S3 (B2/B6): a structurally damaged file never verifies — the open
+    /// fails or the integrity check does. Content byte-flips inside a cell
+    /// are NOT structural damage and SQLite keeps no checksums; those are
+    /// caught cryptographically (signatures, AEAD) at the desktop layer —
+    /// see the desktop restore tests.
+    #[test]
+    fn corrupted_or_truncated_files_never_verify() {
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        for (name, corrupt) in [("corrupt", true), ("truncated", false)] {
+            let path = temp_path(name);
+            {
+                let mut store = SqliteStore::open(&path).expect("open");
+                store.put_op(&demo_op(&device, &vk)).expect("put");
+                // Pad so the damage lands beyond the schema page.
+                let pad = vec![0xAB; 300_000];
+                store.put_meta("pad", &pad).expect("pad");
+            }
+            let len = std::fs::metadata(&path).expect("meta").len() as usize;
+            if corrupt {
+                // Structural damage in the database header: the file format
+                // version bytes (offsets 18/19) must be 1 or 2.
+                let mut bytes = std::fs::read(&path).expect("read");
+                bytes[18] = 0xFF;
+                bytes[19] = 0xFF;
+                std::fs::write(&path, &bytes).expect("write back");
+            } else {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .expect("open for truncate");
+                file.set_len((len / 2) as u64).expect("truncate");
+            }
+            if let Ok(store) = SqliteStore::open_read_only(&path) {
+                assert!(
+                    store.integrity_check().is_err(),
+                    "{name}: damage must fail the integrity check"
+                );
+            }
+            // Damage that prevents opening at all is also detected (Err).
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// S3 (B3): every vault id in any vault-scoped table is reported, so a
+    /// backup file that belongs to a different vault can be refused.
+    #[test]
+    fn vault_ids_present_covers_every_vault_scoped_table() {
+        let mut store = SqliteStore::open_in_memory().expect("store");
+        assert!(store.vault_ids_present().expect("vaults").is_empty());
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        store.put_op(&demo_op(&device, &vk)).expect("put");
+        let other_vault = [0x77; 16];
+        let other_op = {
+            let payload =
+                Op::seal_payload(&vk, &other_vault, &ITEM, OpKind::Create, b"x").expect("seal");
+            Op::new(
+                other_vault,
+                [3u8; 16],
+                vec![],
+                1,
+                DEVICE,
+                at("2026-11-05T10:00:00Z"),
+                OpKind::Create,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &other_vault),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        store.put_op(&other_op).expect("put other");
+        assert_eq!(
+            store.vault_ids_present().expect("vaults"),
+            vec![VAULT, other_vault]
+        );
+    }
+
+    /// S3 (B6): a write error at the target (here: a directory that does
+    /// not exist) fails the snapshot cleanly and leaves the source
+    /// untouched — a partial copy is never reported as a backup.
+    #[test]
+    fn snapshot_to_an_unwritable_target_fails_cleanly() {
+        let path = temp_path("snap-src4");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let mut store = SqliteStore::open(&path).expect("open");
+        store.put_op(&demo_op(&device, &vk)).expect("put");
+        let bad_target = std::env::temp_dir()
+            .join("studge-no-such-directory-s3")
+            .join("out.db");
+        assert!(store.snapshot_to(&bad_target, || {}).is_err());
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// S3 (B3) platform fact the restore swap relies on: `std::fs::rename`
+    /// replaces an existing target file on this platform, so a verified
+    /// working copy can take the vault's place in one step. If a platform
+    /// ever refuses the replace, this test fails and the restore must fall
+    /// back to rename-aside-then-rename-in.
+    #[test]
+    fn rename_replaces_an_existing_file_on_this_platform() {
+        let dir = std::env::temp_dir();
+        let a = dir.join(format!("studge-rename-a-{}", std::process::id()));
+        let b = dir.join(format!("studge-rename-b-{}", std::process::id()));
+        std::fs::write(&a, b"old").expect("write a");
+        std::fs::write(&b, b"new").expect("write b");
+        std::fs::rename(&b, &a).expect("rename replaces an existing target");
+        assert_eq!(std::fs::read(&a).expect("read a"), b"new");
+        let _ = std::fs::remove_file(&a);
     }
 }

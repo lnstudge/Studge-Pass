@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use crate::crypto::aead::Envelope;
 use crate::crypto::keys::{unwrap_vault_key, vault_key_id, AccountKey, VaultKey};
 use crate::error::{CoreError, CoreResult};
 use crate::oplog::dag::Dag;
@@ -222,13 +223,49 @@ pub fn load_vault_keyring<S: LocalStore>(
     vault_id: &[u8; 16],
     dag: &Dag,
 ) -> CoreResult<VaultKeyRing> {
+    let (pairs, legacy) = collect_key_pairs(store, account_key, vault_id)?;
+    for (computed, envelope) in legacy {
+        store.rekey_vault_key(vault_id, &LEGACY_VAULT_KEY_ID, &computed, &envelope)?;
+    }
+    finish_ring(vault_id, pairs, dag)
+}
+
+/// S3 (B2): the same ring load as [`load_vault_keyring`] but with NO write —
+/// for verification paths that open a store read-only (a backup file must
+/// never be modified by the act of checking it). A legacy row is used under
+/// its computed id without being re-keyed on disk.
+pub fn load_vault_keyring_readonly<S: LocalStore>(
+    store: &S,
+    account_key: &AccountKey,
+    vault_id: &[u8; 16],
+    dag: &Dag,
+) -> CoreResult<VaultKeyRing> {
+    let (pairs, _legacy) = collect_key_pairs(store, account_key, vault_id)?;
+    finish_ring(vault_id, pairs, dag)
+}
+
+/// Unwrapped vault keys as (key_id, key) pairs, plus the legacy rows still
+/// needing a rekey write as (computed key id, envelope).
+type KeyPairs = (Vec<([u8; 16], VaultKey)>, Vec<([u8; 16], Envelope)>);
+
+/// Unwraps every stored vault key and verifies each key id against the key
+/// itself. Returns the (key_id, key) pairs — a legacy row carries its
+/// COMPUTED id — plus the legacy rows still needing a rekey write, as
+/// (computed key id, envelope). All unwrapping happens before any caller
+/// write, so a bad row never leaves a half-rekeyed store behind.
+fn collect_key_pairs<S: LocalStore>(
+    store: &S,
+    account_key: &AccountKey,
+    vault_id: &[u8; 16],
+) -> CoreResult<KeyPairs> {
     let rows = store.list_vault_keys(vault_id)?;
     let mut pairs = Vec::with_capacity(rows.len());
+    let mut legacy = Vec::new();
     for (key_id, envelope) in rows {
         let vk = unwrap_vault_key(account_key, vault_id, &envelope)?;
         let computed = vault_key_id(&vk, vault_id);
         if key_id == LEGACY_VAULT_KEY_ID {
-            store.rekey_vault_key(vault_id, &key_id, &computed, &envelope)?;
+            legacy.push((computed, envelope));
             pairs.push((computed, vk));
         } else if computed != key_id {
             return Err(CoreError::VaultKeyMismatch);
@@ -236,6 +273,16 @@ pub fn load_vault_keyring<S: LocalStore>(
             pairs.push((key_id, vk));
         }
     }
+    Ok((pairs, legacy))
+}
+
+/// Builds the ring from verified pairs: first-key identification from the
+/// DAG, then the K4 retired set.
+fn finish_ring(
+    vault_id: &[u8; 16],
+    pairs: Vec<([u8; 16], VaultKey)>,
+    dag: &Dag,
+) -> CoreResult<VaultKeyRing> {
     let mut ring = VaultKeyRing::from_pairs(vault_id, pairs)?;
     ring.identify_first_key(dag)?;
     // K4: the retired set — key ids named by rotation ops in the vault's
@@ -472,6 +519,37 @@ mod tests {
         let dag2 = dag_with(vec![make_op(&vk, Some(computed), 1, vec![])]);
         assert!(matches!(
             load_vault_keyring(&mut store2, &ak, &VAULT, &dag2),
+            Err(CoreError::VaultKeyMismatch)
+        ));
+    }
+
+    /// S3 (B2): the read-only ring load verifies a legacy row under its
+    /// computed id WITHOUT re-keying it on disk — checking a backup file
+    /// must never modify the file being checked.
+    #[test]
+    fn readonly_load_uses_a_legacy_row_without_writing() {
+        let ak = AccountKey::from_bytes([5u8; 32]);
+        let vk = vk_a();
+        let computed = vault_key_id(&vk, &VAULT);
+        let envelope = wrap_vault_key(&ak, &VAULT, &vk).expect("wrap");
+        let mut store = MemoryStore::new();
+        store
+            .put_vault_key(&VAULT, &LEGACY_VAULT_KEY_ID, &envelope)
+            .expect("put legacy");
+        let dag = dag_with(vec![make_op(&vk, Some(computed), 1, vec![])]);
+        let ring = load_vault_keyring_readonly(&store, &ak, &VAULT, &dag).expect("load");
+        assert_eq!(ring.key_ids(), vec![computed]);
+        // Nothing was written: the sentinel row is still there.
+        let rows = store.list_vault_keys(&VAULT).expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, LEGACY_VAULT_KEY_ID);
+        // A mismatched row is refused on the read-only path too.
+        let mut store2 = MemoryStore::new();
+        store2
+            .put_vault_key(&VAULT, &[0x99; 16], &envelope)
+            .expect("put wrong");
+        assert!(matches!(
+            load_vault_keyring_readonly(&store2, &ak, &VAULT, &dag),
             Err(CoreError::VaultKeyMismatch)
         ));
     }
