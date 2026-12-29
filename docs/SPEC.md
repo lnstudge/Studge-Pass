@@ -683,10 +683,13 @@ The signature is computed over the op **without** `sig`.
   leaves the old database completely unchanged. Snapshots (Android,
   extension) carry `(vault_id, key_id, envelope)` rows; snapshots written
   before v3 still open — their two-string rows import under the sentinel.
-- Which key new ops are written with is the newest rotation's key (K4 rule,
-  §9.5). Until that lands, a client that holds several keys refuses writes
-  with a clear error rather than guessing; no released client can produce
-  such a vault yet.
+- Which key new ops are written with follows the **K4 rule** (§9.5): the
+  held key that no rotation op in the vault's own history names. A rotation
+  op names the key it retires, so the newest key is the one no rotation
+  names. Zero candidates with an empty keyring is "key unavailable"; zero
+  with keys held means every held key was retired ("no current vault key");
+  more than one candidate means concurrent rotations — see §9.5. A client
+  never guesses between keys.
 
 ### 6.2 Canonical encoding and hashing
 
@@ -1374,6 +1377,21 @@ Which key opens which op is decided by the op's `key_id` (§6.1a), **not** by
 key it has seen, stored by vault id and `key_id`, and a new key never
 overwrites an old one. After unwrapping a stored key the client recomputes its
 `key_id` and refuses the key if it does not match.
+
+**Which key new ops are written with (K4).** A rotation op's `key_id` names
+the key it **retires**, so the current write key is the held key that **no**
+rotation op in the vault's own history names — the key of the newest
+rotation. The retired set is computed from the DAG at unlock. If **two
+rotations were made at the same time**, neither having seen the other, both
+name the same old key and two candidate write keys remain: the client keeps
+**both keys for reading**, but refuses to write ("concurrent key rotations; a
+new rotation is required before writing") because each removed member may
+hold the other key. The owner's client must make a **new rotation** before
+anything new is written; until then other members get that clear message
+instead of a write. If every held key was retired (a removed member holding
+only old keys), writes fail with "no current vault key" — a distinct error
+from damaged data. A client never tries one key after another and never
+guesses.
 
 ### 9.6 Invites
 

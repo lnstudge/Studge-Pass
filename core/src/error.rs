@@ -108,12 +108,18 @@ pub enum CoreError {
     #[error("a stored vault key does not match its key id")]
     VaultKeyMismatch,
 
-    /// K2 stopgap (replaced by the K4 write-key rule): the vault holds
-    /// several keys and no safe write key can be chosen yet. No released
-    /// client can produce such a vault (removal and rotation are not
-    /// shipped), so this refuses writes instead of guessing.
-    #[error("vault holds several keys; the write-key rule is not implemented yet")]
-    SeveralVaultKeys,
+    /// K4: two rotations were made at the same time, neither having seen
+    /// the other, so two held keys are candidates for writing and each
+    /// removed member may hold the other one. The owner must make a new
+    /// rotation before anything new is written; until then writes are
+    /// refused with this clear message instead of guessing.
+    #[error("concurrent key rotations; a new rotation is required before writing")]
+    ConcurrentRotations,
+
+    /// K4: every vault key this client holds was retired by a rotation —
+    /// the client has no current write key (for example a removed member).
+    #[error("no current vault key: every held key was retired by a rotation")]
+    NoCurrentVaultKey,
 
     /// A vault id the account does not hold a key for.
     #[error("unknown vault")]
