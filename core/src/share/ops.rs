@@ -11,6 +11,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::oplog::dag::Dag;
 use crate::oplog::devices::DeviceRegistry;
 use crate::oplog::head::VaultHead;
+use crate::oplog::keyring::KeySource;
 use crate::oplog::op::{Op, OpHash, OpId, OpKind, StoredOp};
 use crate::share::capability::SignedCapability;
 use crate::share::rotate::{MembershipPayload, RotationPayload, VkShareWrap};
@@ -138,6 +139,37 @@ pub fn apply_membership_op(
 
 /// Applies a verified `key_rotation` op: checks the epoch rule and returns
 /// the new epoch and the wraps so the caller can unwrap its own.
+/// F1 (founder 2026-12-29): replays every membership op of the vault into
+/// the view in DAG order - (lamport, hash), so a parent always applies before
+/// its children - opening each op with the key the op itself names (K1/K2),
+/// never a single current key. ONE function shared by the CLI and the desktop
+/// so their membership views cannot differ again.
+///
+/// `dag` must hold only VERIFIED ops (build it with `Dag::add`); a client must
+/// not replay raw stored ops. A failing membership op is a hard error, never
+/// ignored: the view would be silently wrong otherwise.
+pub fn replay_membership_ops<K: KeySource>(
+    view: &mut MembershipView,
+    dag: &Dag,
+    keys: &K,
+    owner_public: &[u8; 32],
+) -> CoreResult<()> {
+    let mut ops: Vec<(u64, OpHash, &StoredOp)> = Vec::new();
+    for hash in dag.reachable_from(&dag.heads())? {
+        if let Some(stored) = dag.get(&hash) {
+            if stored.op().kind() == OpKind::Membership {
+                ops.push((stored.op().lamport(), hash, stored));
+            }
+        }
+    }
+    ops.sort_by_key(|(lamport, hash, _)| (*lamport, *hash));
+    for (_, _, op) in ops {
+        let vk = keys.key_for(op.op())?;
+        apply_membership_op(view, op, vk, owner_public)?;
+    }
+    Ok(())
+}
+
 pub fn apply_rotation_op(
     view: &mut MembershipView,
     op: &StoredOp,
@@ -606,5 +638,191 @@ mod tests {
         let key = ring.key_for(evil.op()).expect("the old key still opens it");
         let opened = evil.op().open_payload(key, &VAULT).expect("decrypt");
         assert_eq!(&opened[..], b"post-removal edit");
+    }
+
+    /// F1 (founder 2026-12-29): membership ops must replay in DAG order
+    /// (lamport, hash), not hash order. This history is ground so the HASH
+    /// order is the exact reverse of the history order, which makes the old
+    /// CLI bug (sort_unstable on hashes) fail EVERY time instead of half the
+    /// time. Part 1 replays the old algorithm inline and proves the
+    /// deterministic rejection; part 2 replays the SAME stored ops through
+    /// the shared core function and proves the vault loads again with no
+    /// repair step.
+    #[test]
+    fn f1_membership_replay_uses_dag_order_not_hash_order() {
+        let device = SigningKeyPair::from_seed([0x55; 32]);
+        let device_id = [0x08; 16];
+        let account = [0x01; 16];
+        let owner = owner();
+        let vk = VaultKey::from_bytes([0x42; 32]);
+        let member_a = [0x02; 16];
+        let member_b = [0x03; 16];
+
+        let mut registry =
+            crate::oplog::devices::DeviceRegistry::new(account, owner.public_bytes());
+        let cert = crate::crypto::signing::DeviceCertificate::create(
+            &owner,
+            account,
+            device_id,
+            device.public_bytes(),
+            now(),
+        )
+        .expect("cert");
+        registry.certify(&cert, &now()).expect("certify");
+
+        // Genesis item op (lamport 1) for the membership ops to chain onto.
+        let item_id = [0x33; 16];
+        let sealed =
+            Op::seal_payload(&vk, &VAULT, &item_id, OpKind::Create, b"genesis").expect("seal");
+        let genesis = Op::new(
+            VAULT,
+            [0x01; 16],
+            vec![],
+            1,
+            device_id,
+            now(),
+            OpKind::Create,
+            Some(item_id),
+            sealed,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
+        )
+        .expect("op")
+        .sign(&device)
+        .expect("sign");
+        let genesis_hash = genesis.hash().expect("hash");
+
+        let caps = |epoch: u64, members: &[[u8; 16]]| -> Vec<SignedCapability> {
+            let mut v = vec![cap(account, Role::Owner, epoch, &owner)];
+            for m in members {
+                v.push(cap(*m, Role::Editor, epoch, &owner));
+            }
+            v
+        };
+
+        // History order: mop1 (epoch 2) -> mop2 (epoch 3, adds A) -> mop3
+        // (epoch 4, adds B). Grind the op ids so hash(mop1) > hash(mop2) >
+        // hash(mop3): the hash order is the exact reverse of history order.
+        let mop1 = build_membership_op(
+            VAULT,
+            [0x11; 16],
+            vec![genesis_hash],
+            2,
+            device_id,
+            &now(),
+            &vk,
+            caps(2, &[]),
+            2,
+            &device,
+        )
+        .expect("mop1");
+        let h1 = mop1.hash().expect("h1");
+        let mut mop2 = None;
+        let mut h2 = [0u8; 32];
+        let mut x2 = 0u8;
+        for x in 1u8..=255 {
+            if x == 0x01 || x == 0x11 {
+                continue;
+            }
+            let op = build_membership_op(
+                VAULT,
+                [x; 16],
+                vec![h1],
+                3,
+                device_id,
+                &now(),
+                &vk,
+                caps(3, &[member_a]),
+                3,
+                &device,
+            )
+            .expect("mop2 try");
+            let h = op.hash().expect("h");
+            if h < h1 {
+                mop2 = Some(op);
+                h2 = h;
+                x2 = x;
+                break;
+            }
+        }
+        let mop2 = mop2.expect("ground mop2");
+        let mut mop3 = None;
+        for x in 1u8..=255 {
+            if x == 0x01 || x == 0x11 || x == x2 {
+                continue;
+            }
+            let op = build_membership_op(
+                VAULT,
+                [x; 16],
+                vec![h2],
+                4,
+                device_id,
+                &now(),
+                &vk,
+                caps(4, &[member_a, member_b]),
+                4,
+                &device,
+            )
+            .expect("mop3 try");
+            let h = op.hash().expect("h");
+            if h < h2 {
+                mop3 = Some(op);
+                break;
+            }
+        }
+        let mop3 = mop3.expect("ground mop3");
+        let h3 = mop3.hash().expect("h3");
+        assert!(
+            h1 > h2 && h2 > h3,
+            "hash order must be the reverse of history order"
+        );
+
+        let mut dag = crate::oplog::dag::Dag::new(VAULT);
+        dag.add(genesis, &registry).expect("genesis");
+        dag.add(mop1, &registry).expect("mop1");
+        dag.add(mop2, &registry).expect("mop2");
+        dag.add(mop3, &registry).expect("mop3");
+
+        let owner_public = owner.public_bytes();
+        let owner_fp = crate::kt::KtEntry::key_fingerprint(&owner_public);
+
+        // Part 1: the OLD CLI algorithm (collect reachable hashes, sort by
+        // hash, apply in that order with the current key) is rejected on
+        // this history EVERY time - this is the bug, made deterministic.
+        let mut old_view = MembershipView::genesis(VAULT, account, owner_fp, &now());
+        let mut ordered: Vec<_> = dag
+            .reachable_from(&dag.heads())
+            .expect("reachable")
+            .into_iter()
+            .collect();
+        ordered.sort_unstable();
+        let mut old_err = None;
+        for hash in ordered {
+            if let Some(stored) = dag.get(&hash) {
+                if stored.op().kind() == OpKind::Membership {
+                    if let Err(e) = apply_membership_op(&mut old_view, stored, &vk, &owner_public) {
+                        old_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            matches!(old_err, Some(crate::CoreError::MembershipRollback)),
+            "hash-order replay must be rejected on this history, got {old_err:?}"
+        );
+
+        // Part 2: the shared core replay function loads the SAME stored ops
+        // in DAG order - the vault that showed the error today works again
+        // with no repair step.
+        let kid = crate::crypto::keys::vault_key_id(&vk, &VAULT);
+        let ring = crate::oplog::keyring::VaultKeyRing::from_pairs(
+            &VAULT,
+            vec![(kid, VaultKey::from_bytes([0x42; 32]))],
+        )
+        .expect("ring");
+        let mut view = MembershipView::genesis(VAULT, account, owner_fp, &now());
+        replay_membership_ops(&mut view, &dag, &ring, &owner_public).expect("DAG-order replay");
+        assert_eq!(view.key_epoch(), 4);
+        assert_eq!(view.members().len(), 3, "owner + member A + member B");
     }
 }
