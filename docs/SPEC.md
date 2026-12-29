@@ -341,9 +341,19 @@ protocol covers a digest (D-0207), matching the op hash in §6.3. **PROPOSED**
 (D-0107).
 
 A client MUST verify, before trusting any device-signed object: the certificate
-signature against the pinned identity key, that `account_id` matches, that the
-device is not revoked, and that `created_at` is not in the future beyond a small
-skew allowance (5 minutes).
+signature against the pinned identity key, that `account_id` matches, and that
+the device is not revoked. The future-date check (`created_at` not more than
+5 minutes ahead of the local clock) applies **only when a device approves a NEW
+certificate** (S2-B.3, 2026-12-24). Certificates read back from our own
+encrypted bundle are verified for signature, account and revocation but **not**
+against the local clock: opening the vault must never depend on it, because a
+computer whose clock is behind a certificate's date must still unlock.
+
+`created_at` on certificates, ops and heads is **advisory** (S2-B.1,
+2026-12-24): a client never rejects, delays or reorders an object because its
+date is in the future or the past. The revocation cut-off (§4.8) compares the
+object's own `created_at` with the revocation's `revoked_at` — two signed
+values — never with the local clock.
 
 ### 4.8 Device revocation
 
@@ -662,9 +672,53 @@ before using any field of the op, including its `parents`.
 ### 6.6 Conflict resolution
 
 Two item versions conflict when neither is an ancestor of the other. The winner
-is the op with the highest `(lamport, device_id)` tuple, comparing `device_id` as
-16 raw bytes. The rule is total, deterministic and identical on every client, so
-all devices converge without coordination.
+is the op with the highest `(lamport, device_id, op_hash)` tuple, comparing
+`device_id` as 16 raw bytes and `op_hash` as 32 raw bytes; the hash tiebreak
+keeps the order total when one device emits two ops at the same Lamport clock.
+The rule is total, deterministic and identical on every client, so
+all devices converge without coordination. The winner only decides which version
+the plain item list shows; it never ends a conflict (below).
+
+**Conflicts are reported, never silently resolved.** An item is conflicted when
+it has more than one open version (defined below). Every competing version is
+reported to the user, including a delete (a version with no item), and nothing
+disappears while the conflict is open.
+
+**Only an explicit `resolve` op may end a conflict** (A1, founder
+2026-12-27). An *open version* of item X in a history is a version of X that
+no other op in that history supersedes. A non-`resolve` op on X (update or
+delete) looks at the open versions of X in its OWN history — all its
+ancestors, not only its direct parents, and ancestry may run through other
+items' ops. If there is exactly one, it supersedes that version. If there are
+two or more, it supersedes NOTHING and is itself shown as one more version,
+so no edit is ever hidden. A `resolve` op supersedes every version of X in
+its own history — so a conflict can never become impossible to resolve — and
+never a version it has not seen: a competing version that arrives later is
+still shown, and two concurrent resolves conflict with each other. The result
+depends only on the ops, never on the order in which they arrive. In
+particular, a plain update or delete built on top of versions that were
+joined by an op of ANOTHER item does not end the conflict. Clients MUST
+refuse a plain `update` or `delete` on a conflicted item with a clear error
+until the user resolves the conflict. The computation is purely structural,
+so every device reaches the same result whatever order the ops arrived in.
+
+**Resolve-to-delete.** A `resolve` op carries the chosen snapshot as its
+payload. An EMPTY payload is an explicit resolve-to-delete: the user chose
+“keep it deleted” and the item stays deleted. Any other payload MUST parse
+strictly as an item snapshot; a resolve payload that is neither empty nor a
+valid snapshot is a hard error, never a silent delete. An empty payload on
+any other op type that needs one (create, update) is likewise a hard error.
+
+**Rejected ops.** An op that fails verification is never stored by a client
+(verify first, then store) and is never silently dropped when loading: it
+stays on disk, is counted, and is surfaced to the user. Ops this device has
+already verified and accepted are not re-judged on reopen (saved acceptance
+marks; signatures are still checked), so removing a device never makes its
+accepted ops disappear from devices that already accepted them. Editing
+beside a rejected op is safe: new ops build only on verified heads, and a
+published head never names an op the relay has not confirmed. Sharing —
+exporting this device's history to another device — MUST refuse while
+rejected ops exist, so a partial view is never shared silently.
 
 ### 6.7 History
 
@@ -740,7 +794,13 @@ add a second way to reconstruct history and a second way to get it wrong
 | Parents per op | 16 |
 | Op payload (plaintext) | 1 MiB |
 | Head size | 16 KiB |
-| `created_at` skew accepted | ±5 minutes |
+| `created_at` skew accepted | 5 minutes, **NEW certificate approval only** (S2-B.1/B.3, 2026-12-24) |
+
+Received ops and heads are never rejected, delayed or reordered because of
+their `created_at` (advisory, S2-B.1). The relay keeps its own 24 h future
+sanity limit (§7.6); a client whose clock disagrees with the relay's `Date`
+header by more than 5 minutes reports a clock warning (S2-B.4) but never
+changes any date from the relay's value.
 
 ## 7. Relay API
 
@@ -810,7 +870,7 @@ Token rules:
 | `POST /v1/devices` | token | `{certificate, device_pubkey, enrolment_proof}` | `201` |
 | `DELETE /v1/devices/:device_id` | token | `{revocation_record}` | `200` |
 | `POST /v1/vaults/:vault_id/ops` | token | CBOR array of ops (≤ 100) | `{accepted, rejected:[{op_id, reason}], head}` |
-| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR array + `next_cursor` header |
+| `GET /v1/vaults/:vault_id/ops?since=<cursor>&limit=<n>` | token | — | CBOR map `{"ops": [...]}` + `next-cursor` header (pages bounded by count and bytes) |
 | `GET /v1/vaults/:vault_id/head` | token | — | `{head, head_hash}` |
 | `PUT /v1/vaults/:vault_id/head` | token | head + `If-Match: <head_hash>` | `200` or `409` |
 | `DELETE /v1/account` | token | `{confirmation: "delete"}` | `202` |
@@ -854,9 +914,13 @@ Semantics that matter:
   the whole account is deleted. `(vault_id, op_id)` is unique; re-sending the
   same bytes is idempotent (`accepted`), re-sending different bytes under the
   same `op_id` is `409`.
-- **Ordering.** `GET ops` returns ops in an order where every parent precedes its
-  children. The cursor is the last returned `op_hash`; a client that loses its
-  cursor re-fetches from the beginning and re-verifies — correctness never
+- **Ordering.** `GET ops` returns ops ordered by `(lamport, op_hash)` — every
+  parent precedes its children because a parent always has a strictly smaller
+  lamport. The cursor is the last returned `op_hash`, i.e. a position in that
+  order, not an insertion position: an op that arrives late with a low lamport
+  sorts *before* a cursor that has already passed it, so a cursored pull can
+  miss it. Clients detect the gap through the head check (the head references
+  an op they do not have) and re-fetch from the beginning — correctness never
   depends on the cursor.
 - **Head compare-and-swap.** `PUT head` requires `If-Match` with the hash of the
   head it replaces (`*` only for the first head). A mismatch is `409` and the
@@ -902,8 +966,18 @@ and nothing else:
 - media type, JSON/CBOR well-formedness, exact field sets, id lengths, enum
   values, array bounds, integer ranges;
 - `parents` ≤ 16, sorted, no duplicates; `lamport` ≥ 1 and ≤ 2^63−1;
-- `created_at` parseable RFC 3339, within ±24 h of server time (clients apply the
-  stricter ±5 min rule where it matters, §6.11);
+- `created_at` parseable RFC 3339, **not more than 24 h in the future** of
+  server time. The past limit was removed (2026-12-24, sync S1) so existing
+  vaults and long-offline devices can upload old ops. Clients treat
+  `created_at` as advisory and never reject ops or heads for their date
+  (S2-B.1, 2026-12-24); the old "clients apply the stricter ±5 min rule"
+  sentence is withdrawn — a device whose clock is fast must not make every
+  other device reject its ops (§6.11). A batch containing ops dated more
+  than 24 h ahead is refused whole with `op_too_far_in_future` naming the
+  refused op hashes (S2-B.5, §7.8); the client keeps every op queued, sends
+  the healthy ops that do not depend on the refused ones, and reports them
+  as saved locally but not synced until the clock is corrected and the ops
+  are rebuilt.
 - op bytes are stored exactly as received; the relay MUST NOT re-encode them;
 - token validity, device binding, revocation status;
 - quotas and rate limits.
@@ -939,7 +1013,22 @@ for abuse analysis.
 
 Closed set of codes: `invalid_request`, `unauthorized`, `forbidden`,
 `not_found`, `conflict`, `too_large`, `quota_exceeded`, `rate_limited`,
-`unavailable`. No field explains *why* authentication failed, no account
+`gone`, `unknown_cursor`, `op_too_far_in_future`, `unavailable`.
+`unknown_cursor` (400) means the
+`since` cursor names an op this relay does not have (e.g. after a restore
+from backup); clients retry once without a cursor and let the head checks
+report a rollback (S2, 2026-12-24). `op_too_far_in_future` (400, S2-B.5,
+2026-12-24) means the push batch contained ops dated more than 24 h ahead
+of server time; the whole batch is refused and the body carries an `ops`
+array naming the refused op hashes so the client can hold back exactly
+those ops and their dependents while syncing the healthy ones:
+
+```json
+{ "error": "op_too_far_in_future", "ops": ["<op hash hex>", ...] }
+```
+
+Op hashes are not secret (the relay stores them; they appear in cursors).
+No other code carries extra fields. No field explains *why* authentication failed, no account
 identifiers are echoed, no stack traces, no internal ids. `401` for both “bad
 token” and “unknown account”; `404` for both “no such vault” and “not yours”.
 

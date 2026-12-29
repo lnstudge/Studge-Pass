@@ -145,7 +145,7 @@ impl MembershipView {
     pub fn enforce_op(&self, author_account: &[u8; 16], kind: OpKind) -> CoreResult<()> {
         let member = self.member(author_account).ok_or(CoreError::NotAMember)?;
         match kind {
-            OpKind::Create | OpKind::Update | OpKind::Delete | OpKind::Move => {
+            OpKind::Create | OpKind::Update | OpKind::Delete | OpKind::Move | OpKind::Resolve => {
                 if member.role == Role::Viewer {
                     return Err(CoreError::RoleViolation);
                 }

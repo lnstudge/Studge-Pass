@@ -515,13 +515,17 @@ pub fn device_registry_from_bundle(
     if pairs.len() != 2 {
         return Err(CoreError::InvalidBundle);
     }
-    let now = Timestamp::now()?;
     for (name, value) in pairs {
         match name.as_str() {
             "certs" => {
                 for entry in as_array(value)? {
                     let cert = DeviceCertificate::from_cbor(crate::cbor::as_bytes(entry)?)?;
-                    devices.certify(&cert, &now)?;
+                    // S2-B.3: certificates read from our own encrypted bundle
+                    // are checked for signature, account and revocation, but
+                    // NOT against the local clock — unlocking must not depend
+                    // on it. The 5-minute future-date check applies only when
+                    // a device approves a NEW certificate (DeviceRegistry::certify).
+                    devices.certify_stored(&cert)?;
                 }
             }
             "revocations" => {
@@ -678,13 +682,17 @@ fn unlock_with(
     if pairs.len() != 2 {
         return Err(CoreError::InvalidBundle);
     }
-    let now = Timestamp::now()?;
     for (name, value) in pairs {
         match name.as_str() {
             "certs" => {
                 for entry in as_array(value)? {
                     let cert = DeviceCertificate::from_cbor(crate::cbor::as_bytes(entry)?)?;
-                    devices.certify(&cert, &now)?;
+                    // S2-B.3: certificates read from our own encrypted bundle
+                    // are checked for signature, account and revocation, but
+                    // NOT against the local clock — unlocking must not depend
+                    // on it. The 5-minute future-date check applies only when
+                    // a device approves a NEW certificate (DeviceRegistry::certify).
+                    devices.certify_stored(&cert)?;
                 }
             }
             "revocations" => {
@@ -916,8 +924,6 @@ mod tests {
         let (bundle, secret_key) = account();
         let mut unlocked = unlock_with(PASSWORD, &secret_key, &bundle, fast).expect("unlock");
         let device = SigningKeyPair::from_seed([0x44; 32]);
-        // Unlock verifies certificates against the real clock, so certify at
-        // "now" rather than at a fixed date that may be in the future.
         let now = Timestamp::now().expect("clock");
         unlocked
             .certify_device([0xD1; 16], device.public_bytes(), &now)
@@ -928,6 +934,59 @@ mod tests {
         let reopened = unlock_with(PASSWORD, &secret_key, &sealed, fast).expect("reopen");
         assert!(reopened.devices().knows(&[0xD1; 16]));
         assert_eq!(reopened.head_pin(&[0x77; 16]), Some(&[0x88; 32]));
+    }
+
+    #[test]
+    fn a_bundle_with_a_future_dated_certificate_still_unlocks() {
+        // S2-B.3: a computer whose clock is far behind a certificate's date
+        // must still unlock. The certificate below is dated 2099; reopening
+        // the bundle reads the REAL clock (2026), which the old code compared
+        // against and refused with ClockSkew. Bundle certificates are now
+        // checked for signature, account and revocation only.
+        let (bundle, secret_key) = account();
+        let mut unlocked = unlock_with(PASSWORD, &secret_key, &bundle, fast).expect("unlock");
+        let device = SigningKeyPair::from_seed([0x44; 32]);
+        let future = at("2099-01-01T00:00:00Z");
+        unlocked
+            .certify_device([0xD1; 16], device.public_bytes(), &future)
+            .expect("certify at the approval-time clock");
+
+        let sealed = unlocked.seal().expect("seal");
+        let reopened = unlock_with(PASSWORD, &secret_key, &sealed, fast)
+            .expect("a future-dated certificate must not block unlocking");
+        assert!(reopened.devices().knows(&[0xD1; 16]));
+    }
+
+    #[test]
+    fn a_bundle_with_a_revoked_device_still_refuses_its_ops() {
+        // S2-B.3 keeps the revocation check on bundle certificates: after
+        // reopen, the revoked device's key is refused for ops dated at or
+        // after the revocation, and accepted for ops dated before it.
+        let (bundle, secret_key) = account();
+        let mut unlocked = unlock_with(PASSWORD, &secret_key, &bundle, fast).expect("unlock");
+        let device = SigningKeyPair::from_seed([0x44; 32]);
+        unlocked
+            .certify_device(
+                [0xD1; 16],
+                device.public_bytes(),
+                &at("2026-11-05T10:00:00Z"),
+            )
+            .expect("certify");
+        unlocked
+            .revoke_device([0xD1; 16], &at("2026-11-05T11:00:00Z"), "lost phone")
+            .expect("revoke after the certificate date");
+
+        let sealed = unlocked.seal().expect("seal");
+        let reopened = unlock_with(PASSWORD, &secret_key, &sealed, fast).expect("reopen");
+        assert!(reopened.devices().knows(&[0xD1; 16]));
+        assert!(reopened
+            .devices()
+            .key_at(&[0xD1; 16], &at("2026-11-05T10:30:00Z"))
+            .is_ok());
+        assert!(reopened
+            .devices()
+            .key_at(&[0xD1; 16], &at("2026-11-05T12:00:00Z"))
+            .is_err());
     }
 
     #[test]

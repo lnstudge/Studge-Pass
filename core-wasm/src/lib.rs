@@ -37,6 +37,7 @@ use studge_core::oplog::materialise;
 use studge_core::oplog::op::{Op, OpKind, StoredOp};
 use studge_core::oplog::Dag;
 use studge_core::storage::{LocalStore, MemoryStore};
+use studge_core::sync::SyncStateRecord;
 use studge_core::vault::items::{Item, ItemKind, UrlMatch};
 use studge_core::vault::matching;
 use studge_core::vault::templates::template;
@@ -91,6 +92,10 @@ enum WasmError {
     NoItem,
     NoField,
     InvalidRequest,
+    /// 1.5: the item has unresolved conflicting versions.
+    ItemConflicted,
+    /// 1.7: an op failed DAG verification — never stored, never silent.
+    OpRejected,
     Internal,
     InternalWith(String),
 }
@@ -106,6 +111,10 @@ impl From<WasmError> for JsError {
             WasmError::NoItem => "item not found",
             WasmError::NoField => "field not found",
             WasmError::InvalidRequest => "request rejected (origin/rpId/credential mismatch)",
+            WasmError::ItemConflicted => {
+                "item has unresolved conflicting versions; resolve the conflict first"
+            }
+            WasmError::OpRejected => "an op failed verification and was not stored",
             WasmError::Internal => "internal error",
             WasmError::InternalWith(m) => return JsError::new(&format!("internal error: {m}")),
         })
@@ -138,6 +147,9 @@ fn to_js<T: Serialize>(v: &T) -> Result<JsValue, JsError> {
 struct Session {
     account_id_hex: String,
     items: Vec<Item>,
+    /// 1.7: ops on disk that failed verification on load. They stay on
+    /// disk; the count is surfaced via StatusView so it is never silent.
+    rejected_ops: usize,
     vault_id: [u8; 16],
     device_id: [u8; 16],
     account_key_bytes: Zeroizing<[u8; 32]>,
@@ -199,6 +211,8 @@ struct StatusView {
     /// The active vault id (hex); needed by the Phase 11 share flows.
     vault_id: Option<String>,
     item_count: usize,
+    /// 1.7: ops that failed verification on load (kept on disk).
+    rejected_ops: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -289,6 +303,15 @@ struct StoreSnapshot {
     bundles: Vec<(String, String)>,    // account_id hex, bundle cbor hex
     vault_keys: Vec<(String, String)>, // vault_id hex, envelope cbor hex
     meta: Vec<(String, String)>,       // key, value hex
+    /// Accepted-op marks (S2-C.6): (vault_id hex, op hash hex). Absent in
+    /// snapshots written before A3; the serde default keeps them opening.
+    #[serde(default)]
+    accepted: Vec<(String, String)>,
+    /// Per-vault sync state records (S2-C.1): (vault_id hex, record cbor
+    /// hex). Absent in snapshots written before A3; the serde default keeps
+    /// them opening.
+    #[serde(default)]
+    sync_states: Vec<(String, String)>,
 }
 
 fn vault_ids(app: &App) -> WResult<Vec<String>> {
@@ -306,6 +329,8 @@ fn export_store_inner() -> WResult<String> {
         let mut ops = Vec::new();
         let mut heads = Vec::new();
         let mut vault_keys = Vec::new();
+        let mut accepted = Vec::new();
+        let mut sync_states = Vec::new();
         for vid_hex in vault_ids(app)? {
             let vid: [u8; 16] = hex_decode(&vid_hex)?
                 .try_into()
@@ -320,6 +345,15 @@ fn export_store_inner() -> WResult<String> {
                 heads.push((
                     vid_hex.clone(),
                     hex(&head.to_cbor().map_err(WasmError::from)?),
+                ));
+            }
+            for hash in store.list_accepted_ops(&vid).map_err(WasmError::from)? {
+                accepted.push((vid_hex.clone(), hex(&hash)));
+            }
+            if let Some(record) = store.get_sync_state(&vid).map_err(WasmError::from)? {
+                sync_states.push((
+                    vid_hex.clone(),
+                    hex(&record.to_cbor().map_err(WasmError::from)?),
                 ));
             }
             if let Some(env) = store.get_vault_key(&vid).map_err(WasmError::from)? {
@@ -350,6 +384,8 @@ fn export_store_inner() -> WResult<String> {
             bundles,
             vault_keys,
             meta,
+            accepted,
+            sync_states,
         })
         .map_err(|_| WasmError::Internal)
     })
@@ -367,6 +403,27 @@ fn import_store_inner(json: &str) -> WResult<()> {
             let op = StoredOp::from_cbor(&hex_decode(cbor_hex)?).map_err(WasmError::from)?;
             let _ = vid;
             store.put_op(&op).map_err(WasmError::from)?;
+        }
+        for (vid_hex, hash_hex) in &snap.accepted {
+            let vid: [u8; 16] = hex_decode(vid_hex)?
+                .try_into()
+                .map_err(|_| WasmError::Internal)?;
+            let hash: [u8; 32] = hex_decode(hash_hex)?
+                .try_into()
+                .map_err(|_| WasmError::Internal)?;
+            store
+                .mark_op_accepted(&vid, &hash)
+                .map_err(WasmError::from)?;
+        }
+        for (vid_hex, cbor_hex) in &snap.sync_states {
+            let vid: [u8; 16] = hex_decode(vid_hex)?
+                .try_into()
+                .map_err(|_| WasmError::Internal)?;
+            let record =
+                SyncStateRecord::from_cbor(&hex_decode(cbor_hex)?).map_err(WasmError::from)?;
+            store
+                .put_sync_state(&vid, &record)
+                .map_err(WasmError::from)?;
         }
         for (vid_hex, cbor_hex) in &snap.heads {
             let _vid: [u8; 16] = hex_decode(vid_hex)?
@@ -558,16 +615,14 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
         let vk = unwrap_vault_key(&account_key, &vid, &vk_env).map_err(WasmError::from)?;
         let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
             .map_err(WasmError::from)?;
-        let mut dag = Dag::new(vid);
-        for op in app.store.list_ops(&vid).map_err(WasmError::from)? {
-            let _ = dag.add(op, &devices);
-        }
+        let (dag, rejected_ops) = load_dag(&mut app.store, vid, &devices)?;
         let materialised = materialise(&dag, &vk).map_err(WasmError::from)?;
         let items: Vec<Item> = materialised.items().cloned().collect();
         let account_id_hex = cfg.account_id.clone();
         app.session = Some(Session {
             account_id_hex: account_id_hex.clone(),
             items,
+            rejected_ops,
             vault_id: vid,
             device_id,
             account_key_bytes,
@@ -582,6 +637,7 @@ fn unlock_inner(password: &str, secret_key_hex: &str) -> WResult<StatusView> {
             account_id: Some(account_id_hex),
             vault_id: Some(hex(&vid)),
             item_count: app.session.as_ref().map(|s| s.items.len()).unwrap_or(0),
+            rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0),
         })
     })
 }
@@ -621,6 +677,7 @@ fn lock_inner() -> WResult<StatusView> {
             account_id,
             vault_id: None,
             item_count: 0,
+            rejected_ops: 0,
         })
     })
 }
@@ -649,6 +706,7 @@ fn status_inner() -> WResult<StatusView> {
             account_id,
             vault_id,
             item_count,
+            rejected_ops: app.session.as_ref().map(|s| s.rejected_ops).unwrap_or(0),
         })
     })
 }
@@ -666,6 +724,47 @@ struct VaultCtx {
     vk: VaultKey,
     devices: studge_core::oplog::devices::DeviceRegistry,
     dag: Dag,
+}
+
+/// 1.7: load the DAG from the store. Ops this device already verified and
+/// accepted (S2-C.6 marks) are never re-judged by revocation time on reopen;
+/// signatures are still checked on both paths. A rejected op is NOT silently
+/// dropped: it stays on disk, the other ops still load, and the count is
+/// returned so the caller surfaces it (StatusView.rejected_ops).
+fn load_dag(
+    store: &mut MemoryStore,
+    vault_id: [u8; 16],
+    devices: &studge_core::oplog::devices::DeviceRegistry,
+) -> WResult<(Dag, usize)> {
+    let accepted: std::collections::BTreeSet<studge_core::oplog::op::OpHash> = store
+        .list_accepted_ops(&vault_id)
+        .map_err(WasmError::from)?
+        .into_iter()
+        .collect();
+    let mut dag = Dag::new(vault_id);
+    let mut rejected = 0usize;
+    let ops = store.list_ops(&vault_id).map_err(WasmError::from)?;
+    for op in ops {
+        let hash = op.hash().map_err(WasmError::from)?;
+        let result = if accepted.contains(&hash) {
+            dag.add_accepted(op, devices)
+        } else {
+            dag.add(op, devices)
+        };
+        match result {
+            Ok(_) => {
+                if !accepted.contains(&hash) {
+                    // Persist the acceptance so a later reopen never
+                    // re-judges this op by revocation time.
+                    store
+                        .mark_op_accepted(&vault_id, &hash)
+                        .map_err(WasmError::from)?;
+                }
+            }
+            Err(_) => rejected += 1,
+        }
+    }
+    Ok((dag, rejected))
 }
 
 fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
@@ -689,13 +788,11 @@ fn open_vault(app: &mut App) -> WResult<(Session, VaultCtx)> {
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
         .map_err(WasmError::from)?;
     let vault_id = session.vault_id;
-    let mut dag = Dag::new(vault_id);
-    for op in app.store.list_ops(&vault_id).map_err(WasmError::from)? {
-        let _ = dag.add(op, &devices);
-    }
+    let (dag, rejected_ops) = load_dag(&mut app.store, vault_id, &devices)?;
     let session = Session {
         account_id_hex: session.account_id_hex.clone(),
         items: session.items.clone(),
+        rejected_ops,
         vault_id: session.vault_id,
         device_id: session.device_id,
         account_key_bytes: Zeroizing::new(*session.account_key_bytes),
@@ -753,8 +850,16 @@ fn commit_op(
     .map_err(WasmError::from)?
     .sign(&device_key)
     .map_err(WasmError::from)?;
+    // 1.7: verify first, then store — an op the DAG refuses never reaches
+    // the store, and the caller gets a specific error.
+    ctx.dag
+        .add(stored.clone(), &ctx.devices)
+        .map_err(|_| WasmError::OpRejected)?;
     app.store.put_op(&stored).map_err(WasmError::from)?;
-    let _ = ctx.dag.add(stored, &ctx.devices);
+    let hash = stored.hash().map_err(WasmError::from)?;
+    app.store
+        .mark_op_accepted(&ctx.vault_id, &hash)
+        .map_err(WasmError::from)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
@@ -963,6 +1068,17 @@ pub fn add_item(input: JsValue) -> Result<JsValue, JsError> {
     to_js(&add_item_inner(&input)?)
 }
 
+/// 1.5: only an explicit resolve op may end a conflict (SPEC 6.6). A plain
+/// update or delete on a conflicted item would silently pick a side, so every
+/// client refuses it with a clear error.
+fn reject_if_conflicted(ctx: &VaultCtx, id: &[u8; 16]) -> WResult<()> {
+    let materialised = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+    if materialised.is_conflicted(id) {
+        return Err(WasmError::ItemConflicted);
+    }
+    Ok(())
+}
+
 fn update_item_inner(id_hex: &str, input: &ItemInput) -> WResult<ItemSummary> {
     with_app(|app| {
         let id: [u8; 16] = hex_decode(id_hex)?
@@ -972,6 +1088,7 @@ fn update_item_inner(id_hex: &str, input: &ItemInput) -> WResult<ItemSummary> {
         if !session.items.iter().any(|i| *i.id() == id) {
             return Err(WasmError::NoItem);
         }
+        reject_if_conflicted(&ctx, &id)?;
         let item = build_item(input, ctx.vault_id, id)?;
         let payload = item.to_payload_bytes().map_err(WasmError::from)?;
         commit_op(app, &mut ctx, &session, OpKind::Update, id, &payload)?;
@@ -1000,6 +1117,7 @@ fn delete_item_inner(id_hex: &str) -> WResult<()> {
         if !session.items.iter().any(|i| *i.id() == id) {
             return Err(WasmError::NoItem);
         }
+        reject_if_conflicted(&ctx, &id)?;
         commit_op(app, &mut ctx, &session, OpKind::Delete, id, &[])
     })
 }
@@ -1248,21 +1366,31 @@ fn create_passkey_inner(
         item.set_field("created_at", now.as_str(), &now)
             .map_err(WasmError::from)?;
         let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+        // A2 (founder): validate the link target BEFORE the passkey item is
+        // committed, so a refusal leaves nothing half done. A plain update
+        // on a conflicted login would silently pick a side (SPEC 6.6), so
+        // the same guard as update_item/delete_item applies here.
+        let link_login: Option<([u8; 16], Item)> = match link_login_id_hex {
+            Some(login_hex) => {
+                let login_id: [u8; 16] = hex_decode(&login_hex)?
+                    .try_into()
+                    .map_err(|_| WasmError::NoItem)?;
+                let login = app
+                    .session
+                    .as_ref()
+                    .ok_or(WasmError::Locked)?
+                    .items
+                    .iter()
+                    .find(|i| *i.id() == login_id && i.kind() == ItemKind::Login)
+                    .ok_or(WasmError::NoItem)?
+                    .clone();
+                reject_if_conflicted(&ctx, &login_id)?;
+                Some((login_id, login))
+            }
+            None => None,
+        };
         commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload)?;
-        if let Some(login_hex) = link_login_id_hex {
-            let login_id: [u8; 16] = hex_decode(&login_hex)?
-                .try_into()
-                .map_err(|_| WasmError::NoItem)?;
-            let login = app
-                .session
-                .as_ref()
-                .ok_or(WasmError::Locked)?
-                .items
-                .iter()
-                .find(|i| *i.id() == login_id && i.kind() == ItemKind::Login)
-                .ok_or(WasmError::NoItem)?
-                .clone();
-            let mut login = login;
+        if let Some((login_id, mut login)) = link_login {
             login
                 .add_passkey(&created.credential_id, &now)
                 .map_err(WasmError::from)?;
@@ -2616,6 +2744,210 @@ mod tests {
         assert!(list_items_inner().unwrap().is_empty());
     }
 
+    /// A3 (founder): the snapshot must carry the accepted-op marks and the
+    /// sync state, or a restart silently drops them. Real export, a NEW
+    /// client object (the whole app is dropped), a real import.
+    #[test]
+    fn snapshot_preserves_acceptance_marks_and_sync_state() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("Demo Bank", &demo_value())).expect("add");
+        let (vault_id, expected_marks, expected) = with_app(|app| {
+            let vault_id = app.session.as_ref().ok_or(WasmError::Locked)?.vault_id;
+            let ops = app.store.list_ops(&vault_id).map_err(WasmError::from)?;
+            let head = app.store.get_head(&vault_id).map_err(WasmError::from)?;
+            let marks = app
+                .store
+                .list_accepted_ops(&vault_id)
+                .map_err(WasmError::from)?;
+            let record = SyncStateRecord {
+                pending: ops.clone(),
+                clock_held: Vec::new(),
+                last_pull_cursor: ops.last().and_then(|o| o.hash().ok()),
+                is_tofu: true,
+                pinned_head: head,
+                head_unpublished: true,
+            };
+            app.store
+                .put_sync_state(&vault_id, &record)
+                .map_err(WasmError::from)?;
+            Ok((vault_id, marks, record))
+        })
+        .expect("setup");
+        assert!(!expected_marks.is_empty(), "commit marked the ops accepted");
+
+        let snap = export_store_inner().expect("export");
+        APP.with(|cell| *cell.borrow_mut() = None); // a NEW client object
+        import_store_inner(&snap).expect("import");
+        let (marks2, record2) = with_app(|app| {
+            let marks = app
+                .store
+                .list_accepted_ops(&vault_id)
+                .map_err(WasmError::from)?;
+            let record = app
+                .store
+                .get_sync_state(&vault_id)
+                .map_err(WasmError::from)?;
+            Ok((marks, record))
+        })
+        .expect("read back");
+        assert_eq!(
+            marks2, expected_marks,
+            "accepted marks survive the snapshot"
+        );
+        let record2 = record2.expect("sync state survives the snapshot");
+        assert_eq!(record2.pending.len(), expected.pending.len());
+        assert_eq!(record2.last_pull_cursor, expected.last_pull_cursor);
+        assert!(record2.is_tofu);
+        assert!(record2.head_unpublished);
+        assert!(record2.pinned_head.is_some());
+
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock2");
+        set_device_seed_inner(&init.device_seed).expect("seed2");
+        assert_eq!(list_items_inner().expect("list").len(), 1);
+    }
+
+    /// A3 (founder): an op accepted before its device was removed must still
+    /// load after a real export -> NEW client object -> import -> reopen.
+    /// Without the marks in the snapshot the reopen re-judges the op by
+    /// revocation time and drops it.
+    #[test]
+    fn accepted_op_from_a_removed_device_survives_export_import_reopen() {
+        use studge_core::crypto::keys::VaultKey;
+        use studge_core::crypto::signing::{
+            DeviceCertificate, DeviceRevocation, SigningKeyPair, Timestamp,
+        };
+        use studge_core::oplog::devices::DeviceRegistry;
+        use studge_core::oplog::op::{Op, OpKind};
+
+        fn ts(secs: i64) -> Timestamp {
+            Timestamp::from_unix_seconds(secs).expect("ts")
+        }
+        let identity = SigningKeyPair::from_seed([21u8; 32]);
+        let device_a = SigningKeyPair::from_seed([22u8; 32]);
+        let account = [0xC1u8; 16];
+        let vault = [0x52u8; 16];
+        let item = [0x53u8; 16];
+        let id_a = [0x2Au8; 16];
+        let vk = VaultKey::from_bytes([23u8; 32]);
+
+        let mut registry = DeviceRegistry::new(account, identity.public_bytes());
+        let cert =
+            DeviceCertificate::create(&identity, account, id_a, device_a.public_bytes(), ts(500))
+                .expect("cert");
+        registry.certify(&cert, &ts(600)).expect("certify");
+
+        let env = Op::seal_payload(&vk, &vault, &item, OpKind::Create, b"").expect("seal");
+        let genesis = Op::new(
+            vault,
+            [8u8; 16],
+            vec![],
+            1,
+            id_a,
+            ts(1000),
+            OpKind::Create,
+            Some(item),
+            env,
+        )
+        .expect("op")
+        .sign(&device_a)
+        .expect("sign");
+        let genesis_hash = genesis.hash().expect("hash");
+
+        let mut store = MemoryStore::new();
+        store.put_op(&genesis).expect("put");
+        store
+            .put_meta(
+                "vault_ids",
+                &serde_json::to_vec(&vec![hex(&vault)]).expect("json"),
+            )
+            .expect("meta");
+        // First load verifies and marks the op accepted.
+        let (dag, rejected) = load_dag(&mut store, vault, &registry).expect("load");
+        assert_eq!((dag.len(), rejected), (1, 0));
+
+        // Device A is removed.
+        let mut later = DeviceRegistry::new(account, identity.public_bytes());
+        later.certify(&cert, &ts(600)).expect("certify later");
+        let revocation =
+            DeviceRevocation::create(&identity, account, id_a, ts(500), "test removal")
+                .expect("revocation");
+        later.revoke(&revocation).expect("revoke");
+
+        // Real export -> a NEW client object -> real import.
+        with_app(|app| {
+            app.store = store;
+            app.session = None;
+            Ok(())
+        })
+        .expect("set store");
+        let snap = export_store_inner().expect("export");
+        APP.with(|cell| *cell.borrow_mut() = None);
+        import_store_inner(&snap).expect("import");
+
+        let (dag2, rejected2) =
+            with_app(|app| load_dag(&mut app.store, vault, &later)).expect("reopen");
+        assert_eq!(
+            rejected2, 0,
+            "the accepted op is not re-judged after removal"
+        );
+        assert_eq!(dag2.len(), 1);
+        assert!(
+            dag2.has(&genesis_hash),
+            "the removed device's accepted op survived the restart"
+        );
+    }
+
+    /// A3 (founder): a snapshot written by the code on main must still open
+    /// (same fixture as the ffi test, produced by main 445e8e1's
+    /// export_store; fake demo data only).
+    #[test]
+    fn old_main_snapshot_still_opens() {
+        let snap = include_str!("../../core-ffi/tests/fixtures/main-old-snapshot.json");
+        APP.with(|cell| *cell.borrow_mut() = None);
+        import_store_inner(snap).expect("import of a main-era snapshot");
+        with_app(|app| {
+            assert!(
+                app.store
+                    .get_meta("config")
+                    .map_err(WasmError::from)?
+                    .is_some(),
+                "the account config survived"
+            );
+            let ids = vault_ids(app)?;
+            assert_eq!(ids.len(), 1, "one vault in the fixture");
+            let vid: [u8; 16] = hex_decode(&ids[0])?
+                .try_into()
+                .map_err(|_| WasmError::Internal)?;
+            assert!(
+                app.store.list_ops(&vid).map_err(WasmError::from)?.len() >= 3,
+                "the fixture ops survived"
+            );
+            assert!(app.store.get_head(&vid).map_err(WasmError::from)?.is_some());
+            assert!(app
+                .store
+                .get_vault_key(&vid)
+                .map_err(WasmError::from)?
+                .is_some());
+            assert!(app
+                .store
+                .list_accepted_ops(&vid)
+                .map_err(WasmError::from)?
+                .is_empty());
+            assert!(app
+                .store
+                .get_sync_state(&vid)
+                .map_err(WasmError::from)?
+                .is_none());
+            Ok(())
+        })
+        .expect("fixture records");
+        // A wrong key is refused cleanly (the bundle parsed; no panic).
+        let bad = ["no"; 6].join("-");
+        assert!(unlock_inner(&demo_value(), &bad).is_err());
+    }
+
     #[test]
     fn wrong_password_is_rejected() {
         let init = init_inner(&demo_value()).expect("init");
@@ -3112,5 +3444,281 @@ mod phase12_tests {
         emergency_revoke_inner(&grant_id).expect("revoke");
         let list2 = emergency_list_inner().expect("list2");
         assert!(list2.contains("\"revoked\":true"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod sync17_tests {
+    use super::*;
+
+    fn demo_value() -> String {
+        ["pw"; 6].join("-")
+    }
+
+    fn login_input(title: &str, password: &str) -> ItemInput {
+        ItemInput {
+            kind: "login".to_string(),
+            fields: vec![
+                ("title".to_string(), title.to_string()),
+                ("username".to_string(), "demo.user".to_string()),
+                ("password".to_string(), password.to_string()),
+            ],
+            urls: vec!["https://bank.example/login".to_string()],
+            tags: vec![],
+            favourite: false,
+        }
+    }
+
+    /// 1.7: an op the DAG refuses must never reach the store. Compiles
+    /// against the pre-fix code too (same commit_op signature) and FAILS
+    /// there: the old commit_op stored the op first and ignored dag.add.
+    #[test]
+    fn a_refused_op_is_never_stored() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let (refused, before, after) = with_app(|app| {
+            let (session, mut ctx) = open_vault(app)?;
+            // A registry that does not know this device: verification fails.
+            ctx.devices =
+                studge_core::oplog::devices::DeviceRegistry::new([0x99u8; 16], [0x88u8; 32]);
+            let before = app.store.list_ops(&ctx.vault_id)?.len();
+            let r = commit_op(app, &mut ctx, &session, OpKind::Update, [0x33u8; 16], b"");
+            let after = app.store.list_ops(&ctx.vault_id)?.len();
+            Ok((r.is_err(), before, after))
+        })
+        .expect("with_app");
+        assert!(refused, "commit_op refuses an op that fails verification");
+        assert_eq!(before, after, "a refused op is never stored");
+    }
+
+    /// A2 test helper: fork `item_id` into two sibling Update ops (an open
+    /// conflict), the way two devices editing offline would. Both ops share
+    /// the same parents and Lamport clock; each is signed by this device and
+    /// stored, so a later open_vault loads them and materialise reports the
+    /// conflict.
+    fn fork_item(app: &mut App, item_id: [u8; 16], title_a: &str, title_b: &str) -> WResult<()> {
+        let (session, mut ctx) = open_vault(app)?;
+        let parents = ctx.dag.heads();
+        let lamport = ctx.dag.lamport_max() + 1;
+        let now = now_ts()?;
+        for title in [title_a, title_b] {
+            let item = build_item(&login_input(title, &demo_value()), ctx.vault_id, item_id)?;
+            let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+            let envelope =
+                Op::seal_payload(&ctx.vk, &ctx.vault_id, &item_id, OpKind::Update, &payload)
+                    .map_err(WasmError::from)?;
+            let op_id: [u8; 16] = studge_core::crypto::random::array().map_err(WasmError::from)?;
+            let stored = Op::new(
+                ctx.vault_id,
+                op_id,
+                parents.clone(),
+                lamport,
+                session.device_id,
+                now.clone(),
+                OpKind::Update,
+                Some(item_id),
+                envelope,
+            )
+            .map_err(WasmError::from)?
+            .sign(&session.device_key())
+            .map_err(WasmError::from)?;
+            ctx.dag
+                .add(stored.clone(), &ctx.devices)
+                .map_err(|_| WasmError::OpRejected)?;
+            app.store.put_op(&stored).map_err(WasmError::from)?;
+        }
+        Ok(())
+    }
+
+    fn op_count() -> usize {
+        with_app(|app| {
+            let (_, ctx) = open_vault(app)?;
+            Ok(app.store.list_ops(&ctx.vault_id)?.len())
+        })
+        .expect("op count")
+    }
+
+    /// A2 (founder): linking a passkey to a CONFLICTED login must be refused
+    /// BEFORE the passkey item is created — a refusal leaves nothing half
+    /// done. Proven failing pre-fix: the old code committed the passkey
+    /// Create first and then wrote the Update with no guard at all.
+    #[test]
+    fn passkey_link_refuses_a_conflicted_login_and_creates_nothing() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let summary = add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let login_id: [u8; 16] = hex_decode(&summary.id)
+            .expect("hex")
+            .try_into()
+            .expect("id");
+        with_app(|app| fork_item(app, login_id, "B", "C")).expect("fork");
+        let before = op_count();
+
+        let result = create_passkey_inner(
+            "https://example.com",
+            "example.com",
+            "",
+            "demo",
+            "Demo",
+            Some(summary.id.clone()),
+        );
+        match result {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("expected ItemConflicted, got a different error"),
+            Ok(_) => panic!("expected ItemConflicted, got Ok"),
+        }
+        assert_eq!(
+            op_count(),
+            before,
+            "a refused link must not commit the passkey item or anything else"
+        );
+    }
+
+    /// A2: the plain update and delete guards in this client refuse a
+    /// conflicted item with the clear ItemConflicted error.
+    #[test]
+    fn update_and_delete_refuse_a_conflicted_item() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        let summary = add_item_inner(&login_input("A", &demo_value())).expect("add item");
+        let login_id: [u8; 16] = hex_decode(&summary.id)
+            .expect("hex")
+            .try_into()
+            .expect("id");
+        with_app(|app| fork_item(app, login_id, "B", "C")).expect("fork");
+
+        match update_item_inner(&summary.id, &login_input("D", &demo_value())) {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("update refused with a different error"),
+            Ok(_) => panic!("update must refuse a conflicted item, got Ok"),
+        }
+        match delete_item_inner(&summary.id) {
+            Err(WasmError::ItemConflicted) => {}
+            Err(_) => panic!("delete refused with a different error"),
+            Ok(_) => panic!("delete must refuse a conflicted item, got Ok"),
+        }
+        // Both competing versions are still there and the item is readable.
+        with_app(|app| {
+            let (_, ctx) = open_vault(app)?;
+            let state = materialise(&ctx.dag, &ctx.vk).map_err(WasmError::from)?;
+            let conflict = state
+                .conflicts()
+                .iter()
+                .find(|c| c.item_id == login_id)
+                .expect("conflict still open");
+            assert_eq!(conflict.versions.len(), 2);
+            Ok(())
+        })
+        .expect("with_app");
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod sync17c_tests {
+    use super::*;
+    use studge_core::crypto::keys::VaultKey;
+    use studge_core::crypto::signing::{
+        DeviceCertificate, DeviceRevocation, SigningKeyPair, Timestamp,
+    };
+    use studge_core::oplog::devices::DeviceRegistry;
+    use studge_core::oplog::op::{Op, OpHash, OpKind};
+    use studge_core::storage::{LocalStore, MemoryStore};
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_unix_seconds(secs).expect("ts")
+    }
+
+    /// Founder item 5: a removed device's already accepted ops are still
+    /// visible after a reopen; rejected ops are counted and stay on disk.
+    #[test]
+    fn accepted_ops_survive_device_removal_and_reopen() {
+        let identity = SigningKeyPair::from_seed([1u8; 32]);
+        let device_a = SigningKeyPair::from_seed([2u8; 32]);
+        let device_b = SigningKeyPair::from_seed([3u8; 32]); // unknown to the registry
+        let account = [0xA1u8; 16];
+        let vault = [0x22u8; 16];
+        let item = [0x33u8; 16];
+        let id_a = [0x0Au8; 16];
+        let id_b = [0x0Bu8; 16];
+        let vk = VaultKey::from_bytes([3u8; 32]);
+
+        let mut registry = DeviceRegistry::new(account, identity.public_bytes());
+        let cert =
+            DeviceCertificate::create(&identity, account, id_a, device_a.public_bytes(), ts(500))
+                .expect("cert");
+        registry.certify(&cert, &ts(600)).expect("certify");
+
+        let mk = |op_id: u8,
+                  parents: Vec<OpHash>,
+                  lamport: u64,
+                  signer: &SigningKeyPair,
+                  dev: [u8; 16]| {
+            let env = Op::seal_payload(&vk, &vault, &item, OpKind::Create, b"").expect("seal");
+            Op::new(
+                vault,
+                [op_id; 16],
+                parents,
+                lamport,
+                dev,
+                ts(1000),
+                OpKind::Create,
+                Some(item),
+                env,
+            )
+            .expect("op")
+            .sign(signer)
+            .expect("sign")
+        };
+        let genesis = mk(1, vec![], 1, &device_a, id_a);
+        let genesis_hash = genesis.hash().expect("hash");
+        let bad = mk(2, vec![genesis_hash], 2, &device_b, id_b);
+        let mut store = MemoryStore::new();
+        store.put_op(&genesis).expect("put");
+        store.put_op(&bad).expect("put");
+
+        // First load: bad op counted, valid op loads and is marked accepted.
+        let (dag, rejected) = load_dag(&mut store, vault, &registry).expect("load");
+        assert_eq!(rejected, 1, "the bad op is counted, not silently dropped");
+        assert_eq!(dag.len(), 1);
+        assert_eq!(
+            store.list_ops(&vault).expect("list").len(),
+            2,
+            "the bad op stays on disk"
+        );
+        assert_eq!(store.list_accepted_ops(&vault).expect("marks").len(), 1);
+
+        // The device is removed (revoked) — key_at now refuses its ops.
+        let mut removed = DeviceRegistry::new(account, identity.public_bytes());
+        removed.certify(&cert, &ts(600)).expect("certify");
+        let revocation =
+            DeviceRevocation::create(&identity, account, id_a, ts(500), "test removal")
+                .expect("rev");
+        removed.revoke(&revocation).expect("revoke");
+        let late = mk(3, vec![genesis_hash], 2, &device_a, id_a); // never accepted
+        store.put_op(&late).expect("put late");
+
+        // REOPEN after removal: the accepted op is still visible.
+        let (dag2, rejected2) = load_dag(&mut store, vault, &removed).expect("reopen");
+        assert_eq!(
+            dag2.len(),
+            1,
+            "the removed device's accepted op is still visible after reopen"
+        );
+        assert!(dag2.has(&genesis_hash));
+        assert_eq!(
+            rejected2, 2,
+            "the bad op and the never-accepted op stay refused"
+        );
+
+        // And once more, to prove stability across repeated reopens.
+        let (dag3, rejected3) = load_dag(&mut store, vault, &removed).expect("reopen2");
+        assert_eq!(dag3.len(), 1);
+        assert_eq!(rejected3, 2);
     }
 }

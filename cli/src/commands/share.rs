@@ -17,6 +17,7 @@ use studge_core::storage::LocalStore;
 
 use crate::app::App;
 use crate::config::Config;
+use crate::vault_util;
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -166,7 +167,7 @@ fn load_vault_view(
     ctx: &ShareContext,
     vault_id: [u8; 16],
 ) -> Result<(MembershipView, Dag, studge_core::crypto::keys::VaultKey)> {
-    let store = app.open_store()?;
+    let mut store = app.open_store()?;
     let vk_env = store
         .get_vault_key(&vault_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -179,12 +180,14 @@ fn load_vault_view(
         .context("no bundle")?;
     let devices = studge_core::account::device_registry_from_bundle(&ctx.account_key, &bundle)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut dag = Dag::new(vault_id);
-    for op in store
-        .list_ops(&vault_id)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-    {
-        let _ = dag.add(op, &devices);
+    // 1.7: sharing REFUSES when any op failed verification — a share exports
+    // this device's history to another device, so a partial view must never
+    // be shared silently (matches the desktop behavior).
+    let (dag, rejected) = vault_util::load_dag_counted(&mut store, vault_id, &devices)?;
+    if rejected > 0 {
+        return Err(anyhow::anyhow!(
+            "{rejected} op(s) failed verification; refusing to share until they are resolved"
+        ));
     }
     let fp = KtEntry::key_fingerprint(&ctx.identity.public_bytes());
     let mut view = MembershipView::genesis(
@@ -203,7 +206,8 @@ fn load_vault_view(
     for hash in ordered {
         if let Some(stored) = dag.get(&hash) {
             if stored.op().kind() == studge_core::oplog::op::OpKind::Membership {
-                let _ = apply_membership_op(&mut view, stored, &vk, &ctx.identity.public_bytes());
+                apply_membership_op(&mut view, stored, &vk, &ctx.identity.public_bytes())
+                    .map_err(|e| anyhow::anyhow!("membership op failed to apply: {e}"))?;
             }
         }
     }
