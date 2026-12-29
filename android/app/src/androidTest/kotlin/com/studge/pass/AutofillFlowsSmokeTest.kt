@@ -177,23 +177,48 @@ class AutofillFlowsSmokeTest {
      * Capture framework evidence at the moment of a timeout, before any
      * cleanup runs (D1): dumpsys autofill, input_method and window, the full
      * view hierarchy, a screenshot, the keyboard state and the focused field.
-     * Saved under /sdcard/timeout-evidence-<tag>/ so the CI evidence step can
-     * pull it after Gradle ends — by then the screen is already gone. The
-     * state line records only the IME shown flag and the focused node's class
-     * and text LENGTH: never content, origins or account ids. The dumps and
-     * the hierarchy hold only this test's throwaway data (patterned demo
-     * passwords, a loopback test page, a fresh emulator account).
+     *
+     * UiAutomation.executeShellCommand does NOT run a shell — it splits the
+     * command into words — so the old version's redirection, && and quotes
+     * were passed as plain arguments and no file was ever written. The fix:
+     * every dumpsys command runs plain and its output is read here; the
+     * files are written from test code into the app's external files dir
+     * (writable under API 34 scoped storage), then copied to
+     * /sdcard/timeout-evidence-<tag> with plain-argv shell commands
+     * (rm -rf / cp -r take plain arguments and work). /sdcard survives
+     * Gradle removing the test app, and CI pulls that folder in its
+     * collect-evidence step. The picture comes from
+     * uiAutomation.takeScreenshot() and the view tree from
+     * UiDevice.dumpWindowHierarchy(File) — not the shell tools.
+     *
+     * The state line records only the IME shown flag and the focused node's
+     * class and text LENGTH: never content, origins or account ids. The
+     * dumps and the hierarchy hold only this test's throwaway data
+     * (patterned demo passwords, a loopback test page, a fresh emulator
+     * account).
      */
     private fun captureTimeoutEvidence(tag: String) {
         runCatching {
             val safe = tag.replace(Regex("[^A-Za-z0-9._-]"), "-")
-            val dir = "/sdcard/timeout-evidence-$safe"
-            shell("rm -rf $dir && mkdir -p $dir")
-            shell("dumpsys autofill > $dir/dumpsys-autofill.txt 2>&1")
-            shell("dumpsys input_method > $dir/dumpsys-input_method.txt 2>&1")
-            shell("dumpsys window > $dir/dumpsys-window.txt 2>&1")
-            shell("uiautomator dump $dir/hierarchy.xml > /dev/null 2>&1")
-            shell("screencap -p $dir/screenshot.png > /dev/null 2>&1")
+            val external = context.getExternalFilesDir(null)
+                ?: error("no external files dir for evidence")
+            val localDir = java.io.File(external, "timeout-evidence-$safe")
+            check(localDir.mkdirs() || localDir.isDirectory) { "mkdir failed: $localDir" }
+
+            // Plain commands only: output read here, files written here.
+            java.io.File(localDir, "dumpsys-autofill.txt").writeText(shell("dumpsys autofill"))
+            java.io.File(localDir, "dumpsys-input_method.txt").writeText(shell("dumpsys input_method"))
+            java.io.File(localDir, "dumpsys-window.txt").writeText(shell("dumpsys window"))
+
+            // View tree and picture through the framework APIs.
+            device.dumpWindowHierarchy(java.io.File(localDir, "hierarchy.xml"))
+            val bitmap = instrumentation.uiAutomation.takeScreenshot()
+            java.io.FileOutputStream(java.io.File(localDir, "screenshot.png")).use { out ->
+                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)) {
+                    "screenshot compress failed"
+                }
+            }
+
             val imeShown = shell("dumpsys input_method")
                 .lineSequence()
                 .firstOrNull { it.trim().startsWith("mInputShown") }
@@ -204,9 +229,17 @@ class AutofillFlowsSmokeTest {
             } else {
                 "focused class=${focused.className} len=${focused.text?.length ?: -1}"
             }
-            shell("echo '$imeShown' > $dir/state.txt")
-            shell("echo '$focusedState' >> $dir/state.txt")
-            Log.i("AutofillE2E", "TIMEOUT-EVIDENCE[$safe] saved to $dir: $imeShown; $focusedState")
+            java.io.File(localDir, "state.txt").writeText("$imeShown\n$focusedState\n")
+
+            // Plain-argv shell commands (no redirection, no &&): copy the
+            // folder to /sdcard, which survives app removal and is pulled
+            // by CI. rm -rf first so a re-run cannot nest folders.
+            val sdDir = "/sdcard/timeout-evidence-$safe"
+            shell("rm -rf $sdDir")
+            shell("cp -r ${localDir.absolutePath} /sdcard/")
+            val listing = shell("ls $sdDir")
+            check(listing.isNotBlank()) { "copy to $sdDir produced no files" }
+            Log.i("AutofillE2E", "TIMEOUT-EVIDENCE[$safe] saved to $sdDir: $imeShown; $focusedState; files: $listing")
         }.onFailure {
             Log.i("AutofillE2E", "TIMEOUT-EVIDENCE[$tag] capture failed: ${it.message}")
         }
@@ -418,10 +451,10 @@ class AutofillFlowsSmokeTest {
             val itemsBefore = SharedVaultSession.current()?.status()?.itemCount?.toInt() ?: -1
             tapWebElement("username")
             evalJs("document.getElementById('username').select(); 'sel'")
-            shell("input text 'newuser@example.com'")
+            shell("input text newuser@example.com")
             tapWebElement("password")
             evalJs("document.getElementById('password').select(); 'sel'")
-            shell("input text '${testPassword2()}'")
+            shell("input text ${testPassword2()}")
             hideIme()
             // The save session ends when the activity finishes; with
             // SaveInfo on the fill response the framework treats the form
@@ -517,7 +550,7 @@ class AutofillFlowsSmokeTest {
         } finally {
             server.stop()
             runCatching {
-                shell("settings put secure autofill_service ''")
+                shell("settings delete secure autofill_service")
             }
         }
     }

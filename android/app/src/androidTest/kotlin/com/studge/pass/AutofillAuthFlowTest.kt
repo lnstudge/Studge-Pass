@@ -339,21 +339,38 @@ class AutofillAuthFlowTest {
         )
         assertFalse("AutofillAuthActivity must not be exported", info.exported)
 
-        // Cross-UID attempt from the shell UID (stderr merged so a denial is
-        // captured). On debuggable builds Android lets shell/root bypass
-        // exported checks (developer convenience), so the denial itself is
-        // only asserted on non-debuggable builds; the exported=false flag
-        // above is the control that protects real app UIDs on every build.
-        val prop = instrumentation.uiAutomation.executeShellCommand("getprop ro.debuggable 2>&1")
+        // Cross-UID attempt from the shell UID. executeShellCommand does not
+        // run a shell (D1): it splits the command into words, so a trailing
+        // "2>&1" was passed as a literal argument and merged nothing. The
+        // commands below are plain argv, and the non-debuggable assertion
+        // checks the observable outcome (the activity never takes the
+        // foreground) instead of parsing a stream that was never merged.
+        // On debuggable builds Android lets shell/root bypass exported
+        // checks (developer convenience), so the denial itself is only
+        // asserted on non-debuggable builds; the exported=false flag above
+        // is the control that protects real app UIDs on every build.
+        val prop = instrumentation.uiAutomation.executeShellCommand("getprop ro.debuggable")
         val debuggable = ParcelFileDescriptor.AutoCloseInputStream(prop).bufferedReader().readText().trim() == "1"
         val attempt = instrumentation.uiAutomation.executeShellCommand(
-            "am start -n com.studge.pass/com.studge.pass.autofill.AutofillAuthActivity 2>&1",
+            "am start -n com.studge.pass/com.studge.pass.autofill.AutofillAuthActivity",
         )
-        val text = ParcelFileDescriptor.AutoCloseInputStream(attempt).bufferedReader().readText()
+        ParcelFileDescriptor.AutoCloseInputStream(attempt).bufferedReader().readText()
         if (!debuggable) {
-            assertTrue(
-                "shell-UID launch must be denied on production builds, got: $text",
-                text.contains("Permission Denial", ignoreCase = true),
+            // Bounded poll: the auth activity must never take the foreground.
+            val deadline = System.currentTimeMillis() + 5_000
+            var foregrounded = false
+            while (System.currentTimeMillis() < deadline && !foregrounded) {
+                val windows = ParcelFileDescriptor.AutoCloseInputStream(
+                    instrumentation.uiAutomation.executeShellCommand("dumpsys window"),
+                ).bufferedReader().readText()
+                foregrounded = windows.lineSequence()
+                    .filter { it.contains("mCurrentFocus") }
+                    .any { it.contains("AutofillAuthActivity") }
+                if (!foregrounded) Thread.sleep(300L)
+            }
+            assertFalse(
+                "shell-UID launch must not open the auth activity on production builds",
+                foregrounded,
             )
         } else {
             // Debuggable build: the shell launch may have opened the activity.
