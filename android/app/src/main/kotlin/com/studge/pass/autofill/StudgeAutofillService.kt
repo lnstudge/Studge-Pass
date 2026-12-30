@@ -1,6 +1,5 @@
 package com.studge.pass.autofill
 
-import android.app.PendingIntent
 import android.content.Intent
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
@@ -10,8 +9,10 @@ import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
+import android.util.Log
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
+import com.studge.pass.BuildConfig
 import com.studge.pass.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +53,11 @@ import kotlinx.coroutines.launch
  */
 class StudgeAutofillService : AutofillService() {
 
+    private companion object {
+        /** Tag for the DEBUG-only boolean diagnostic (see onFillRequest). */
+        const val SERVICE_LOG_TAG = "StudgeAutofillService"
+    }
+
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + Dispatchers.IO)
     private val bridge = AutofillVaultBridge()
@@ -83,6 +89,20 @@ class StudgeAutofillService : AutofillService() {
                     isUnlocked = unlocked,
                     matches = matches,
                 )
+                // DEBUG-only diagnostic for the R-1301 hostile-app test
+                // (AutofillHostileAppTest reads it back via logcat). Booleans
+                // and counts only — never origins, package names, item data
+                // or any secret. Guarded by BuildConfig.DEBUG.
+                if (BuildConfig.DEBUG) {
+                    Log.i(
+                        SERVICE_LOG_TAG,
+                        "fill request: hasOrigin=${parsed.hasWebOrigin()} " +
+                            "userField=${parsed.usernameFieldId != null} " +
+                            "passField=${parsed.passwordFieldId != null} " +
+                            "unlocked=$unlocked matches=${matches.size} " +
+                            "decision=${decision::class.simpleName}",
+                    )
+                }
                 when (decision) {
                     FillDecision.NoOrigin, FillDecision.NoMatches -> callback.onSuccess(null)
                     FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
@@ -110,12 +130,7 @@ class StudgeAutofillService : AutofillService() {
                         val id = SaveRequestRegistry.put(decision.draft)
                         val intent = Intent(this@StudgeAutofillService, SaveConfirmActivity::class.java)
                             .putExtra(SaveConfirmActivity.EXTRA_SAVE_ID, id)
-                        val pending = PendingIntent.getActivity(
-                            this@StudgeAutofillService,
-                            REQUEST_SAVE,
-                            intent,
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                        )
+                        val pending = AutofillPendingIntents.createSave(this@StudgeAutofillService, intent)
                         // The system launches the confirmation UI from the
                         // autofilled app's context; the activity performs the
                         // save itself and returns RESULT_OK (API 28 contract).
@@ -168,12 +183,7 @@ class StudgeAutofillService : AutofillService() {
             intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_INLINE_SPEC, inline.spec)
             intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_INLINE_MAX, inline.maxCount)
         }
-        val pending = PendingIntent.getActivity(
-            this,
-            REQUEST_AUTH,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
+        val pending = AutofillPendingIntents.createAuth(this, intent)
         val label = getString(R.string.autofill_unlock_action)
         val presentation = RemoteViews(packageName, R.layout.autofill_dataset_item)
             .apply { setTextViewText(R.id.autofill_dataset_text, label) }
@@ -210,10 +220,5 @@ class StudgeAutofillService : AutofillService() {
             passwordId = passwordId,
             inline = AutofillResponseFactory.inlineConfigOrNull(request),
         )
-    }
-
-    private companion object {
-        const val REQUEST_AUTH = 1001
-        const val REQUEST_SAVE = 1002
     }
 }

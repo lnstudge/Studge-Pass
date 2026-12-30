@@ -6,20 +6,33 @@ import android.view.View
 import android.view.autofill.AutofillId
 
 /**
- * Walks the framework-provided [AssistStructure] and extracts only what
- * the autofill service may trust (SPEC §12.3, R-1301): the web origin
- * (scheme + domain, both set by the browser/WebView, never by page
- * scripts) and the username/password field ids. Page-controlled data is
- * never used as an origin.
+ * Walks the framework-provided [AssistStructure] and extracts what the
+ * autofill service may use (SPEC §12.3, R-1301, work-order A2/A3):
+ * the calling activity component (system-stamped, see below), the web
+ * origin resolved PER FIELD ([resolveCommonOrigin]) and the
+ * username/password field ids.
  *
- * Fail-closed rules (founder-approved 13b scope):
- * - No web domain or no scheme → [ParsedStructure.hasWebOrigin] is false
- *   and the service offers nothing (compat mode included).
+ * Trust model (corrected 2026-12-30, R-1301):
+ * - `webDomain`/`webScheme` are APP-PROVIDED: any app can call
+ *   `ViewStructure.setWebDomain()` on its own views, and AOSP parses the
+ *   scheme out of that text (`AssistStructure.ViewNode.setWebDomain`:
+ *   `mWebScheme = uri.getScheme()`). They are NEVER trusted on their own —
+ *   the caller must additionally be a verified browser (A2), and the origin
+ *   must be consistent across the credential fields (A3, below).
+ * - `activityComponent` is stamped by system_server
+ *   (`ActivityTaskManagerService.reportAssistContextExtras` sets it from its
+ *   own ActivityRecord), so it identifies the real calling activity.
+ *
+ * Fail-closed rules:
+ * - No resolvable common origin for the credential fields →
+ *   [ParsedStructure.hasWebOrigin] is false and the service offers nothing
+ *   (compat mode included).
  * - Only `http`/`https` schemes are accepted; anything else is treated as
  *   no origin.
  */
 data class ParsedStructure(
     val packageName: String,
+    val activityClassName: String?,
     val webScheme: String?,
     val webDomain: String?,
     val usernameFieldId: AutofillId?,
@@ -41,6 +54,7 @@ class FillStructureParser {
         if (structure == null) {
             return ParsedStructure(
                 packageName = "",
+                activityClassName = null,
                 webScheme = null,
                 webDomain = null,
                 usernameFieldId = null,
@@ -51,13 +65,28 @@ class FillStructureParser {
         }
         val walk = Walk()
         // AssistStructure exposes window nodes, each with a root view node.
+        // All windows form one forest under a synthetic root: a field's
+        // origin comes from its own window tree only, and fields in
+        // different windows must still agree on one origin (fail closed).
+        val roots = mutableListOf<StructureNode>()
         for (w in 0 until structure.windowNodeCount) {
-            walk.visit(structure.getWindowNodeAt(w)?.rootViewNode, 0)
+            walk.visit(structure.getWindowNodeAt(w)?.rootViewNode, 0)?.let { roots.add(it) }
         }
+        val common = resolveCommonOrigin(
+            StructureNode(
+                webScheme = null,
+                webDomain = null,
+                isUsernameField = false,
+                isPasswordField = false,
+                children = roots,
+            )
+        )
+        val component = structure.activityComponent
         return ParsedStructure(
-            packageName = structure.activityComponent?.packageName.orEmpty(),
-            webScheme = walk.scheme,
-            webDomain = walk.domain,
+            packageName = component?.packageName.orEmpty(),
+            activityClassName = component?.className,
+            webScheme = common?.scheme,
+            webDomain = common?.domain,
             usernameFieldId = walk.usernameId,
             passwordFieldId = walk.passwordId,
             enteredUsername = walk.enteredUsername,
@@ -81,22 +110,19 @@ class FillStructureParser {
         )
     }
 
+    /**
+     * Builds the pure [StructureNode] tree (for [resolveCommonOrigin]) while
+     * capturing the first username/password field ids and their entered text.
+     * Returns null for a null node; depth-capped like the old walk.
+     */
     private class Walk {
-        var scheme: String? = null
-        var domain: String? = null
         var usernameId: AutofillId? = null
         var passwordId: AutofillId? = null
         var enteredUsername: String? = null
         var enteredPassword: String? = null
 
-        fun visit(node: AssistStructure.ViewNode?, depth: Int) {
-            if (node == null || depth > MAX_DEPTH) return
-
-            // Origin: first non-null wins; browsers set it on the web root.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                if (scheme == null) scheme = node.webScheme?.lowercase()
-            }
-            if (domain == null) domain = node.webDomain?.lowercase()
+        fun visit(node: AssistStructure.ViewNode?, depth: Int): StructureNode? {
+            if (node == null || depth > MAX_DEPTH) return null
 
             val hints = node.autofillHints
             val isUsername = hints?.any {
@@ -119,9 +145,23 @@ class FillStructureParser {
                 enteredPassword = node.text?.toString() ?: node.autofillValue?.textValue?.toString()
             }
 
+            val children = mutableListOf<StructureNode>()
             for (i in 0 until node.childCount) {
-                visit(node.getChildAt(i), depth + 1)
+                visit(node.getChildAt(i), depth + 1)?.let { children.add(it) }
             }
+            return StructureNode(
+                // webScheme exists only on API 29+; below that it stays null
+                // and no origin resolves (fail closed, same as before A3).
+                webScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    node.webScheme
+                } else {
+                    null
+                },
+                webDomain = node.webDomain,
+                isUsernameField = isUsername,
+                isPasswordField = isPassword,
+                children = children,
+            )
         }
     }
 }

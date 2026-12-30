@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewStructure
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -23,6 +24,10 @@ import android.widget.LinearLayout
  * app-controlled "origin". Before the R-1301 fix the service trusted it and
  * offered the saved login — one tap from the password. After the fix the
  * caller is not a verified browser, so the service must offer nothing.
+ *
+ * The form is built the way a real hostile app would build it to maximise
+ * the chance of an offer: explicit autofill hints, explicit
+ * IMPORTANT_FOR_AUTOFILL_YES, focusable fields with real layout size.
  *
  * The claimed origin is the loopback test origin the instrumented test saves
  * its throwaway login under. No network is involved — the attack needs no
@@ -45,23 +50,44 @@ class HostileFormActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val density = resources.displayMetrics.density
         val root = WebDomainClaimingLayout(this)
         root.orientation = LinearLayout.VERTICAL
+        val pad = (16 * density).toInt()
+        root.setPadding(pad, pad, pad, pad)
         val username = EditText(this).apply {
             contentDescription = USERNAME_FIELD_DESC
             setAutofillHints(View.AUTOFILL_HINT_USERNAME)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+            isFocusable = true
+            isFocusableInTouchMode = true
             hint = "Username"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (56 * density).toInt()
+            )
         }
         val password = EditText(this).apply {
             contentDescription = PASSWORD_FIELD_DESC
             setAutofillHints(View.AUTOFILL_HINT_PASSWORD)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+            isFocusable = true
+            isFocusableInTouchMode = true
             hint = "Password"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (56 * density).toInt()
+            )
         }
         root.addView(username)
         root.addView(password)
         ownRoot = root
         activeRoot = root
-        setContentView(root)
+        setContentView(
+            root,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
     }
 
     override fun onDestroy() {

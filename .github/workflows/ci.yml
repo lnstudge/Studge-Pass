@@ -176,8 +176,9 @@ jobs:
   android-emulator:
     # ONE JOB PER TEST CLASS, each with a fresh emulator, so one class can
     # never poison another through accumulated process state. Test count is
-    # unchanged apart from the added R-1301 hostile-app class: the same
-    # 7 classes / 22 tests all still run and all are
+    # unchanged apart from the added R-1301 hostile-app and A4
+    # pending-intent classes: the same 8 classes / 25 tests all still run
+    # and all are
     # still required (fail-fast is false so every class reports; any leg
     # failure fails the check).
     strategy:
@@ -192,6 +193,8 @@ jobs:
             class: com.studge.pass.AutofillFlowsSmokeTest
           - short: hostile-app
             class: com.studge.pass.AutofillHostileAppTest
+          - short: pending-intent
+            class: com.studge.pass.AutofillPendingIntentTest
           - short: realclock
             class: com.studge.pass.AutofillAuthRealClockTest
           - short: unlock-done
@@ -525,6 +528,16 @@ jobs:
           fi
           ./gradlew --no-daemon connectedDebugAndroidTest \
             -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
+      # R-1301 hostile-app test diagnostics: the test writes its observations
+      # (offer observations, tap-focus state, dumpsys summary, the service's
+      # DEBUG-only boolean log lines — no origins, no ids, no secrets) to
+      # /sdcard/hostile-diagnostics.txt. Print it on every run, green or red,
+      # so a vacuous pass cannot hide a harness flaw. Other legs simply have
+      # no such file.
+      - name: Print hostile-app diagnostics (always)
+        if: always()
+        run: |
+          adb shell cat /sdcard/hostile-diagnostics.txt 2>/dev/null || echo "(no hostile diagnostics file for this leg)"
       # D4: re-enable settings sync after the tests, also after a failure.
       - name: Re-enable settings sync (D4, always)
         if: always()
