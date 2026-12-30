@@ -431,6 +431,10 @@
 .sd-vault-row-title { font-weight: var(--font-weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-sub { font-size: var(--font-size-xs); color: var(--color-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+/* C4 (2026-12-30): row tiles are white with dark letters in BOTH themes
+   (design export: #FFFFFF tile, also in dark). Letters stay locally
+   generated monograms — never fetched site logos (privacy rule). */
+.sd-vault-row .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
 
 /* One rounded panel with inset dividers, as in Studge 2FA. Children are the
    rows themselves or role wrappers around them. */
@@ -499,8 +503,12 @@
   transition: stroke-dashoffset var(--motion-duration-slow) var(--motion-easing-out),
     stroke var(--motion-duration-slow) var(--motion-easing-out);
 }
-.sd-score-ring-fg[data-tone="good"] { stroke: var(--color-good); }
-.sd-score-ring-fg[data-tone="warning"] { stroke: var(--color-warning); }
+/* C3 (2026-12-30): ring colours per the design export. Good and warning
+   scores use the olive accent in light mode and lime in dark mode (the
+   export renders 76 and 92 identically); bad scores keep red, and the
+   number itself turns red too — colour is never the only signal. */
+.sd-score-ring-fg[data-tone="good"],
+.sd-score-ring-fg[data-tone="warning"] { stroke: var(--color-accent-text); }
 .sd-score-ring-fg[data-tone="critical"] { stroke: var(--color-critical); }
 .sd-score-ring-label {
   position: absolute;
@@ -510,6 +518,7 @@
   line-height: var(--font-line-height-tight);
 }
 .sd-score-ring-value { font-weight: var(--font-weight-semibold); letter-spacing: var(--font-letter-spacing-tight); }
+.sd-score-ring-value[data-tone="critical"] { color: var(--color-critical); }
 .sd-score-ring-caption { max-width: 8ch; text-align: center; font-size: var(--font-size-xs); color: var(--color-fg-muted); }
 
 .sd-progress { display: flex; height: 8px; border-radius: var(--radius-pill); overflow: hidden; background: var(--color-line); }
@@ -628,10 +637,28 @@
    large and centred in line with the ring. */
 .sd-hero-card .sd-score-ring-fg,
 .sd-hero-card .sd-score-ring-fg[data-tone] { stroke: var(--color-accent-fg); }
-.sd-hero-card .sd-score-ring-bg { stroke: rgba(16, 17, 18, 0.16); }
-.sd-hero-card .sd-score-ring-value { color: var(--color-accent-fg); }
+/* Design track: #465D0F at 22% opacity in both themes (a token cannot be
+   used — --color-accent-text flips to lime in dark mode). */
+.sd-hero-card .sd-score-ring-bg { stroke: rgba(70, 93, 15, 0.22); }
+.sd-hero-card .sd-score-ring-value,
+.sd-hero-card .sd-score-ring-value[data-tone] { color: var(--color-accent-fg); }
 .sd-hero-card .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
-.sd-hero-card .sd-password-dots { font-size: 16px; letter-spacing: 0.25em; }
+/* C2: card dots are 3 + 3 large bullets (design: 39px Geist Mono SemiBold,
+   -1.75px tracking, dark #101112 in both themes). */
+.sd-hero-card .sd-password-dots {
+  font-size: 39px;
+  letter-spacing: -1.75px;
+  font-family: var(--font-family-mono), ui-monospace, monospace;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-accent-fg);
+}
+/* C1: icons on the lime card are dark in BOTH themes (design: copy icon
+   #101112 on lime). Was near-white in dark mode — 1.14:1, caught by
+   visual/hero-card-contrast.spec.ts. The focus ring must be dark too:
+   --color-accent-text is lime in dark mode and would be invisible here. */
+.sd-hero-card .sd-icon-btn { color: var(--color-accent-fg); }
+.sd-hero-card .sd-icon-btn:hover { background: rgba(16, 17, 18, 0.08); }
+.sd-hero-card .sd-icon-btn:focus-visible { outline-color: var(--color-accent-fg); }
 
 /* Hidden-password dots: decorative, the accessible name says "hidden". */
 .sd-password-dots {
@@ -641,7 +668,12 @@
   user-select: none;
   white-space: nowrap;
 }
-.sd-vault-row .sd-password-dots { font-size: var(--font-size-md); letter-spacing: 0.25em; }
+.sd-vault-row .sd-password-dots {
+  font-size: 21px;
+  letter-spacing: -0.94px;
+  font-family: var(--font-family-mono), ui-monospace, monospace;
+  font-weight: var(--font-weight-semibold);
+}
 
 /* Dark pill (figma "Fill" / "Pinned" badge on the hero card). */
 .sd-pill-dark {

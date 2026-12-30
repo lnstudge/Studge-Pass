@@ -11,10 +11,11 @@ import {
   blockForeignInjections,
   findForeignElements,
 } from "./foreign-injections";
+import { updateGallery } from "./gallery";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-06b");
-mkdirSync(gallery, { recursive: true });
+if (updateGallery) mkdirSync(gallery, { recursive: true });
 
 const componentStories = [
   "components--buttons",
@@ -102,7 +103,7 @@ for (const id of all) {
       await openStory(page, id, theme);
 
       const name = `${id.replace(/--/g, "-")}-${theme}.png`;
-      await page.screenshot({ path: join(gallery, name), fullPage: true });
+      if (updateGallery) await page.screenshot({ path: join(gallery, name), fullPage: true });
       await expect(page).toHaveScreenshot(name, {
         fullPage: true,
         maxDiffPixelRatio: 0.02,

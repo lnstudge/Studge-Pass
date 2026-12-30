@@ -1,9 +1,10 @@
-// E4 (2026-12-30): the score number must stay fully inside its ring at
-// every ring size in use (36 row, 64 hero, 112 health) for scores
-// 0/34/98/100, in light and dark. Measures the real rendered boxes: every
-// corner of the value's box must lie within the ring stroke's inner edge
-// (radius - strokeWidth/2), with a 1px safety margin. Fails on the old
-// fixed --font-size-xl value at ring size 36.
+// E4+C3 (2026-12-30): the score number must stay fully inside its ring at
+// every ring configuration in use (32/2.5/11 row, 62/4/17 hero, 112 health)
+// for scores 0/34/98/100, in light and dark. Measures the real rendered
+// boxes: every corner of the value's box must lie within the ring stroke's
+// inner edge (radius - strokeWidth/2), with a 1px safety margin. A second
+// test proves a score of 98 still leaves a visible gap (flat arc ends —
+// round caps would extend past the ends and close the gap).
 import { test, expect } from "@playwright/test";
 import { assertNoForeignElements, blockForeignInjections } from "./foreign-injections";
 
@@ -54,5 +55,45 @@ for (const theme of ["light", "dark"] as const) {
         ).toBeLessThanOrEqual(inner);
       }
     }
+  });
+
+  test(`score 98 leaves a visible gap [${theme}]`, async ({ page }) => {
+    await page.goto(
+      `/iframe.html?id=components--score-ring-fit&globals=theme:${theme}&viewMode=story`,
+    );
+    await page.waitForSelector("#storybook-root > *");
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(150);
+    await assertNoForeignElements(page);
+
+    const rings = page.locator(".sd-score-ring");
+    const count = await rings.count();
+    expect(count).toBe(12);
+    let checked98 = 0;
+
+    for (let i = 0; i < count; i++) {
+      const ring = rings.nth(i);
+      const text = ((await ring.locator(".sd-score-ring-value").textContent()) ?? "").trim();
+      const fg = ring.locator(".sd-score-ring-fg");
+      const dasharray = Number(await fg.getAttribute("stroke-dasharray"));
+      const dashoffset = Number(await fg.getAttribute("stroke-dashoffset"));
+      const stroke = Number(await fg.getAttribute("stroke-width"));
+      const linecap = await fg.getAttribute("stroke-linecap");
+      // Visible gap = the undrawn arc minus what the line caps would cover.
+      const capExtension = linecap === "round" ? stroke : 0;
+      const gap = dashoffset - capExtension;
+      if (text === "98") {
+        checked98++;
+        expect(
+          gap,
+          `ring score 98 [${theme}]: visible gap is ${gap.toFixed(2)}px (dashoffset ${dashoffset.toFixed(2)}, cap ${linecap}), need >= 1.5px`,
+        ).toBeGreaterThanOrEqual(1.5);
+      }
+      if (text === "100") {
+        expect(dashoffset, `ring score 100 [${theme}] must be a full circle`).toBe(0);
+      }
+      expect(dasharray).toBeGreaterThan(0);
+    }
+    expect(checked98).toBe(3); // one per ring configuration
   });
 }

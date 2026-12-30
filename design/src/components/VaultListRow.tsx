@@ -43,7 +43,7 @@ export function VaultListRow({ title, subtitle, selected = false, feature = fals
         </span>
       )}
       {typeof score === "number" && (
-        <ScoreRing score={score} size={36} showCaption={false} caption={`${title} score`} />
+        <ScoreRing score={score} size={32} strokeWidth={2.5} valueSize={11} showCaption={false} caption={`${title} score`} />
       )}
       {trailing}
     </button>

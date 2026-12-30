@@ -6,10 +6,11 @@ import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { assertNoForeignElements, blockForeignInjections } from "./foreign-injections";
+import { updateGallery } from "./gallery";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-07");
-mkdirSync(gallery, { recursive: true });
+if (updateGallery) mkdirSync(gallery, { recursive: true });
 
 const stories = [
   "flows-phase-7--search-and-list",
@@ -40,7 +41,8 @@ for (const id of stories) {
     test(`${id} [${theme}] screenshot + axe`, async ({ page }) => {
       if (isPopup) await page.setViewportSize({ width: 360, height: 600 });
       await openStory(page, id, theme);
-      await page.screenshot({ path: join(gallery, `${id.replace(/--/g, "-")}-${theme}.png`), fullPage: true });
+      if (updateGallery)
+        await page.screenshot({ path: join(gallery, `${id.replace(/--/g, "-")}-${theme}.png`), fullPage: true });
       // The Storybook a11y addon runs its own axe pass on story render; retry
       // if we race it ("Axe is already running").
       let results;

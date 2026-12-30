@@ -92,13 +92,13 @@ export function HeroCard({
       <div className="sd-hero-card-body">
         {dots && (
           <span className="sd-password-dots" role="img" aria-label={dotsLabel}>
-            ●●●● ●●●●
+            ••• •••
           </span>
         )}
         <span className="sd-hero-card-actions">
           {actions}
           {typeof score === "number" && (
-            <ScoreRing score={score} size={64} showCaption={false} caption={`${title} score`} />
+            <ScoreRing score={score} size={62} strokeWidth={4} valueSize={17} showCaption={false} caption={`${title} score`} />
           )}
         </span>
       </div>

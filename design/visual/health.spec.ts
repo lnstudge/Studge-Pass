@@ -6,10 +6,11 @@ import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { assertNoForeignElements, blockForeignInjections } from "./foreign-injections";
+import { updateGallery } from "./gallery";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-10");
-mkdirSync(gallery, { recursive: true });
+if (updateGallery) mkdirSync(gallery, { recursive: true });
 
 const stories = [
   "phase-10-health-dashboard--demo-vault",
@@ -34,7 +35,8 @@ for (const id of stories) {
   for (const theme of ["light", "dark"] as const) {
     test(`${id} [${theme}] screenshot + axe`, async ({ page }) => {
       await openStory(page, id, theme);
-      await page.screenshot({ path: join(gallery, `${id.replace(/--/g, "-")}-${theme}.png`), fullPage: true });
+      if (updateGallery)
+        await page.screenshot({ path: join(gallery, `${id.replace(/--/g, "-")}-${theme}.png`), fullPage: true });
       let results;
       for (let attempt = 0; ; attempt++) {
         try {

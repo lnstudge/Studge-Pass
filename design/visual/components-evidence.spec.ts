@@ -8,10 +8,11 @@ import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { assertNoForeignElements, blockForeignInjections } from "./foreign-injections";
+import { updateGallery } from "./gallery";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gallery = join(here, "..", "..", "docs", "screenshots", "phase-components");
-mkdirSync(gallery, { recursive: true });
+if (updateGallery) mkdirSync(gallery, { recursive: true });
 
 // The tag comes from SHOT_TAG so the same spec produces "before" and
 // "after" sets without editing the file (SHOT_TAG=before / SHOT_TAG=after).
@@ -35,10 +36,11 @@ for (const id of stories) {
   for (const theme of ["light", "dark"] as const) {
     test(`${id} [${theme}] ${tag} screenshot + axe`, async ({ page }) => {
       await openStory(page, id, theme);
-      await page.screenshot({
-        path: join(gallery, `${id}-${theme}-${tag}.png`),
-        fullPage: true,
-      });
+      if (updateGallery)
+        await page.screenshot({
+          path: join(gallery, `${id}-${theme}-${tag}.png`),
+          fullPage: true,
+        });
       // Same axe convention as visual.spec.ts/flows.spec.ts: retry the
       // "already running" race with the Storybook a11y addon, color-contrast
       // is covered exactly by tests/contrast.test.ts, document-title is
