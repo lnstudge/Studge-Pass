@@ -76,8 +76,15 @@ class StudgeAutofillService : AutofillService() {
         scope.launch {
             try {
                 val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
+                // A2/R-1301: the web domain is app-provided, so the caller
+                // must be a verified browser (system-stamped component).
+                val callerVerified = BrowserVerifier.isVerifiedBrowser(
+                    this@StudgeAutofillService,
+                    parsed.packageName,
+                    parsed.activityClassName,
+                )
                 val unlocked = bridge.isUnlocked()
-                val matches = if (unlocked && parsed.hasWebOrigin()) {
+                val matches = if (unlocked && callerVerified && parsed.hasWebOrigin()) {
                     bridge.matchesForUrl(parsed.originUrl().orEmpty())
                 } else {
                     emptyList()
@@ -88,6 +95,7 @@ class StudgeAutofillService : AutofillService() {
                     domain = parsed.webDomain,
                     isUnlocked = unlocked,
                     matches = matches,
+                    callerVerified = callerVerified,
                 )
                 // DEBUG-only diagnostic for the R-1301 hostile-app test
                 // (AutofillHostileAppTest reads it back via logcat). Booleans
@@ -100,11 +108,14 @@ class StudgeAutofillService : AutofillService() {
                             "userField=${parsed.usernameFieldId != null} " +
                             "passField=${parsed.passwordFieldId != null} " +
                             "unlocked=$unlocked matches=${matches.size} " +
+                            "callerVerified=$callerVerified " +
                             "decision=${decision::class.simpleName}",
                     )
                 }
                 when (decision) {
-                    FillDecision.NoOrigin, FillDecision.NoMatches -> callback.onSuccess(null)
+                    FillDecision.UnverifiedCaller,
+                    FillDecision.NoOrigin,
+                    FillDecision.NoMatches -> callback.onSuccess(null)
                     FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
                     is FillDecision.Fill -> callback.onSuccess(buildFillResponse(request, parsed, decision))
                 }
@@ -123,8 +134,16 @@ class StudgeAutofillService : AutofillService() {
         scope.launch {
             try {
                 val parsed = parser.parse(request.fillContexts.lastOrNull()?.structure)
-                val draft = parser.toSaveDraft(parsed)
-                when (val decision = decideSave(draft)) {
+                // A5: the same verified-browser and origin gates as filling
+                // apply before a website address is stored with a login.
+                val callerVerified = BrowserVerifier.isVerifiedBrowser(
+                    this@StudgeAutofillService,
+                    parsed.packageName,
+                    parsed.activityClassName,
+                )
+                val hasOrigin = parsed.hasWebOrigin()
+                val draft = if (callerVerified && hasOrigin) parser.toSaveDraft(parsed) else null
+                when (val decision = decideSave(draft, callerVerified, hasOrigin)) {
                     SaveDecision.NothingToSave -> callback.onSuccess()
                     is SaveDecision.Confirm -> {
                         val id = SaveRequestRegistry.put(decision.draft)
@@ -172,6 +191,12 @@ class StudgeAutofillService : AutofillService() {
         val fieldId = usernameId ?: passwordId ?: return null
         val intent = Intent(this, AutofillAuthActivity::class.java)
             .putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, origin)
+            // A2: pass the verified calling package (and class, for the
+            // debug-only component exception) in our own immutable
+            // PendingIntent so AutofillAuthActivity can re-verify the
+            // caller before building a response.
+            .putExtra(AutofillAuthActivity.EXTRA_AUTH_CALLING_PACKAGE, parsed.packageName)
+            .putExtra(AutofillAuthActivity.EXTRA_AUTH_CALLING_CLASS, parsed.activityClassName)
         if (usernameId != null) {
             intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, usernameId)
         }

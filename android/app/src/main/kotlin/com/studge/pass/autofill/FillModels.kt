@@ -31,6 +31,9 @@ data class FillMatch(
 
 /** What the service should answer a fill request with. */
 sealed class FillDecision {
+    /** Caller is not a verified browser (A2/R-1301): offer nothing. */
+    data object UnverifiedCaller : FillDecision()
+
     /** No framework origin (no web domain/scheme): fail closed, offer nothing. */
     data object NoOrigin : FillDecision()
 
@@ -51,6 +54,11 @@ const val MAX_FILL_MATCHES = 5
  * Decide a fill response from primitive inputs. `matches` must already be
  * the Rust-core result for the reconstructed origin URL; only `login`-kind
  * items are fillable into username/password fields.
+ *
+ * A2/R-1301: [callerVerified] is the [BrowserVerifier] verdict for the
+ * system-stamped calling component. An unverified caller gets nothing —
+ * before any origin or lock handling — because the web domain itself is
+ * app-provided and cannot be trusted on its own.
  */
 fun decideFill(
     hasWebOrigin: Boolean,
@@ -58,7 +66,11 @@ fun decideFill(
     domain: String?,
     isUnlocked: Boolean,
     matches: List<FillMatch>,
+    callerVerified: Boolean,
 ): FillDecision {
+    if (!callerVerified) {
+        return FillDecision.UnverifiedCaller
+    }
     if (!hasWebOrigin || scheme.isNullOrEmpty() || domain.isNullOrEmpty()) {
         return FillDecision.NoOrigin
     }
@@ -120,9 +132,22 @@ sealed class SaveDecision {
     data class Confirm(val draft: SaveDraft) : SaveDecision()
 }
 
-fun decideSave(draft: SaveDraft?): SaveDecision =
-    if (draft != null && draft.isComplete()) {
+/**
+ * Decide a save response (A5): the same verified-browser and origin gates
+ * as filling apply before a website address is stored with a saved login.
+ * An unverified caller or a missing/unclear origin means no save offer.
+ */
+fun decideSave(
+    draft: SaveDraft?,
+    callerVerified: Boolean,
+    hasWebOrigin: Boolean,
+): SaveDecision {
+    if (!callerVerified || !hasWebOrigin) {
+        return SaveDecision.NothingToSave
+    }
+    return if (draft != null && draft.isComplete()) {
         SaveDecision.Confirm(draft)
     } else {
         SaveDecision.NothingToSave
     }
+}

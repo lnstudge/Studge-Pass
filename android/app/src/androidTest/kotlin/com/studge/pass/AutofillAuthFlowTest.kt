@@ -129,6 +129,21 @@ class AutofillAuthFlowTest {
         return ActivityScenario.launch(intent)
     }
 
+    /**
+     * A2: the calling-component extras the service now passes in its own
+     * PendingIntent. The debug test-browser component is allowlisted by the
+     * debug-source-set asset only, so these instrumented tests (debug builds)
+     * verify as callers; release builds have no such exception.
+     */
+    private fun Intent.withVerifiedCallerExtras(): Intent {
+        putExtra(AutofillAuthActivity.EXTRA_AUTH_CALLING_PACKAGE, "com.studge.pass")
+        putExtra(
+            AutofillAuthActivity.EXTRA_AUTH_CALLING_CLASS,
+            "com.studge.pass.TestBrowserActivity",
+        )
+        return this
+    }
+
     private fun waitDestroyed(scenario: ActivityScenario<AutofillAuthActivity>) {
         composeRule.waitUntil(15_000) { scenario.state == Lifecycle.State.DESTROYED }
     }
@@ -301,6 +316,9 @@ class AutofillAuthFlowTest {
             putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://evil.example/login")
             putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
             putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
+            // A2: verified caller, so the ORIGIN re-validation is what fails
+            // closed here (the test's intent), not the caller gate.
+            withVerifiedCallerExtras()
         }.use { scenario ->
             // No item matches evil.example -> null response -> RESULT_CANCELED.
             waitDestroyed(scenario)
@@ -380,6 +398,48 @@ class AutofillAuthFlowTest {
     }
 
     /**
+     * A2/R-1301: the auth activity re-verifies the caller before building a
+     * response. Valid origin + field-id extras from an UNVERIFIED caller
+     * must still fail closed with CALLER_NOT_VERIFIED — the extras travel in
+     * our own immutable PendingIntent, so this proves the second gate works.
+     */
+    @Test
+    fun unverifiedCallerIsRefusedEvenWithValidOriginExtras() {
+        createAccount()
+        runBlocking {
+            val repo = AndroidVaultRepository(context, BiometricGate(gateActivity!!))
+            repo.unlock(testPassword())
+        }
+        assertTrue("vault must be unlocked for this test", SharedVaultSession.isUnlocked())
+        val autofillId = realAutofillId()
+        val intent = Intent(context, AutofillAuthActivity::class.java)
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://bank.example/login")
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
+        // A hostile caller claims valid-looking extras but is not a verified
+        // browser (unknown package, and not the debug test component).
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_CALLING_PACKAGE, "com.hostile.app")
+        intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_CALLING_CLASS, "com.hostile.app.MainActivity")
+        ActivityScenario.launchActivityForResult<AutofillAuthActivity>(intent).use { scenario ->
+            waitDestroyed(scenario)
+            assertEquals(
+                "unverified caller must be RESULT_CANCELED",
+                Activity.RESULT_CANCELED,
+                scenario.result.resultCode,
+            )
+        }
+        val log = ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("logcat -d -s AutofillAuth"),
+        ).bufferedReader().readText()
+        val last = log.lineSequence().lastOrNull { it.contains("auth result:") }
+            ?: error("no auth result line in logcat")
+        assertTrue(
+            "delivery must fail with reason=CALLER_NOT_VERIFIED: $last",
+            last.contains("code=RESULT_CANCELED") && last.contains("reason=CALLER_NOT_VERIFIED"),
+        )
+    }
+
+    /**
      * 3.2 (founder, 2026-12-27): the SUCCESS path is tested, not only
      * cancel and fail-closed. With the vault already unlocked and valid
      * extras for the one item's origin, AutofillAuthActivity must return
@@ -421,6 +481,9 @@ class AutofillAuthFlowTest {
         intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_ORIGIN, "https://bank.example/login")
         intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_USERNAME_ID, autofillId)
         intent.putExtra(AutofillAuthActivity.EXTRA_AUTH_PASSWORD_ID, autofillId)
+        // A2: verified caller extras, without which the activity now fails
+        // closed at the caller gate before matching.
+        intent.withVerifiedCallerExtras()
         ActivityScenario.launchActivityForResult<AutofillAuthActivity>(intent).use { scenario ->
             waitDestroyed(scenario)
             val result = scenario.result

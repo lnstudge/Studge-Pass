@@ -66,6 +66,7 @@ enum class AuthCancelReason {
     USER_CANCELLED,
     MISSING_ORIGIN,
     ORIGIN_NOT_ALLOWED,
+    CALLER_NOT_VERIFIED,
     MISSING_FIELD_IDS,
     NO_MATCHES,
     REVEAL_FAILED,
@@ -90,6 +91,12 @@ class AutofillAuthActivity : FragmentActivity() {
         const val EXTRA_AUTH_PASSWORD_ID = "com.studge.pass.extra.AUTH_PASSWORD_ID"
         const val EXTRA_AUTH_INLINE_SPEC = "com.studge.pass.extra.AUTH_INLINE_SPEC"
         const val EXTRA_AUTH_INLINE_MAX = "com.studge.pass.extra.AUTH_INLINE_MAX"
+        /** A2: the calling package the service verified, passed in our own
+         *  immutable PendingIntent so this activity can re-verify it. */
+        const val EXTRA_AUTH_CALLING_PACKAGE = "com.studge.pass.extra.AUTH_CALLING_PACKAGE"
+        /** A2: the calling activity class (for the debug-only component
+         *  exception); null when the structure had no component. */
+        const val EXTRA_AUTH_CALLING_CLASS = "com.studge.pass.extra.AUTH_CALLING_CLASS"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -198,6 +205,15 @@ class AutofillAuthActivity : FragmentActivity() {
      * and reveal run through the same bridge and factory as the service.
      */
     private suspend fun buildResponse(): BuildOutcome {
+        // A2/R-1301: re-verify the caller before building anything. The
+        // package (and class) travel in our own immutable PendingIntent;
+        // this second check is defence in depth behind the service's own
+        // verification. Fail closed on missing or unverified callers.
+        val callingPackage = intent.getStringExtra(EXTRA_AUTH_CALLING_PACKAGE)
+        val callingClass = intent.getStringExtra(EXTRA_AUTH_CALLING_CLASS)
+        if (!BrowserVerifier.isVerifiedBrowser(this, callingPackage, callingClass)) {
+            return BuildOutcome(null, AuthCancelReason.CALLER_NOT_VERIFIED, 0, false)
+        }
         val origin = intent.getStringExtra(EXTRA_AUTH_ORIGIN)
             ?: return BuildOutcome(null, AuthCancelReason.MISSING_ORIGIN, 0, false)
         if (!isAllowedOriginUrl(origin)) {

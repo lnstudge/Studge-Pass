@@ -34,6 +34,7 @@ class FillDecisionTest {
             domain = null,
             isUnlocked = true,
             matches = listOf(loginMatch),
+            callerVerified = true,
         )
         assertEquals(FillDecision.NoOrigin, decision)
     }
@@ -42,15 +43,15 @@ class FillDecisionTest {
     fun emptySchemeOrDomainFailsClosed() {
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, "", "example.com", true, listOf(loginMatch)),
+            decideFill(true, "", "example.com", true, listOf(loginMatch), callerVerified = true),
         )
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, "https", "", true, listOf(loginMatch)),
+            decideFill(true, "https", "", true, listOf(loginMatch), callerVerified = true),
         )
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, null, "example.com", true, listOf(loginMatch)),
+            decideFill(true, null, "example.com", true, listOf(loginMatch), callerVerified = true),
         )
     }
 
@@ -62,19 +63,20 @@ class FillDecisionTest {
             domain = "example.com",
             isUnlocked = false,
             matches = listOf(loginMatch),
+            callerVerified = true,
         )
         assertEquals(FillDecision.AuthRequired, decision)
     }
 
     @Test
     fun unlockedWithoutMatchesOffersNothing() {
-        val decision = decideFill(true, "https", "example.com", true, emptyList())
+        val decision = decideFill(true, "https", "example.com", true, emptyList(), callerVerified = true)
         assertEquals(FillDecision.NoMatches, decision)
     }
 
     @Test
     fun nonLoginKindsAreNotFillable() {
-        val decision = decideFill(true, "https", "example.com", true, listOf(noteMatch))
+        val decision = decideFill(true, "https", "example.com", true, listOf(noteMatch), callerVerified = true)
         assertEquals(FillDecision.NoMatches, decision)
     }
 
@@ -86,6 +88,7 @@ class FillDecisionTest {
             domain = "Example.COM",
             isUnlocked = true,
             matches = listOf(loginMatch, noteMatch),
+            callerVerified = true,
         )
         val fill = decision as FillDecision.Fill
         assertEquals("https://example.com/", fill.origin.toUrl())
@@ -97,24 +100,77 @@ class FillDecisionTest {
         val many = (1..MAX_FILL_MATCHES + 3).map {
             loginMatch.copy(itemId = "%032x".format(it), title = "Item $it")
         }
-        val decision = decideFill(true, "https", "example.com", true, many)
+        val decision = decideFill(true, "https", "example.com", true, many, callerVerified = true)
         val fill = decision as FillDecision.Fill
         assertEquals(MAX_FILL_MATCHES, fill.matches.size)
     }
 
     @Test
     fun saveRequiresBothCredentialFields() {
-        assertEquals(SaveDecision.NothingToSave, decideSave(null))
+        assertEquals(SaveDecision.NothingToSave, decideSave(null, callerVerified = true, hasWebOrigin = true))
         assertEquals(
             SaveDecision.NothingToSave,
-            decideSave(SaveDraft("t", "", "pw", null)),
+            decideSave(SaveDraft("t", "", "pw", null), callerVerified = true, hasWebOrigin = true),
         )
         assertEquals(
             SaveDecision.NothingToSave,
-            decideSave(SaveDraft("t", "user", "", null)),
+            decideSave(SaveDraft("t", "user", "", null), callerVerified = true, hasWebOrigin = true),
         )
         val draft = SaveDraft("example.com", "user", "pw", "https://example.com/")
-        assertEquals(SaveDecision.Confirm(draft), decideSave(draft))
+        assertEquals(
+            SaveDecision.Confirm(draft),
+            decideSave(draft, callerVerified = true, hasWebOrigin = true),
+        )
+    }
+
+    @Test
+    fun unverifiedCallerIsOfferedNothingEvenUnlockedWithMatches() {
+        // A2/R-1301: the web domain is app-provided, so an unverified caller
+        // gets nothing no matter what the structure claims.
+        val decision = decideFill(
+            hasWebOrigin = true,
+            scheme = "https",
+            domain = "bank.example",
+            isUnlocked = true,
+            matches = listOf(loginMatch),
+            callerVerified = false,
+        )
+        assertEquals(FillDecision.UnverifiedCaller, decision)
+    }
+
+    @Test
+    fun unverifiedCallerLockedGetsNoAuthRowEither() {
+        // The unlock-to-fill row must not be offered to an unverified caller
+        // either — otherwise the hostile app could phish the master password
+        // flow and still reach the credentials.
+        val decision = decideFill(
+            hasWebOrigin = true,
+            scheme = "https",
+            domain = "bank.example",
+            isUnlocked = false,
+            matches = emptyList(),
+            callerVerified = false,
+        )
+        assertEquals(FillDecision.UnverifiedCaller, decision)
+    }
+
+    @Test
+    fun saveGatedOnVerifiedCallerAndOrigin() {
+        val draft = SaveDraft("example.com", "user", "pw", "https://example.com/")
+        // A5: unverified caller -> no save offer, even with a complete draft.
+        assertEquals(
+            SaveDecision.NothingToSave,
+            decideSave(draft, callerVerified = false, hasWebOrigin = true),
+        )
+        // A5: no resolvable origin -> no save offer.
+        assertEquals(
+            SaveDecision.NothingToSave,
+            decideSave(draft, callerVerified = true, hasWebOrigin = false),
+        )
+        assertEquals(
+            SaveDecision.NothingToSave,
+            decideSave(draft, callerVerified = false, hasWebOrigin = false),
+        )
     }
 
     @Test
