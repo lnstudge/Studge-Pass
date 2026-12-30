@@ -179,7 +179,12 @@ jobs:
       - name: Release build excludes the debug test-browser exception (A2)
         run: |
           cd android && ./gradlew --no-daemon assembleRelease
-          APK=app/build/outputs/apk/release/app-release.apk
+          APK=$(ls app/build/outputs/apk/release/*.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::no release APK found under app/build/outputs/apk/release"
+            exit 1
+          fi
+          echo "checking release APK: $APK"
           if unzip -l "$APK" | grep -q "debug_test_browser.json"; then
             echo "::error::release APK contains the debug test-browser exception asset"
             exit 1
@@ -191,7 +196,7 @@ jobs:
             exit 1
           fi
           for cls in TestBrowserActivity HostileFormActivity PendingIntentProbeActivity; do
-            if unzip -p "$APK" classes.dex | grep -q "$cls"; then
+            if unzip -p "$APK" 'classes*.dex' | grep -q "$cls"; then
               echo "::error::release APK contains debug-only class $cls"
               exit 1
             fi

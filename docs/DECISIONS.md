@@ -1423,6 +1423,13 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Affects:** `android/app/src/main/kotlin/com/studge/pass/autofill/`,
   SPEC §12.3, THREAT_MODEL R-1301.
 - **Status:** Approved by founder (13b planning, 2026-12-22).
+- **Correction (2026-12-30, R-1301 / D-1318):** the phrase
+  "framework-reported web scheme + web domain" in the decision above was
+  wrong — the framework relays those strings but the calling app supplies
+  them (`ViewStructure.setWebDomain` sets both the scheme and the domain
+  from app-supplied text). Origin strings alone never authorized a fill;
+  the caller verification added in D-1318 is what makes browser-only
+  filling hold.
 
 ## D-1315 — 13b architecture: one shared session, in-process save hand-off, debug-only test web view (13b)
 
@@ -1547,6 +1554,61 @@ with the approved SPEC; the founder approves them by merging PR #47.
   (`.sd-overlay`), generated `design/src/styles/tokens.css`,
   `design/src/generated/tokens.ts`, `design/compose/Colors*.kt`.
 - **Status:** Proposed (design tokens PR; founder reviews before merge).
+
+## D-1318 — Autofill fills verified browsers only: caller verification against a bundled browser allowlist (13b security fix, R-1301)
+
+- **Decision:** the 13b `AutofillService` fills and saves only for
+  verified web browsers. The web scheme/domain strings in the fill
+  structure are app-provided (`ViewStructure.setWebDomain` sets both —
+  R-1301), so they never authorize a fill on their own. The caller is
+  verified instead: the system-stamped `structure.activityComponent`
+  package must be on a bundled browser allowlist AND its signing
+  certificate SHA-256 must match a listed release signature (androidx
+  `CallingAppInfo` semantics: with multiple signers all current
+  fingerprints must be listed, otherwise the newest certificate).
+  The check runs in the service on every fill and save request (A5) and
+  is re-checked in `AutofillAuthActivity` against the calling package
+  passed in the service's own immutable PendingIntent. The allowlist is
+  a filtered copy of Google's passkey privileged-apps list
+  (`https://www.gstatic.com/gpm-passkeys-privileged-apps/apps.json`,
+  downloaded over HTTPS on 2026-12-30, SHA-256
+  `700e3b9f574d12b354022b6424f8a5c2f0c45f8abdbdc3a135e39e8988a0f503`;
+  Google's documentation pages do not print the list — the gstatic URL
+  is its only published machine-readable form). It is bundled in the
+  APK, hash-pinned in code, and never fetched at runtime. Debug/test
+  packages, `userdebug` signatures and non-browser entries (Play
+  services, remote desktop, FIDO/credential clients) are excluded, and
+  any entry not clearly a browser is left out; the full exclusion table
+  is in `docs/privileged-browsers.md`. A debug-only test-browser
+  exception (`src/debug` asset) exists for the instrumented tests and is
+  provably absent from release builds (CI assembles release and asserts
+  the asset and the debug-only activity classes are not in the APK).
+  Everything else fails closed; native-app filling stays deferred to
+  issue #104. The same fix also resolves the origin per field (A3: all
+  username+password fields must share one origin from the nearest node
+  carrying a domain) and gives every auth/save request its own one-shot
+  immutable PendingIntent (A4: no fixed request codes, no
+  `FLAG_UPDATE_CURRENT`).
+- **Why:** R-1301 (found 2026-12-30): any app can call
+  `ViewStructure.setWebDomain()` on its own views and claim a saved
+  login's origin; the previous design trusted those strings as "never
+  app-provided", which was wrong (see the D-1314 correction). Founder
+  decision 2026-12-30: reuse Google's published privileged-apps list
+  rather than inventing package names or fingerprints, filtered to real
+  browsers for release builds.
+- **Affects:** `android/app/src/main/kotlin/com/studge/pass/autofill/`
+  (`BrowserVerifier.kt`, `JsonParser.kt`, `FillModels.kt`,
+  `StudgeAutofillService.kt`, `AutofillAuthActivity.kt`,
+  `FillStructureParser.kt`, `FieldOrigins.kt`,
+  `AutofillPendingIntents.kt`),
+  `android/app/src/main/assets/privileged_browsers.json`,
+  `android/app/src/debug/assets/debug_test_browser.json`,
+  `android/app/src/main/AndroidManifest.xml` (`<queries>` for listed
+  browsers only), `tools/build-browser-list.py`,
+  `docs/privileged-browsers.md`, `docs/data/privileged-apps-source.json`,
+  SPEC §12.3, THREAT_MODEL R-1301, the CI release-build check.
+- **Status:** Approved by founder (2026-12-30, relayed decision on the
+  gstatic URL and the release-filter rules).
 
 ## D-0605 — Studge Pass shares the Studge 2FA look
 

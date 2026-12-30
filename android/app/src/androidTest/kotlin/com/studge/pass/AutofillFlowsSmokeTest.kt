@@ -50,8 +50,10 @@ import java.util.regex.Pattern
  *   .\\gradlew.bat connectedDebugAndroidTest
  *
  * The web origin comes from a real WebView (debug-only
- * [TestBrowserActivity]) because ViewStructure cannot fake a web scheme —
- * the service's fail-closed rules require both. All secrets are built at
+ * [TestBrowserActivity]) so the happy path runs with a genuine
+ * browser-reported origin. Note (corrected 2026-12-30, R-1301):
+ * setWebDomain can fake origin strings, which is why the service
+ * verifies the caller (D-1318) rather than trusting structure strings. All secrets are built at
  * run time (testPassword()); the account is a throwaway emulator account.
  */
 @RunWith(AndroidJUnit4::class)

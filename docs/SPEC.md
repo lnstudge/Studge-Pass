@@ -1762,12 +1762,26 @@ changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
 - Scope (founder-approved 13b): browser/WebView fills by web origin only.
   Native-app (package-name) filling is deferred to issue #104 (app↔domain
   association / Digital Asset Links design); TOTP fill to issue #105.
-- The origin always comes from the framework's `FillRequest` structure —
-  the web scheme (`ViewNode.getWebScheme`, API 28+) and web domain
-  (`getWebDomain`) reported by the browser/WebView, never from app- or
-  page-provided data. Both must be present and the scheme must be
-  `http`/`https`; otherwise the service fails closed and offers nothing
-  (compat-mode browsers included).
+- The web scheme (`ViewNode.getWebScheme`, API 28+) and web domain
+  (`getWebDomain`) in the `FillRequest` structure are **app-provided**:
+  any app can call `ViewStructure.setWebDomain()` on its own views, and
+  AOSP parses both the scheme and the domain out of that one string
+  (`AssistStructure.ViewNode.setWebDomain` sets `mWebScheme` and
+  `mWebDomain` from the app-supplied text — R-1301). They are therefore
+  never trusted on their own. The service fills only when all of these
+  hold (fail closed otherwise, compat-mode browsers included):
+  (1) the caller is a verified browser — the system-stamped
+  `structure.activityComponent` package is on the bundled browser
+  allowlist (D-1318, `docs/privileged-browsers.md`) and its signing
+  certificate SHA-256 matches a listed release signature, checked in the
+  service on every fill and save request and re-checked in
+  `AutofillAuthActivity` against the calling package passed in the
+  service's own immutable PendingIntent;
+  (2) the origin is resolved per field — each credential field's origin
+  comes from the nearest structure node carrying a web domain, and all
+  username + password fields must resolve to the SAME origin;
+  (3) the scheme is `http`/`https` and present on the same node as the
+  domain.
 - The origin is reconstructed as `scheme://domain/` and matched in Rust
   core through the same public-suffix matcher as the browser extension
   (D-0801), scheme-bound so an `https://` entry never fills on an

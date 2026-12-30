@@ -12,8 +12,11 @@ import kotlin.concurrent.thread
  * Minimal loopback HTTP server for the Phase 13b autofill smoke test.
  * Serves a single login page (and a stub for the form action) on an
  * ephemeral 127.0.0.1 port so the debug WebView has a real web origin —
- * the only way to exercise the service's fail-closed origin rules
- * end-to-end (ViewStructure cannot fake a web scheme).
+ * end-to-end through a genuine browser-reported origin. Note (corrected
+ * 2026-12-30, R-1301): a plain app CAN fake origin strings via
+ * setWebDomain — which is why the service verifies the caller (D-1318)
+ * rather than trusting structure strings; this server exists for the
+ * happy path.
  *
  * Test only; binds loopback, serves static strings, no secrets.
  */
