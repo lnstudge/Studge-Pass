@@ -494,6 +494,20 @@ impl SyncEngine {
                 return Ok((remote, staged, false, None, newly_accepted));
             }
 
+            // S3 (B5): after a COMPLETE pull, if the ops named by the pinned
+            // head are still missing, the backend is withholding history
+            // this client has already seen — a rollback. A restored client
+            // (S3 verified local backup) keeps its pin but not the ops, so
+            // the descent check below cannot be computed and used to surface
+            // this as OpVerificationFailed; name it what it is. Clients that
+            // hold the pinned ops are unaffected: the fork and rollback
+            // checks below still decide for them (b5_fork_detection_is_not_weakened).
+            if let Some(pin) = state.pinned_head.as_ref() {
+                if pin.heads().iter().any(|tip| !staged.has(tip)) {
+                    return Err(SyncError::RollbackDetected);
+                }
+            }
+
             let mut head_advanced: bool = false;
             let new_pin: Option<VaultHead> = match remote.head {
                 Some(ref rh) => {
@@ -4072,5 +4086,218 @@ mod tests {
             restored2.dag().heads(),
             "both devices end with identical heads"
         );
+    }
+
+    // ── S3 (B5): a restored client keeps its pin but not the ops ──────────
+    //
+    // The S3 verified-local-backup restore brings back an OLDER local
+    // history while the newest known SERVER head (the pin) survives it.
+    // A server that then shows the older history is withholding ops this
+    // client has already seen: that is a rollback and must be reported as
+    // RollbackDetected. Pre-fix the descent check could not be computed
+    // (the pinned tips are missing from the restored DAG) and the engine
+    // surfaced OpVerificationFailed instead — measured by these tests
+    // failing before the fix.
+
+    /// The two-op history and heads the B5 scenarios need.
+    struct RestoredFixture {
+        op1: StoredOp,
+        op2: StoredOp,
+        h1: OpHash,
+        h2: OpHash,
+        head1: VaultHead,
+        head2: VaultHead,
+    }
+
+    fn restored_fixture(fix: &Fixture) -> RestoredFixture {
+        let op1 = fix.make_op(1, DEV1, &fix.dev1_key, vec![], 1, OpKind::Create, b"v1");
+        let h1 = op1.hash().unwrap();
+        let op2 = fix.make_op(2, DEV1, &fix.dev1_key, vec![h1], 2, OpKind::Update, b"v2");
+        let h2 = op2.hash().unwrap();
+        let head1 = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            vec![h1],
+            1,
+            1,
+            at("2026-11-05T10:01:00Z"),
+        )
+        .unwrap();
+        let head2 = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            vec![h2],
+            2,
+            2,
+            at("2026-11-05T10:02:00Z"),
+        )
+        .unwrap();
+        RestoredFixture {
+            op1,
+            op2,
+            h1,
+            h2,
+            head1,
+            head2,
+        }
+    }
+
+    /// The restored client's state: the OLD local history (op1 only) plus
+    /// the preserved newer server pin (head2) — exactly what an S3 restore
+    /// leaves behind.
+    fn restored_state(fix: &Fixture, rf: &RestoredFixture) -> VaultSyncState {
+        let mut dag = Dag::new(VAULT);
+        dag.add(rf.op1.clone(), &fix.registry).unwrap();
+        VaultSyncState::with_pin(dag, rf.head2.clone())
+    }
+
+    /// B5: an old server (older history + older head) is a rollback, not a
+    /// verification failure.
+    #[test]
+    fn b5_restored_client_old_server_reports_rollback() {
+        let fix = Fixture::new();
+        let rf = restored_fixture(&fix);
+        let engine = fix.engine();
+        let mut transport = MemoryTransport::new();
+        transport
+            .push(VAULT, std::slice::from_ref(&rf.op1))
+            .unwrap();
+        transport.set_raw_head(VAULT, rf.head1.to_cbor().unwrap(), rf.head1.hash().unwrap());
+        let mut state = restored_state(&fix, &rf);
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::RollbackDetected);
+    }
+
+    /// B5: an honest server holding the full history still fast-forwards
+    /// the restored client.
+    #[test]
+    fn b5_restored_client_honest_server_fast_forwards() {
+        let fix = Fixture::new();
+        let rf = restored_fixture(&fix);
+        let engine = fix.engine();
+        let mut transport = MemoryTransport::new();
+        transport
+            .push(VAULT, &[rf.op1.clone(), rf.op2.clone()])
+            .unwrap();
+        transport.put_head(VAULT, &rf.head2, NO_HEAD).unwrap();
+        let mut state = restored_state(&fix, &rf);
+        sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .expect("the honest server syncs");
+        assert_eq!(state.dag().len(), 2);
+        assert!(state.dag().has(&rf.h2));
+    }
+
+    /// B5: a server with no head at all is a rollback for a client that
+    /// has pinned one.
+    #[test]
+    fn b5_restored_client_server_with_no_head_reports_rollback() {
+        let fix = Fixture::new();
+        let rf = restored_fixture(&fix);
+        let engine = fix.engine();
+        let mut transport = MemoryTransport::new();
+        transport
+            .push(VAULT, std::slice::from_ref(&rf.op1))
+            .unwrap();
+        let mut state = restored_state(&fix, &rf);
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::RollbackDetected);
+    }
+
+    /// B5: the fork check is not weakened. A client that HOLDS the pinned
+    /// ops still gets ForkDetected for a real fork; the restored client
+    /// (pinned ops missing) cannot compute the fork relation and reports
+    /// RollbackDetected per the B5 rule — the server is withholding ops
+    /// this client has seen either way.
+    #[test]
+    fn b5_fork_detection_is_not_weakened() {
+        let fix = Fixture::new();
+        let rf = restored_fixture(&fix);
+        let engine = fix.engine();
+        // A divergent op: same Lamport as op2, same parent — a real fork.
+        let op3 = fix.make_op(
+            3,
+            DEV1,
+            &fix.dev1_key,
+            vec![rf.h1],
+            2,
+            OpKind::Update,
+            b"fork",
+        );
+        let h3 = op3.hash().unwrap();
+        let head_fork = VaultHead::create(
+            &fix.dev1_key,
+            VAULT,
+            DEV1,
+            vec![h3],
+            2,
+            2,
+            at("2026-11-05T10:03:00Z"),
+        )
+        .unwrap();
+        let serve_fork = |transport: &mut MemoryTransport| {
+            transport
+                .push(VAULT, &[rf.op1.clone(), op3.clone()])
+                .unwrap();
+            transport.put_head(VAULT, &head_fork, NO_HEAD).unwrap();
+        };
+
+        // (a) A client that holds the pinned ops: ForkDetected, unchanged.
+        let mut transport = MemoryTransport::new();
+        serve_fork(&mut transport);
+        let mut dag = Dag::new(VAULT);
+        dag.add(rf.op1.clone(), &fix.registry).unwrap();
+        dag.add(rf.op2.clone(), &fix.registry).unwrap();
+        let mut state = VaultSyncState::with_pin(dag, rf.head2.clone());
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::ForkDetected);
+
+        // (b) The restored client: RollbackDetected (pre-fix this surfaced
+        // as OpVerificationFailed).
+        let mut transport = MemoryTransport::new();
+        serve_fork(&mut transport);
+        let mut state = restored_state(&fix, &rf);
+        let err = sync(
+            &engine,
+            VAULT,
+            &mut state,
+            &mut transport,
+            &fix.dev1_key,
+            DEV1,
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::RollbackDetected);
     }
 }
