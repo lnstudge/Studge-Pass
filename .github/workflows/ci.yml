@@ -176,7 +176,8 @@ jobs:
   android-emulator:
     # ONE JOB PER TEST CLASS, each with a fresh emulator, so one class can
     # never poison another through accumulated process state. Test count is
-    # unchanged: the same 6 classes / 19 tests all still run and all are
+    # unchanged apart from the added R-1301 hostile-app class: the same
+    # 7 classes / 22 tests all still run and all are
     # still required (fail-fast is false so every class reports; any leg
     # failure fails the check).
     strategy:
@@ -189,6 +190,8 @@ jobs:
             class: com.studge.pass.AutofillAuthFlowTest
           - short: autofill-e2e
             class: com.studge.pass.AutofillFlowsSmokeTest
+          - short: hostile-app
+            class: com.studge.pass.AutofillHostileAppTest
           - short: realclock
             class: com.studge.pass.AutofillAuthRealClockTest
           - short: unlock-done
