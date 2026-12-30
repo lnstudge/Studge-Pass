@@ -1678,7 +1678,7 @@ keys only after the waiting period), `GET /v1/emergency/pending`.
 - The relay validates every signature against the account record / KT pins and
   never stores a pad, `S`, a confirmation code, or a request private key.
 
-### 10.12 Verified local backup before first sync (S3, D-0610–D-0615)
+### 10.12 Verified local backup before first sync (S3, D-0610–D-0618)
 
 The desktop keeps a one-time **verified local backup** of `studge.db`, made
 before the first sync and before any local vault is replaced (sync design §9,
@@ -1701,20 +1701,44 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
   live vault. Any failure is a clear error and the file is removed — never a
   reported success. A verification record is written to the store's meta only
   after all checks pass.
-- **Restore (B3):** the backup is verified first with the same checks on a
-  working copy (the original file is never modified; an older schema migrates
-  there, a newer one is refused). The present vault is kept as
-  `studge.db.pre-restore-<timestamp>-<random>` (never auto-deleted) until the
-  restored vault has opened successfully through the normal unlock path; a
-  failure at any point rolls the present vault back. A different account or
-  vault is refused, and path-like file names are refused.
+- **Restore (B3, D-0616):** the backup is verified first with the same checks
+  on a working copy (the original file is never modified; an older schema
+  migrates there, a newer one is refused). The present vault is kept as
+  `studge.db.pre-restore-<timestamp>-<random>` (never auto-deleted), made with
+  the same snapshot + flush + verify as a backup — if the present vault is too
+  damaged for that, a byte-for-byte copy is flushed and compared with the
+  source and the result says so (`kept_copy_method`, D-0617). The restore then
+  overwrites the live database's CONTENT through SQLite's backup API while
+  holding SQLite's own EXCLUSIVE lock on it (no file is renamed): every writer
+  — this process or another such as the CLI — is kept out for the whole
+  critical window, so a save is either refused with the clear error `VaultBusy`
+  or lands in the kept copy or the active vault. The restored content is
+  verified through the locked live connection before success is reported; a
+  failure after the overwrite rolls the live database back from the kept copy,
+  and a failed rollback returns `RollbackFailed` naming the kept file. A
+  failed overwrite leaves the live database unchanged. A different account or
+  vault is refused, path-like file names are refused, and a present vault that
+  cannot be opened at all refuses the restore with a named byte copy
+  (`PresentVaultUnreadable`, D-0618). `unlock` never creates a new empty
+  database when the config already names an account (`VaultFileMissing`).
 - **Server head across restore (B4):** the newest known server head
   (`pinned_head`, §6.9) survives the restore, kept separate from the local
-  head; a server showing an older history afterwards is still detected as a
-  rollback. Pins that cannot be ordered (a possible fork) refuse the restore.
-- **Guard (B5):** `require_verified_backup` is the one function the later sync
-  code must call before the first sync or any local-vault replacement; it
-  re-verifies the recorded backup file standalone against its record.
+  head; pins that cannot be ordered (a possible fork) refuse the restore. After
+  a complete pull, if the ops named by the pinned head are still missing, the
+  sync engine reports `RollbackDetected` (not `OpVerificationFailed`) — a
+  restored client keeps its pin but not the ops (core tests `b5_restored_client_*`).
+- **Pinned-head status (B6, D-0617):** `RestoreInfo.server_head` states
+  `Kept` / `NoneExisted` / `LostUnreadable` — an unreadable pin in the present
+  vault is reported as lost, never silently treated as none.
+- **Guard (B5, D-0614):** `require_verified_backup` is the one function the
+  later sync code must call before the first sync or any local-vault
+  replacement; it re-verifies the recorded backup file standalone against its
+  record AND requires the backup to contain every op now in the live vault,
+  otherwise `NewBackupNeeded`.
+- **Full disk (B9):** a write that cannot grow the database (SQLITE_FULL) maps
+  to the clear error `StorageFull` in both the backup and the restore; the
+  present vault stays usable (tested with a simulated full disk via
+  `PRAGMA max_page_count` on the writing connection).
 - **What a local backup does NOT protect against:** a lost or stolen computer
   (the file sits next to the vault with the same permissions — R-1211), a disk
   failure that takes both files (R-1212), malware running as the user (A6, out

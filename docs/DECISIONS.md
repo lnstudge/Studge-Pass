@@ -1575,35 +1575,45 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Decision:** the sync-state `pinned_head` (S2-C.1) is the newest known
   SERVER head and stays strictly separate from the local head (heads table).
   On restore, the pinned heads of the present vault and of the backup are both
-  read (each verified against its own store's account bundle; unreadable or
-  unverifiable data is treated as absent — a restore must remain possible
-  exactly when the present vault is damaged, and unverifiable data is never
-  kept). The strictly newer head (by op count and Lamport clock) is written
-  into the restored vault's sync state; heads that cannot be ordered (equal
-  counters, different hashes — a possible fork) REFUSE the restore before any
-  file is touched. Unsynced local ops (the pending queue) are NOT merged: they
-  remain in the kept pre-restore file.
+  read (each verified against its own store's account bundle). The strictly
+  newer head (by op count and Lamport clock) is written into the restored
+  vault's sync state; heads that cannot be ordered (equal counters, different
+  hashes — a possible fork) REFUSE the restore before any file is touched.
+  Unsynced local ops (the pending queue) are NOT merged: they remain in the
+  kept pre-restore file. An unreadable pin is NEVER silently treated as
+  absent: `RestoreInfo.server_head` reports `LostUnreadable` (B6, D-0617),
+  while the restore itself stays possible.
 - **Why:** B4 — a restore must never make the client forget what it has seen
   from the server, so a server showing an older history afterwards is still
-  detected as a rollback (`check_head_update` → `RollbackDetected`, tested in
-  `server_rollback_after_a_restore_is_still_detected`). Merging pending ops
-  would need re-verification against the restored history; deferring that is
-  the safest undoable choice and is listed for the founder.
+  detected as a rollback. After the B5 engine fix, a restored client (pin
+  kept, ops not) gets `RollbackDetected` — not `OpVerificationFailed` — when
+  the server withholds the pinned ops after a complete pull (core tests
+  `b5_restored_client_old_server_reports_rollback`,
+  `b5_restored_client_honest_server_fast_forwards`,
+  `b5_restored_client_server_with_no_head_reports_rollback`,
+  `b5_fork_detection_is_not_weakened`). Merging pending ops would need
+  re-verification against the restored history; deferring that is the safest
+  undoable choice and is listed for the founder.
 - **Status:** Proposed (S3 draft PR).
 
-## D-0614 — One guard function for the later sync code, re-verifying against the record
+## D-0614 — One guard function for the later sync code, re-verifying against the record and covering every live op
 
-- **Decision:** `require_verified_backup(state, operation)` is the one backend
-  guard the later sync code must call before the first sync and before any
-  local-vault replacement. It refuses unless a verification record for this
-  vault exists in the store's meta, the named file exists, and the file
-  re-verifies standalone on a working copy (older schemas may migrate there)
-  with counts and heads matching the RECORD — not the live vault, which may
-  have moved on since the backup. A restore writes a fresh record for the file
-  it restored from, so the guard passes after a restore.
-- **Why:** B5; checking against the record (not the live vault) is what makes
-  "the user edited items after the backup" not lock the guard forever, while
-  still detecting a cut-off or changed backup file.
+- **Decision:** `require_verified_backup(state)` is the one backend guard the
+  later sync code must call before the first sync and before any local-vault
+  replacement (the unused `operation` parameter was removed — both operations
+  have the same rule). It refuses unless a verification record for this vault
+  exists in the store's meta, the named file exists, the file re-verifies
+  standalone on a working copy (older schemas may migrate there) with counts
+  and heads matching the RECORD, AND the backup contains EVERY op now in the
+  live vault — otherwise `NewBackupNeeded` ("a new backup is needed"). A
+  restore writes a fresh record for the file it restored from, so the guard
+  passes after a restore.
+- **Why:** B5 + the founder's B4 correction — a backup from months ago must
+  not allow the first sync although newer items are in no backup. Checking
+  the file against its record (not the live vault) is what still detects a
+  cut-off or changed backup file; the every-op rule is what makes "the user
+  edited items after the backup" demand a fresh backup instead of silently
+  passing. Test `guard_refuses_without_a_backup_and_detects_a_changed_file`.
 - **Status:** Proposed (S3 draft PR).
 
 ## D-0615 — The backup requires the existing recovery-kit-confirmed flag; no screens, no command wiring yet
@@ -1619,3 +1629,57 @@ with the approved SPEC; the founder approves them by merging PR #47.
   that could drift; keeping the PR backend-only matches the work order ("no
   new screens… prepare a required input, do not design a screen").
 - **Status:** Proposed (S3 draft PR).
+
+## D-0616 — The restore overwrites the live database's content under SQLite's own lock instead of renaming files
+
+- **Decision:** the restore no longer swaps files. It holds SQLite's own
+  EXCLUSIVE lock on the live database (`locking_mode=EXCLUSIVE` plus a
+  self-undoing probe write; released with `locking_mode=NORMAL` + a read) for
+  the whole critical window — kept-copy snapshot → pin merge → overwrite →
+  post-verification → record — and overwrites the live database's CONTENT
+  through SQLite's online backup API (working copy → live connection). Every
+  writer, in this process or another one such as the CLI, is kept out for that
+  window: a save is either refused with the clear error `VaultBusy`
+  (`CoreError::StorageBusy`, mapped from SQLITE_BUSY) or lands in the kept
+  copy or the active vault. A failed overwrite leaves the live database
+  unchanged (SQLite rolls the destination transaction back; proven by test),
+  and a failure after the overwrite rolls the live database back from the
+  kept copy — a failed rollback returns `RollbackFailed(kept file name)`,
+  never an ignored error. A full disk maps to `StorageFull`.
+- **Why:** the founder reproduced a lost item with the rename design (a save
+  between the keep-copy and the rename landed in neither file). A file lock
+  follows the inode, so a rename swap cannot hold a lock over the name
+  `studge.db`, and Windows refuses to rename an open file at all; writing the
+  verified content into the live database while SQLite's own lock is held is
+  the approach that can actually be proven (spiked and tested, including a
+  second process and a thread saving continuously). Read-only commands also
+  return `VaultBusy` during the short critical window — accepted and
+  documented.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0617 — The restore result states the pinned-head fate and the kept-copy method
+
+- **Decision:** `RestoreInfo.server_head` is `Kept` / `NoneExisted` /
+  `LostUnreadable` (B6): an unreadable pin in the PRESENT vault is reported as
+  lost (taking precedence over a kept backup pin) instead of being silently
+  treated as "none". `RestoreInfo.kept_copy_method` is `SnapshotVerified` /
+  `ByteCopy` (B2): when the present vault is too damaged for a verified
+  snapshot, the kept copy is a byte-for-byte copy, flushed and compared with
+  the source, and the result says so.
+- **Why:** the founder's B2/B6 corrections — the user must be told when the
+  rollback protection was lost and when the kept copy is unverified.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0618 — A present vault that cannot be opened at all refuses the restore, keeping a byte copy
+
+- **Decision:** if the present `studge.db` cannot be opened by this build at
+  all (damaged beyond opening, or a newer schema), the restore is REFUSED
+  before touching it — but a byte-for-byte copy is made first (flushed and
+  compared) and named in the error `PresentVaultUnreadable`. Likewise,
+  `unlock`/`open_vault` never create a new empty database when the config
+  already names an account: they return `VaultFileMissing` (B3).
+- **Why:** the locked content-overwrite design needs a writable, lockable
+  connection to the live database; without one, atomicity against concurrent
+  savers cannot be proven, so refusing (with the bytes preserved) is the
+  safest undoable choice. Listed for the founder.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
