@@ -57,6 +57,22 @@ CREATE TABLE IF NOT EXISTS accepted_ops (
 ) STRICT;
 ";
 
+/// Maps a rusqlite error to a CoreError, preserving the two transient
+/// conditions callers must be able to tell apart from real damage: a busy
+/// database (another connection or process holds the vault lock — the S3
+/// restore keeps writers out that way, B1) and a full disk (B9). Every
+/// other failure stays `StorageFailure`, exactly as before.
+fn map_storage_err(error: rusqlite::Error) -> CoreError {
+    match &error {
+        rusqlite::Error::SqliteFailure(inner, _) => match inner.code {
+            rusqlite::ErrorCode::DatabaseBusy => CoreError::StorageBusy,
+            rusqlite::ErrorCode::DiskFull => CoreError::StorageFull,
+            _ => CoreError::StorageFailure,
+        },
+        _ => CoreError::StorageFailure,
+    }
+}
+
 /// A SQLite-backed store.
 pub struct SqliteStore {
     connection: Connection,
@@ -71,20 +87,20 @@ impl std::fmt::Debug for SqliteStore {
 impl SqliteStore {
     /// Opens (or creates) the store at `path`.
     pub fn open(path: &Path) -> CoreResult<Self> {
-        let connection = Connection::open(path).map_err(|_| CoreError::StorageFailure)?;
+        let connection = Connection::open(path).map_err(map_storage_err)?;
         Self::initialise(connection)
     }
 
     /// An in-memory SQLite store (tests).
     pub fn open_in_memory() -> CoreResult<Self> {
-        let connection = Connection::open_in_memory().map_err(|_| CoreError::StorageFailure)?;
+        let connection = Connection::open_in_memory().map_err(map_storage_err)?;
         Self::initialise(connection)
     }
 
     fn initialise(mut connection: Connection) -> CoreResult<Self> {
         connection
             .execute_batch("PRAGMA secure_delete = ON;")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         // Read the recorded schema version WITHOUT modifying the database
         // first: a store written by a newer build must be refused untouched
         // (no CREATE TABLE may run against it).
@@ -94,7 +110,7 @@ impl SqliteStore {
                 [],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(|_| CoreError::StorageFailure)?
+            .map_err(map_storage_err)?
             > 0;
         let existing: Option<u32> = if has_meta {
             let raw: Option<Vec<u8>> = connection
@@ -104,7 +120,7 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             match raw {
                 Some(bytes) => {
                     if bytes.len() != 4 {
@@ -122,9 +138,7 @@ impl SqliteStore {
         match existing {
             // A fresh database: create the full current schema.
             None => {
-                connection
-                    .execute_batch(SCHEMA)
-                    .map_err(|_| CoreError::StorageFailure)?;
+                connection.execute_batch(SCHEMA).map_err(map_storage_err)?;
                 let mut store = Self { connection };
                 store.put_meta_raw(SCHEMA_VERSION.to_be_bytes().to_vec())?;
                 return Ok(store);
@@ -135,25 +149,21 @@ impl SqliteStore {
             // time), so they move under the legacy sentinel and are
             // re-keyed at first unlock. A failure rolls back everything.
             Some(1) | Some(2) => {
-                let transaction = connection
-                    .transaction()
-                    .map_err(|_| CoreError::StorageFailure)?;
+                let transaction = connection.transaction().map_err(map_storage_err)?;
                 let has_vault_keys: bool = transaction
                     .query_row(
                         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_keys'",
                         [],
                         |row| row.get::<_, i64>(0),
                     )
-                    .map_err(|_| CoreError::StorageFailure)?
+                    .map_err(map_storage_err)?
                     > 0;
                 if has_vault_keys {
                     transaction
                         .execute_batch("ALTER TABLE vault_keys RENAME TO vault_keys_pre_v3;")
-                        .map_err(|_| CoreError::StorageFailure)?;
+                        .map_err(map_storage_err)?;
                 }
-                transaction
-                    .execute_batch(SCHEMA)
-                    .map_err(|_| CoreError::StorageFailure)?;
+                transaction.execute_batch(SCHEMA).map_err(map_storage_err)?;
                 if has_vault_keys {
                     transaction
                         .execute(
@@ -161,26 +171,22 @@ impl SqliteStore {
                              SELECT vault_id, ?1, envelope FROM vault_keys_pre_v3",
                             params![LEGACY_VAULT_KEY_ID.to_vec()],
                         )
-                        .map_err(|_| CoreError::StorageFailure)?;
+                        .map_err(map_storage_err)?;
                     transaction
                         .execute_batch("DROP TABLE vault_keys_pre_v3;")
-                        .map_err(|_| CoreError::StorageFailure)?;
+                        .map_err(map_storage_err)?;
                 }
                 transaction
                     .execute(
                         "UPDATE meta SET value = ?1 WHERE key = ?2",
                         params![SCHEMA_VERSION.to_be_bytes().to_vec(), META_SCHEMA_VERSION],
                     )
-                    .map_err(|_| CoreError::StorageFailure)?;
-                transaction
-                    .commit()
-                    .map_err(|_| CoreError::StorageFailure)?;
+                    .map_err(map_storage_err)?;
+                transaction.commit().map_err(map_storage_err)?;
             }
             // The current version: SCHEMA is all IF NOT EXISTS, a no-op.
             Some(version) if version == SCHEMA_VERSION => {
-                connection
-                    .execute_batch(SCHEMA)
-                    .map_err(|_| CoreError::StorageFailure)?;
+                connection.execute_batch(SCHEMA).map_err(map_storage_err)?;
             }
             // Anything else — older than the migration source or newer
             // than this build — is refused clearly, without touching it.
@@ -197,7 +203,7 @@ impl SqliteStore {
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 params![META_SCHEMA_VERSION, value],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -208,7 +214,7 @@ impl SqliteStore {
     /// a verification must never modify the file it checks.
     pub fn open_read_only(path: &Path) -> CoreResult<Self> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let store = Self { connection };
         store.schema_version()?;
         Ok(store)
@@ -220,12 +226,12 @@ impl SqliteStore {
         let mut statement = self
             .connection
             .prepare("PRAGMA integrity_check")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         for row in rows {
-            let result = row.map_err(|_| CoreError::StorageFailure)?;
+            let result = row.map_err(map_storage_err)?;
             if result != "ok" {
                 return Err(CoreError::StorageFailure);
             }
@@ -241,12 +247,12 @@ impl SqliteStore {
             let mut statement = self
                 .connection
                 .prepare(&format!("SELECT DISTINCT vault_id FROM {table}"))
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             let rows = statement
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             for row in rows {
-                let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+                let bytes = row.map_err(map_storage_err)?;
                 let id: [u8; 16] = bytes
                     .as_slice()
                     .try_into()
@@ -259,31 +265,29 @@ impl SqliteStore {
         Ok(ids)
     }
 
-    /// S3 (B1): writes a consistent snapshot of this store to `target` with
-    /// SQLite's own online backup API — never a copy of an open file.
+    /// S3 (B1/B2): copies this store into an already-open destination
+    /// connection with SQLite's online backup API — never a copy of an open
+    /// file. Shared by [`snapshot_to`] (a backup file) and the desktop
+    /// restore (overwriting the live database while its own lock is held).
     ///
-    /// `target` must be missing or an empty file the caller pre-created (so
-    /// it can carry the vault's restricted permissions from the first byte);
-    /// a target that already holds data is refused, so an older backup is
-    /// never overwritten. The destination connection is closed before this
-    /// returns, so the caller can flush and rename the file (Windows refuses
-    /// to rename an open file).
+    /// The destination's previous content is replaced atomically: SQLite
+    /// runs the destination writes inside one transaction, so a step that
+    /// fails leaves the destination UNCHANGED (verified by test) — a failed
+    /// overwrite never corrupts the target, and a crash mid-copy is rolled
+    /// back by the journal on the next open.
     ///
-    /// `on_step` runs between backup steps — a progress hook; tests use it to
-    /// write through a second connection mid-backup. A source modified
+    /// `on_step` runs between backup steps — a progress hook; tests use it
+    /// to write through a second connection mid-backup. A source modified
     /// mid-backup is re-copied by SQLite itself, so the result is always one
     /// consistent point-in-time state. A source that stays busy or makes no
-    /// progress past the bounded budgets fails with `StorageFailure`: a
-    /// partial copy is never reported as a complete backup.
-    pub fn snapshot_to(&self, target: &Path, mut on_step: impl FnMut()) -> CoreResult<()> {
-        if let Ok(meta) = std::fs::metadata(target) {
-            if meta.len() != 0 {
-                return Err(CoreError::StorageFailure);
-            }
-        }
-        let mut destination = Connection::open(target).map_err(|_| CoreError::StorageFailure)?;
-        let backup = Backup::new(&self.connection, &mut destination)
-            .map_err(|_| CoreError::StorageFailure)?;
+    /// progress past the bounded budgets fails: a partial copy is never
+    /// reported as a complete backup.
+    pub fn backup_into(
+        &self,
+        destination: &mut Connection,
+        mut on_step: impl FnMut(),
+    ) -> CoreResult<()> {
+        let backup = Backup::new(&self.connection, destination).map_err(map_storage_err)?;
         const MAX_BUSY_RETRIES: u32 = 100;
         const MAX_STALLED_STEPS: u32 = 1000;
         let mut busy_retries: u32 = 0;
@@ -308,18 +312,101 @@ impl SqliteStore {
                 Ok(StepResult::Busy | StepResult::Locked) => {
                     busy_retries += 1;
                     if busy_retries > MAX_BUSY_RETRIES {
-                        return Err(CoreError::StorageFailure);
+                        return Err(CoreError::StorageBusy);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 // StepResult is non-exhaustive: any future variant fails
                 // closed rather than being silently ignored.
                 Ok(_) => return Err(CoreError::StorageFailure),
-                Err(_) => return Err(CoreError::StorageFailure),
+                Err(error) => return Err(map_storage_err(error)),
             }
         }
         drop(backup);
+        Ok(())
+    }
+
+    /// S3 (B1): writes a consistent snapshot of this store to `target` with
+    /// SQLite's own online backup API — never a copy of an open file.
+    ///
+    /// `target` must be missing or an empty file the caller pre-created (so
+    /// it can carry the vault's restricted permissions from the first byte);
+    /// a target that already holds data is refused, so an older backup is
+    /// never overwritten. The destination connection is closed before this
+    /// returns, so the caller can flush and rename the file (Windows refuses
+    /// to rename an open file).
+    pub fn snapshot_to(&self, target: &Path, on_step: impl FnMut()) -> CoreResult<()> {
+        if let Ok(meta) = std::fs::metadata(target) {
+            if meta.len() != 0 {
+                return Err(CoreError::StorageFailure);
+            }
+        }
+        let mut destination = Connection::open(target).map_err(map_storage_err)?;
+        self.backup_into(&mut destination, on_step)?;
         drop(destination);
+        Ok(())
+    }
+
+    /// The raw connection, for the S3 backup/restore operations that must
+    /// run SQLite pragmas (locking mode, page limits) on this store.
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// The raw connection, mutably, for [`backup_into`] destinations.
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
+    /// S3 (B1/B2): takes SQLite's own EXCLUSIVE file lock on this store and
+    /// holds it until [`unlock_exclusive`] — across transaction boundaries,
+    /// so no other connection (in this process or in another process such
+    /// as the CLI) can read or write the database in between. The desktop
+    /// restore uses this to keep every writer out for the whole critical
+    /// window (kept-copy snapshot → overwrite → verification) instead of
+    /// renaming files: a file lock follows the inode, so a rename swap
+    /// cannot hold a lock over the name `studge.db`, and Windows refuses to
+    /// rename an open file at all.
+    ///
+    /// A busy timeout is set first, so a writer that is mid-transaction when
+    /// the lock is requested is waited out briefly; a lock that stays busy
+    /// past the timeout fails with `StorageBusy` and nothing has been
+    /// modified.
+    pub fn lock_exclusive(&mut self) -> CoreResult<()> {
+        self.connection
+            .busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(map_storage_err)?;
+        self.connection
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE")
+            .map_err(map_storage_err)?;
+        // A read takes only a SHARED lock even in EXCLUSIVE mode; the
+        // exclusive hold is acquired by the first WRITE and kept until the
+        // mode is changed back (verified by test: a second connection gets
+        // SQLITE_BUSY on reads and writes while the hold is active). The
+        // probe writes and undoes itself inside one transaction, so no
+        // trace is left but the lock.
+        self.connection
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE _studge_lock_probe (x INTEGER);
+                 DROP TABLE _studge_lock_probe;
+                 COMMIT;",
+            )
+            .map_err(map_storage_err)?;
+        Ok(())
+    }
+
+    /// S3 (B1/B2): releases the hold taken by [`lock_exclusive`]. The mode
+    /// change takes effect at the next transaction, so a read is run to
+    /// make the release immediate (verified by test: a second connection
+    /// can write again right after this returns).
+    pub fn unlock_exclusive(&mut self) -> CoreResult<()> {
+        self.connection
+            .execute_batch("PRAGMA locking_mode = NORMAL")
+            .map_err(map_storage_err)?;
+        self.connection
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
+            .map_err(map_storage_err)?;
         Ok(())
     }
 }
@@ -362,7 +449,7 @@ impl LocalStore for SqliteStore {
                 params![META_SCHEMA_VERSION],
                 |row| row.get(0),
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         if raw.len() != 4 {
             return Err(CoreError::UnsupportedSchemaVersion);
         }
@@ -386,7 +473,7 @@ impl LocalStore for SqliteStore {
                     body
                 ],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -399,7 +486,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match body {
             Some(bytes) => Ok(Some(StoredOp::from_cbor(&bytes)?)),
             None => Ok(None),
@@ -410,13 +497,13 @@ impl LocalStore for SqliteStore {
         let mut statement = self
             .connection
             .prepare("SELECT body FROM ops WHERE vault_id = ?1 ORDER BY lamport, hash")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let rows = statement
             .query_map(params![vault_id.to_vec()], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let mut ops = Vec::new();
         for row in rows {
-            let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+            let bytes = row.map_err(map_storage_err)?;
             ops.push(StoredOp::from_cbor(&bytes)?);
         }
         Ok(ops)
@@ -430,7 +517,7 @@ impl LocalStore for SqliteStore {
                 params![vault_id.to_vec()],
                 |row| row.get(0),
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(count as usize)
     }
 
@@ -440,7 +527,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
                 params![head.vault_id().to_vec(), head.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -453,7 +540,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match body {
             Some(bytes) => Ok(Some(VaultHead::from_cbor(&bytes)?)),
             None => Ok(None),
@@ -466,7 +553,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR REPLACE INTO bundles (account_id, body) VALUES (?1, ?2)",
                 params![bundle.account_id().to_vec(), bundle.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -479,7 +566,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match body {
             Some(bytes) => Ok(Some(AccountBundle::from_cbor(&bytes)?)),
             None => Ok(None),
@@ -490,13 +577,13 @@ impl LocalStore for SqliteStore {
         let mut stmt = self
             .connection
             .prepare("SELECT account_id FROM bundles")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let rows = stmt
             .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let mut ids = Vec::new();
         for row in rows {
-            let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+            let bytes = row.map_err(map_storage_err)?;
             let id: [u8; 16] = bytes
                 .as_slice()
                 .try_into()
@@ -521,7 +608,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match existing {
             Some(bytes) if bytes == body => Ok(()),
             Some(_) => Err(CoreError::VaultKeyMismatch),
@@ -531,7 +618,7 @@ impl LocalStore for SqliteStore {
                         "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
                         params![vault_id.to_vec(), key_id.to_vec(), body],
                     )
-                    .map_err(|_| CoreError::StorageFailure)?;
+                    .map_err(map_storage_err)?;
                 Ok(())
             }
         }
@@ -550,7 +637,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match body {
             Some(bytes) => Ok(Some(Envelope::from_cbor(&bytes)?)),
             None => Ok(None),
@@ -561,15 +648,15 @@ impl LocalStore for SqliteStore {
         let mut statement = self
             .connection
             .prepare("SELECT key_id, envelope FROM vault_keys WHERE vault_id = ?1 ORDER BY key_id")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let rows = statement
             .query_map(params![vault_id.to_vec()], |row| {
                 Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (kid, body) = row.map_err(|_| CoreError::StorageFailure)?;
+            let (kid, body) = row.map_err(map_storage_err)?;
             if kid.len() != 16 {
                 return Err(CoreError::StorageFailure);
             }
@@ -587,25 +674,20 @@ impl LocalStore for SqliteStore {
         to_key_id: &[u8; 16],
         envelope: &Envelope,
     ) -> CoreResult<()> {
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| CoreError::StorageFailure)?;
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
         transaction
             .execute(
                 "DELETE FROM vault_keys WHERE vault_id = ?1 AND key_id = ?2",
                 params![vault_id.to_vec(), from_key_id.to_vec()],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         transaction
             .execute(
                 "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
                 params![vault_id.to_vec(), to_key_id.to_vec(), envelope.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
-        transaction
-            .commit()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -618,7 +700,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                 params![key, value.to_vec()],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -630,7 +712,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)
+            .map_err(map_storage_err)
     }
 
     fn delete_meta(&mut self, key: &str) -> CoreResult<()> {
@@ -639,7 +721,7 @@ impl LocalStore for SqliteStore {
         }
         self.connection
             .execute("DELETE FROM meta WHERE key = ?1", params![key])
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -650,7 +732,7 @@ impl LocalStore for SqliteStore {
                     &format!("DELETE FROM {table} WHERE vault_id = ?1"),
                     params![vault_id.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         Ok(())
     }
@@ -661,7 +743,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
                 params![vault_id.to_vec(), record.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -674,7 +756,7 @@ impl LocalStore for SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         match body {
             Some(bytes) => Ok(Some(SyncStateRecord::from_cbor(&bytes)?)),
             None => Ok(None),
@@ -687,7 +769,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
                 params![vault_id.to_vec(), hash.to_vec()],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -695,13 +777,13 @@ impl LocalStore for SqliteStore {
         let mut statement = self
             .connection
             .prepare("SELECT hash FROM accepted_ops WHERE vault_id = ?1")
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let rows = statement
             .query_map(params![vault_id.to_vec()], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         let mut hashes = Vec::new();
         for row in rows {
-            let bytes = row.map_err(|_| CoreError::StorageFailure)?;
+            let bytes = row.map_err(map_storage_err)?;
             let hash: OpHash = bytes
                 .as_slice()
                 .try_into()
@@ -721,10 +803,34 @@ impl LocalStore for SqliteStore {
     ) -> CoreResult<()> {
         // One transaction: a crash between the writes leaves either all of
         // them or none of them on disk (S2-C.1).
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| CoreError::StorageFailure)?;
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
+        // S3 (B1): compare-and-swap guard, evaluated before any write inside
+        // the same transaction. Every parent of every committed op must
+        // already exist in the store or in this batch — otherwise the writer
+        // built its op on history that has since been replaced (a restore, or
+        // another writer) and would report success on a write that attaches
+        // to nothing. The check is order-independent (a batch may be
+        // hash-ordered), so batch members count as present. A violation rolls
+        // the transaction back and returns UnknownParent.
+        let batch: std::collections::BTreeSet<OpHash> =
+            ops.iter().map(|op| op.hash()).collect::<CoreResult<_>>()?;
+        for op in ops {
+            for parent in op.op().parents() {
+                if batch.contains(parent) {
+                    continue;
+                }
+                let exists: bool = transaction
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ops WHERE vault_id = ?1 AND hash = ?2)",
+                        params![vault_id.to_vec(), parent.to_vec()],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_storage_err)?;
+                if !exists {
+                    return Err(CoreError::UnknownParent);
+                }
+            }
+        }
         for op in ops {
             let hash = op.hash()?;
             let body = op.to_cbor()?;
@@ -740,7 +846,7 @@ impl LocalStore for SqliteStore {
                         body
                     ],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         if let Some(head) = head {
             #[cfg(test)]
@@ -750,7 +856,7 @@ impl LocalStore for SqliteStore {
                     "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), head.to_cbor()?],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         if let Some(record) = record {
             #[cfg(test)]
@@ -760,7 +866,7 @@ impl LocalStore for SqliteStore {
                     "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), record.to_cbor()?],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         for hash in newly_accepted {
             #[cfg(test)]
@@ -770,11 +876,9 @@ impl LocalStore for SqliteStore {
                     "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
-        transaction
-            .commit()
-            .map_err(|_| CoreError::StorageFailure)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -789,10 +893,7 @@ impl LocalStore for SqliteStore {
         // S2 review 1.2: one transaction. A failure anywhere rolls back,
         // so the old state (old ops, old marks, old head, old record)
         // stays complete.
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| CoreError::StorageFailure)?;
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
         for hash in replaced {
             #[cfg(test)]
             fault_write_point()?;
@@ -801,7 +902,7 @@ impl LocalStore for SqliteStore {
                     "DELETE FROM ops WHERE vault_id = ?1 AND hash = ?2",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             #[cfg(test)]
             fault_write_point()?;
             transaction
@@ -809,7 +910,7 @@ impl LocalStore for SqliteStore {
                     "DELETE FROM accepted_ops WHERE vault_id = ?1 AND hash = ?2",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         for op in ops {
             let hash = op.hash()?;
@@ -826,7 +927,7 @@ impl LocalStore for SqliteStore {
                         body
                     ],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             #[cfg(test)]
             fault_write_point()?;
             transaction
@@ -834,7 +935,7 @@ impl LocalStore for SqliteStore {
                     "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         if let Some(head) = head {
             #[cfg(test)]
@@ -844,7 +945,7 @@ impl LocalStore for SqliteStore {
                     "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), head.to_cbor()?],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         if let Some(record) = record {
             #[cfg(test)]
@@ -854,11 +955,9 @@ impl LocalStore for SqliteStore {
                     "INSERT OR REPLACE INTO sync_state (vault_id, body) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), record.to_cbor()?],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
-        transaction
-            .commit()
-            .map_err(|_| CoreError::StorageFailure)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -870,10 +969,7 @@ impl LocalStore for SqliteStore {
         new_key: (&[u8; 16], &Envelope),
     ) -> CoreResult<()> {
         // K3: one transaction — ops + accepted marks + head + new key.
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(|_| CoreError::StorageFailure)?;
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
         for op in ops {
             let hash = op.hash()?;
             let body = op.to_cbor()?;
@@ -889,7 +985,7 @@ impl LocalStore for SqliteStore {
                         body
                     ],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
             #[cfg(test)]
             fault_write_point()?;
             transaction
@@ -897,7 +993,7 @@ impl LocalStore for SqliteStore {
                     "INSERT OR IGNORE INTO accepted_ops (vault_id, hash) VALUES (?1, ?2)",
                     params![vault_id.to_vec(), hash.to_vec()],
                 )
-                .map_err(|_| CoreError::StorageFailure)?;
+                .map_err(map_storage_err)?;
         }
         #[cfg(test)]
         fault_write_point()?;
@@ -906,7 +1002,7 @@ impl LocalStore for SqliteStore {
                 "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
                 params![vault_id.to_vec(), head.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
         #[cfg(test)]
         fault_write_point()?;
         transaction
@@ -914,10 +1010,8 @@ impl LocalStore for SqliteStore {
                 "INSERT INTO vault_keys (vault_id, key_id, envelope) VALUES (?1, ?2, ?3)",
                 params![vault_id.to_vec(), new_key.0.to_vec(), new_key.1.to_cbor()?],
             )
-            .map_err(|_| CoreError::StorageFailure)?;
-        transaction
-            .commit()
-            .map_err(|_| CoreError::StorageFailure)?;
+            .map_err(map_storage_err)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 }
@@ -1919,5 +2013,237 @@ mod tests {
         std::fs::rename(&b, &a).expect("rename replaces an existing target");
         assert_eq!(std::fs::read(&a).expect("read a"), b"new");
         let _ = std::fs::remove_file(&a);
+    }
+
+    /// S3 (B1/B2): `lock_exclusive` keeps every other connection out —
+    /// reads and writes both fail with SQLITE_BUSY — until
+    /// `unlock_exclusive` releases the hold, and the lock probe leaves no
+    /// table behind. This is the primitive the desktop restore uses to
+    /// keep writers out for its whole critical window.
+    #[test]
+    fn lock_exclusive_keeps_other_connections_out_until_released() {
+        let path = temp_path("lock-excl");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            store.put_op(&demo_op(&device, &vk)).expect("put");
+            store.lock_exclusive().expect("lock");
+
+            let other = Connection::open(&path).expect("second connection");
+            let read = other.query_row("SELECT COUNT(*) FROM ops", [], |r| r.get::<_, i64>(0));
+            assert_eq!(
+                read.expect_err("reads are locked out").sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            let write = other.execute("INSERT INTO meta (key, value) VALUES ('k', x'00')", []);
+            let write_err = write.expect_err("writes are locked out");
+            assert_eq!(
+                write_err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            // The busy condition maps to its own CoreError, not to damage.
+            assert_eq!(map_storage_err(write_err), CoreError::StorageBusy);
+
+            // The probe left no trace but the lock.
+            let probe_tables: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = '_studge_lock_probe'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("probe check");
+            assert_eq!(probe_tables, 0);
+
+            store.unlock_exclusive().expect("unlock");
+            other
+                .execute("INSERT INTO meta (key, value) VALUES ('k', x'00')", [])
+                .expect("writes work again after the release");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// S3 (B1/B2): `backup_into` replaces the destination's content
+    /// atomically — the restore's overwrite of the live database.
+    #[test]
+    fn backup_into_replaces_the_destination_content() {
+        let src_path = temp_path("bi-src");
+        let dst_path = temp_path("bi-dst");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let other_device = SigningKeyPair::from_seed([9u8; 32]);
+        {
+            let mut src = SqliteStore::open(&src_path).expect("src");
+            let src_op = demo_op(&device, &vk);
+            let src_hash = src_op.hash().expect("hash");
+            src.put_op(&src_op).expect("put src");
+            let mut dst = SqliteStore::open(&dst_path).expect("dst");
+            dst.put_op(&demo_op(&other_device, &vk)).expect("put dst");
+            assert_eq!(dst.count_ops(&VAULT).expect("before"), 1);
+
+            src.backup_into(dst.connection_mut(), || {})
+                .expect("overwrite");
+
+            // The destination now holds exactly the source's content.
+            assert_eq!(dst.count_ops(&VAULT).expect("after"), 1);
+            let stored = dst
+                .get_op(&VAULT, &src_hash)
+                .expect("get")
+                .expect("present");
+            assert_eq!(stored.hash().expect("hash"), src_hash);
+            // …and the destination connection is still usable.
+            dst.put_meta("after", b"ok").expect("still writable");
+        }
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+    }
+
+    /// S3 (B9): a destination that cannot grow (simulated full disk via
+    /// `PRAGMA max_page_count` on the writing connection) fails the copy
+    /// with `StorageFull` and is left UNCHANGED — the restore's overwrite
+    /// can fail without corrupting the present vault. Raising the limit and
+    /// retrying then succeeds.
+    #[test]
+    fn a_failed_backup_into_leaves_the_destination_unchanged() {
+        let src_path = temp_path("bf-src");
+        let dst_path = temp_path("bf-dst");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        {
+            let mut src = SqliteStore::open(&src_path).expect("src");
+            // Pad the source well past one page so the copy must grow the
+            // destination. The ops form one chain (each parents the last)
+            // so every Lamport rule holds.
+            let mut parents: Vec<OpHash> = vec![];
+            for i in 0..50u8 {
+                let payload =
+                    Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, &[i; 4096]).expect("seal");
+                let op = Op::new(
+                    VAULT,
+                    [100u8.wrapping_add(i); 16],
+                    parents.clone(),
+                    (i as u64) + 1,
+                    DEVICE,
+                    at("2026-11-05T10:05:00Z"),
+                    OpKind::Update,
+                    Some(ITEM),
+                    payload,
+                    crate::crypto::keys::vault_key_id(&vk, &VAULT),
+                )
+                .expect("op")
+                .sign(&device)
+                .expect("sign");
+                parents = vec![op.hash().expect("hash")];
+                src.put_op(&op).expect("put");
+            }
+            let src_pages: i64 = src
+                .connection()
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .expect("pages");
+
+            let mut dst = SqliteStore::open(&dst_path).expect("dst");
+            dst.put_op(&demo_op(&device, &vk)).expect("put dst");
+            let dst_pages_before: i64 = dst
+                .connection()
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .expect("pages");
+            let ops_before = dst.count_ops(&VAULT).expect("count");
+            // Simulate the full disk on the writing connection.
+            dst.connection()
+                .execute_batch(&format!("PRAGMA max_page_count = {dst_pages_before}"))
+                .expect("limit");
+
+            let err = src
+                .backup_into(dst.connection_mut(), || {})
+                .expect_err("the copy must fail when the destination cannot grow");
+            assert_eq!(err, CoreError::StorageFull);
+
+            // The destination is untouched: same pages, same ops.
+            assert_eq!(
+                dst.connection()
+                    .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+                    .expect("pages"),
+                dst_pages_before
+            );
+            assert_eq!(dst.count_ops(&VAULT).expect("count"), ops_before);
+
+            // Freeing space (raising the limit) lets the retry succeed.
+            dst.connection()
+                .execute_batch(&format!("PRAGMA max_page_count = {src_pages}"))
+                .expect("raise");
+            src.backup_into(dst.connection_mut(), || {})
+                .expect("retry succeeds");
+            assert!(dst.count_ops(&VAULT).expect("count") > ops_before);
+        }
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+    }
+
+    /// S3 (B1): the compare-and-swap guard — a commit whose op parents are
+    /// not in the store (a writer that read history a restore has since
+    /// replaced) is refused with UnknownParent and writes nothing. A batch
+    /// may be hash-ordered: a child committed before its parent still passes
+    /// when both are in the batch.
+    #[test]
+    fn commit_refuses_an_op_whose_parents_are_missing() {
+        let path = temp_path("cas-guard");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let make = |op_id: u8, parents: Vec<OpHash>, lamport: u64, body: &[u8]| {
+            let payload = Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, body).expect("seal");
+            Op::new(
+                VAULT,
+                [op_id; 16],
+                parents,
+                lamport,
+                DEVICE,
+                at("2026-11-05T10:06:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        {
+            let mut store = SqliteStore::open(&path).expect("open");
+            let first = demo_op(&device, &vk);
+            store.put_op(&first).expect("put first");
+
+            // (a) An op built on history that is not in the store.
+            let stale = make(7, vec![[0xEE; 32]], 2, b"stale");
+            let stale_hash = stale.hash().expect("hash");
+            let head = VaultHead::create(
+                &device,
+                VAULT,
+                DEVICE,
+                vec![stale_hash],
+                2,
+                2,
+                at("2026-11-05T10:07:00Z"),
+            )
+            .expect("head");
+            let err = store
+                .commit_sync_point(&VAULT, &[stale], Some(&head), None, &[])
+                .expect_err("stale parents must be refused");
+            assert_eq!(err, CoreError::UnknownParent);
+            // Nothing was written: no new op, no head.
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+            assert!(store.get_head(&VAULT).expect("head").is_none());
+
+            // (b) A hash-ordered batch (child before parent) still passes
+            // when both ops are in the batch.
+            let parent = make(5, vec![], 1, b"parent");
+            let parent_hash = parent.hash().expect("hash");
+            let child = make(6, vec![parent_hash], 2, b"child");
+            store
+                .commit_sync_point(&VAULT, &[child, parent], None, None, &[])
+                .expect("hash-ordered batch commits");
+            assert_eq!(store.count_ops(&VAULT).expect("count"), 3);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

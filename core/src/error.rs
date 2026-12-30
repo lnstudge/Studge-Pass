@@ -133,6 +133,17 @@ pub enum CoreError {
     #[error("local storage failed")]
     StorageFailure,
 
+    /// S3 (B1): the database is busy — another connection or process holds
+    /// the vault lock (for example a restore is running). Transient and
+    /// distinct from damage: the caller can ask the user to retry.
+    #[error("local storage is busy; another operation holds the vault lock")]
+    StorageBusy,
+
+    /// S3 (B9): the disk is full — a write could not grow the database.
+    /// Distinct from damage: freeing space and retrying can succeed.
+    #[error("local storage is full; free disk space and retry")]
+    StorageFull,
+
     /// A store was opened with a schema version this build does not know.
     #[error("unsupported storage schema version")]
     UnsupportedSchemaVersion,

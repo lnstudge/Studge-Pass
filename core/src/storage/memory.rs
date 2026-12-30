@@ -200,6 +200,21 @@ impl LocalStore for MemoryStore {
     ) -> CoreResult<()> {
         // In memory there is no crash between writes; apply in the same
         // order the SQLite store uses inside its transaction.
+        // S3 (B1): the same compare-and-swap guard as the SQLite store —
+        // every parent must exist in the store or in this batch, otherwise
+        // the write attaches to replaced history (UnknownParent).
+        let batch: std::collections::BTreeSet<OpHash> =
+            ops.iter().map(|op| op.hash()).collect::<CoreResult<_>>()?;
+        for op in ops {
+            for parent in op.op().parents() {
+                if batch.contains(parent) {
+                    continue;
+                }
+                if self.get_op(vault_id, parent)?.is_none() {
+                    return Err(CoreError::UnknownParent);
+                }
+            }
+        }
         for op in ops {
             self.put_op(op)?;
         }
