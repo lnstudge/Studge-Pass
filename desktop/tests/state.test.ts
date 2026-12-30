@@ -53,7 +53,7 @@ describe("ui state machine", () => {
     let s = unlockedWithA();
     s = reveal(s, viewA.id, "password", "hunter2");
     s = reducer(s, { type: "copied", itemId: viewA.id, value: "hunter2", field: "password", session: 1 });
-    expect(s.revealed).toBe("hunter2");
+    expect(s.revealed?.value).toBe("hunter2");
     expect(s.clipboard?.value).toBe("hunter2");
     s = reducer(s, { type: "locked" });
     expect(s.unlocked).toBe(false);
@@ -128,7 +128,7 @@ describe("phase 7 flows", () => {
     let s = unlockedWithA();
     s = reveal(s, viewA.id, "password", "hunter2");
     s = reducer(s, { type: "totp", itemId: viewA.id, value: "123456", session: 1 });
-    expect(s.revealed).toBe("hunter2");
+    expect(s.revealed?.value).toBe("hunter2");
     s = reducer(s, { type: "select", id: viewB.id, view: viewB, session: 1 });
     expect(s.selectedId).toBe(viewB.id);
     expect(s.itemView?.id).toBe(viewB.id);
@@ -202,7 +202,7 @@ describe("Part L1 — late answers are tied to item, field and session", () => {
     expect(s.revealed).toBeNull();
     // The CVV answer still matches and is applied.
     s = reducer(s, { type: "revealed", itemId: viewA.id, field: "cvv", value: "123", session: 1 });
-    expect(s.revealed).toBe("123");
+    expect(s.revealed).toEqual({ itemId: viewA.id, field: "cvv", value: "123" });
   });
 
   it("a reveal answer without a matching request is ignored", () => {
@@ -282,3 +282,50 @@ describe("Part L1 — late answers are tied to item, field and session", () => {
   });
 });
 
+// Part L2: "revealed" is stored per field (a card's number, CVV and PIN are
+// independent), shown only in that field, hideable again, and cleared by
+// switching items, locking, navigating and the auto-lock timeout.
+describe("Part L2 — revealed secrets are per field", () => {
+  it("stores the item id and field with the value", () => {
+    const s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    expect(s.revealed).toEqual({ itemId: viewA.id, field: "number", value: "4111 1111" });
+  });
+
+  it("revealing a second field replaces the first (one slot, latest wins)", () => {
+    let s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    s = reveal(s, viewA.id, "cvv", "123");
+    expect(s.revealed).toEqual({ itemId: viewA.id, field: "cvv", value: "123" });
+  });
+
+  it("hideRevealed clears the revealed value and any pending request", () => {
+    let s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    s = reducer(s, { type: "revealRequest", itemId: viewA.id, field: "cvv", session: 1 });
+    s = reducer(s, { type: "hideRevealed" });
+    expect(s.revealed).toBeNull();
+    expect(s.revealPending).toBeNull();
+  });
+
+  it("switching items clears the revealed field", () => {
+    let s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    s = reducer(s, { type: "select", id: viewB.id, view: viewB, session: 1 });
+    expect(s.revealed).toBeNull();
+  });
+
+  it("locking clears the revealed field (the auto-lock timeout locks)", () => {
+    let s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    s = reducer(s, { type: "locked" });
+    expect(s.revealed).toBeNull();
+  });
+
+  it("navigating away clears the revealed field", () => {
+    let s = reveal(unlockedWithA(), viewA.id, "number", "4111 1111");
+    s = reducer(s, { type: "navigate", screen: "vault" });
+    expect(s.revealed).toBeNull();
+  });
+
+  it("a reveal request for a different item than the selected one is ignored", () => {
+    let s = unlockedWithA();
+    s = reducer(s, { type: "revealRequest", itemId: viewB.id, field: "password", session: 1 });
+    expect(s.revealPending).toBeNull();
+  });
+});

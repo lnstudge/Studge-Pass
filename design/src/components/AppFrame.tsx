@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronRight, Copy, Eye, Globe, Timer } from "lucide-react";
+import { ArrowLeft, ChevronRight, Copy, Eye, EyeOff, Globe, Timer } from "lucide-react";
 import { cx } from "../lib/cx";
 import { Button, IconButton } from "./Button";
 import { MonogramAvatar } from "./MonogramAvatar";
@@ -116,6 +116,8 @@ export interface DetailPaneLabels {
   edit: string;
   delete: string;
   reveal: string;
+  /** Label of the hide button shown on a revealed field (Part L2). */
+  hide: string;
   copy: string;
   /** Label of the lime copy button for the primary secret field. */
   copySecret: string;
@@ -151,8 +153,10 @@ export function DetailPane({
   hasTotp: boolean;
   /** Revealed one-time code; null means hidden. */
   totp: string | null;
-  /** Revealed secret value; null means dots. Cleared on item change/lock. */
-  revealed: string | null;
+  /** Revealed secret value for ONE field; null means every secret field
+   *  shows dots. Cleared on item change/lock (Part L2: a card's number,
+   *  CVV and PIN are independent). */
+  revealed: { field: string; value: string } | null;
   onReveal: (field: string) => void;
   onCopy: (field: string) => void;
   onTotp: () => void;
@@ -178,47 +182,55 @@ export function DetailPane({
         {subtitle && <p className="sd-detail-pane-sub">{subtitle}</p>}
       </div>
       <div className="sd-detail-pane-fields">
-        {fields.map((field) => (
-          <div key={field.name} className="sd-detail-field">
-            <span className="sd-detail-field-label">{field.label}</span>
-            <div className="sd-detail-field-box">
-              {field.secret ? (
-                <>
-                  {revealed ? (
-                    <span className="sd-detail-field-value">{revealed}</span>
-                  ) : (
-                    <span
-                      className="sd-detail-field-value sd-password-dots-inline"
-                      role="img"
-                      aria-label={labels.hidden}
-                    >
-                      ••••••••••••
-                    </span>
-                  )}
-                  <span className="sd-detail-field-actions">
-                    <IconButton label={`${labels.reveal} ${field.label}`} onClick={() => onReveal(field.name)}>
-                      <Eye size={18} />
-                    </IconButton>
-                    <IconButton label={`${labels.copy} ${field.label}`} onClick={() => onCopy(field.name)}>
-                      <Copy size={18} />
-                    </IconButton>
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="sd-detail-field-value">{field.value ?? "—"}</span>
-                  {field.value != null && field.value !== "" && (
+        {fields.map((field) => {
+          // Part L2: the revealed value shows only in the field it belongs
+          // to; every other secret field keeps its dots.
+          const isRevealed = field.secret && revealed?.field === field.name;
+          return (
+            <div key={field.name} className="sd-detail-field">
+              <span className="sd-detail-field-label">{field.label}</span>
+              <div className="sd-detail-field-box">
+                {field.secret ? (
+                  <>
+                    {isRevealed ? (
+                      <span className="sd-detail-field-value">{revealed!.value}</span>
+                    ) : (
+                      <span
+                        className="sd-detail-field-value sd-password-dots-inline"
+                        role="img"
+                        aria-label={labels.hidden}
+                      >
+                        ••••••••••••
+                      </span>
+                    )}
                     <span className="sd-detail-field-actions">
+                      <IconButton
+                        label={`${isRevealed ? labels.hide : labels.reveal} ${field.label}`}
+                        onClick={() => onReveal(field.name)}
+                      >
+                        {isRevealed ? <EyeOff size={18} /> : <Eye size={18} />}
+                      </IconButton>
                       <IconButton label={`${labels.copy} ${field.label}`} onClick={() => onCopy(field.name)}>
                         <Copy size={18} />
                       </IconButton>
                     </span>
-                  )}
-                </>
-              )}
+                  </>
+                ) : (
+                  <>
+                    <span className="sd-detail-field-value">{field.value ?? "—"}</span>
+                    {field.value != null && field.value !== "" && (
+                      <span className="sd-detail-field-actions">
+                        <IconButton label={`${labels.copy} ${field.label}`} onClick={() => onCopy(field.name)}>
+                          <Copy size={18} />
+                        </IconButton>
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {(hasTotp || urls.length > 0) && (
         <div className="sd-detail-options">

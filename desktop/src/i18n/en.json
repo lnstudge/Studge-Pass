@@ -36,6 +36,7 @@
     "edit": "Edit",
     "delete": "Delete",
     "reveal": "Reveal",
+    "hide": "Hide",
     "copy": "Copy",
     "copied": "Copied — clipboard clears in {{seconds}}s",
     "totp": "TOTP",

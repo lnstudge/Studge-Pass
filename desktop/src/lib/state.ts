@@ -12,8 +12,19 @@
 //    after a lock, show item A's secret under item B, or leave the lock
 //    screen. The App double-checks the session before side effects (the
 //    clipboard write).
+//  - `revealed` stores the field with the value (Part L2): a card's number,
+//    CVV and PIN are independent — revealing one shows it only in that field,
+//    and the user can hide it again. Switching items, locking, navigating and
+//    the auto-lock timeout clear it.
 
 import type { DeviceView, HealthView, ItemSummary, ItemView, KindView, Settings, ShareOverview } from "./api";
+
+/** One revealed secret, tied to its item and field (Part L2). */
+export interface RevealedValue {
+  itemId: string;
+  field: string;
+  value: string;
+}
 
 /** The reveal request an answer must match to be applied (Part L1). */
 export interface RevealRequest {
@@ -38,7 +49,7 @@ export interface UiState {
   settings: Settings;
   query: string;
   activeIndex: number;
-  revealed: string | null;
+  revealed: RevealedValue | null;
   revealPending: RevealRequest | null;
   totp: string | null;
   clipboard: { value: string; field: string; itemId: string; secondsLeft: number } | null;
@@ -108,6 +119,7 @@ export type Action =
   | { type: "select"; id: string; view: ItemView; session: number }
   | { type: "revealRequest"; itemId: string; field: string; session: number }
   | { type: "revealed"; itemId: string; field: string; value: string; session: number }
+  | { type: "hideRevealed" }
   | { type: "totp"; itemId: string; value: string | null; session: number }
   | { type: "copied"; itemId: string; value: string; field: string; session: number }
   | { type: "tick" }
@@ -208,8 +220,15 @@ export function reducer(state: UiState, action: Action): UiState {
       ) {
         return state;
       }
-      return { ...state, revealed: action.value, revealPending: null };
+      return {
+        ...state,
+        revealed: { itemId: action.itemId, field: action.field, value: action.value },
+        revealPending: null,
+      };
     }
+    case "hideRevealed":
+      // Sync user action; only ever removes data.
+      return { ...state, revealed: null, revealPending: null };
     case "totp":
       if (!sessionCurrent(state, action.session) || state.selectedId !== action.itemId) return state;
       return { ...state, totp: action.value };

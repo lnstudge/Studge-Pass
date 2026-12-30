@@ -330,7 +330,17 @@ export default function App() {
           item={state.itemView}
           revealed={state.revealed}
           totp={state.totp}
-          onReveal={(field) => void doReveal(state.itemView!.id, field)}
+          onReveal={(field) => {
+            const view = state.itemView!;
+            const r = state.revealed;
+            // Part L2: the eye button toggles — a revealed field can be
+            // hidden again; any other field starts a new reveal request.
+            if (r && r.itemId === view.id && r.field === field) {
+              dispatch({ type: "hideRevealed" });
+            } else {
+              void doReveal(view.id, field);
+            }
+          }}
           onCopy={(field) => void doCopy(state.itemView!.id, field)}
           onTotp={async () => {
             const id = state.itemView!.id;

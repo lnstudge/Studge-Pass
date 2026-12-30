@@ -76,6 +76,7 @@ describe("XSS: item fields render as text only", () => {
           edit: "Edit",
           delete: "Delete",
           reveal: "Reveal",
+          hide: "Hide",
           copy: "Copy",
           copySecret: "Copy password",
           oneTimeCode: "One-time code",

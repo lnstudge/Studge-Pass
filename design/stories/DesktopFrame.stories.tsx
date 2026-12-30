@@ -128,6 +128,7 @@ const detailLabels = {
   edit: "Edit",
   delete: "Delete",
   reveal: "Reveal",
+  hide: "Hide",
   copy: "Copy",
   copySecret: "Copy password",
   oneTimeCode: "One-time code",
