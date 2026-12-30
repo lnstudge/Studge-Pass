@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AppFrame, Banner, Button, SideMenu } from "@studge/design";
 import logoDarkUrl from "@studge/design/brand/monochrome/logo-dark.svg";
@@ -15,7 +15,7 @@ import {
   WandSparkles,
 } from "lucide-react";
 import * as api from "./lib/api";
-import { initialState, reducer, vaultRows } from "./lib/state";
+import { initialState, reducer, vaultRows, type Action } from "./lib/state";
 import { initI18n, resolveLanguage, setLanguage } from "./i18n";
 import { Onboarding } from "./screens/Onboarding";
 import { Unlock } from "./screens/Unlock";
@@ -31,12 +31,24 @@ import { Share } from "./screens/Share";
 import { Recovery, LockoutGuardBanner } from "./screens/Recovery";
 
 export default function App() {
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [state, baseDispatch] = useReducer(reducer, initialState);
+  // stateRef mirrors the reducer state SYNCHRONOUSLY on every dispatch, so
+  // async continuations (IPC answers) always see the latest session and
+  // selected item. The reducer is pure, so running it here and again inside
+  // React yields the same state; this closes the race where a lock dispatch
+  // and a late answer would otherwise interleave before React re-renders
+  // (Part L1: a late copy after a lock must not write to the clipboard).
+  const stateRef = useRef(state);
+  const dispatch = useCallback((action: Action) => {
+    stateRef.current = reducer(stateRef.current, action);
+    baseDispatch(action);
+  }, []);
   const [password, setPassword] = useState("");
   const { t, i18n } = useTranslation();
 
   // i18n + settings bootstrap (language from settings, theme on <html>).
   useEffect(() => {
+    const session = stateRef.current.session;
     api.getSettings()
       .then((s) => {
         dispatch({ type: "settings", settings: s });
@@ -45,8 +57,8 @@ export default function App() {
       })
       .catch(() => initI18n("en"));
     api.status()
-      .then((s) => dispatch({ type: "status", configured: s.configured, unlocked: s.unlocked }))
-      .catch(() => dispatch({ type: "status", configured: false, unlocked: false }));
+      .then((s) => dispatch({ type: "status", configured: s.configured, unlocked: s.unlocked, session }))
+      .catch(() => dispatch({ type: "status", configured: false, unlocked: false, session }));
     api.templates()
       .then((kinds) => dispatch({ type: "kinds", kinds }))
       .catch(() => {});
@@ -73,11 +85,12 @@ export default function App() {
   };
 
   const doUnlock = async () => {
+    const session = stateRef.current.session;
     try {
       await api.unlock(password);
       setPassword("");
       const items = await api.listItems();
-      dispatch({ type: "unlocked", items });
+      dispatch({ type: "unlocked", items, session });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }
@@ -90,37 +103,48 @@ export default function App() {
     } catch {
       /* already locked */
     }
-  }, []);
+  }, [dispatch]);
 
   const doCopy = async (id: string, field: string) => {
+    const session = stateRef.current.session;
     try {
       const value = await api.copyItem(id, field);
+      // Late-answer guard (Part L1): when the unlock session ended (lock or
+      // auto-lock timeout) or the selected item changed while the IPC
+      // roundtrip was in flight, the answer is stale — it must not be
+      // written to the clipboard and must not restart the countdown.
+      const cur = stateRef.current;
+      if (!cur.unlocked || cur.session !== session || cur.selectedId !== id) return;
       await navigator.clipboard.writeText(value);
-      dispatch({ type: "copied", value, field });
+      dispatch({ type: "copied", itemId: id, value, field, session });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }
   };
 
   const doReveal = async (id: string, field: string) => {
+    const session = stateRef.current.session;
+    dispatch({ type: "revealRequest", itemId: id, field, session });
     try {
       const value = await api.revealItem(id, field);
-      dispatch({ type: "revealed", value });
+      dispatch({ type: "revealed", itemId: id, field, value, session });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }
   };
 
   const openItem = async (id: string) => {
+    const session = stateRef.current.session;
     try {
       const view = await api.itemView(id);
-      dispatch({ type: "select", id, view });
+      dispatch({ type: "select", id, view, session });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }
   };
 
   const saveItem = async (input: api.ItemInput) => {
+    const session = stateRef.current.session;
     try {
       if (state.selectedId && state.screen === "editor" && state.itemView) {
         await api.updateItem(state.selectedId, input);
@@ -128,7 +152,7 @@ export default function App() {
         await api.addItem(input);
       }
       const items = await api.listItems();
-      dispatch({ type: "items", items });
+      dispatch({ type: "items", items, session });
       dispatch({ type: "navigate", screen: "vault" });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
@@ -138,10 +162,11 @@ export default function App() {
   const doDelete = async () => {
     if (!state.selectedId) return;
     if (!window.confirm(t("detail.deleteConfirm"))) return;
+    const session = stateRef.current.session;
     try {
       await api.deleteItem(state.selectedId);
       const items = await api.listItems();
-      dispatch({ type: "items", items });
+      dispatch({ type: "items", items, session });
       dispatch({ type: "navigate", screen: "vault" });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
@@ -219,7 +244,16 @@ export default function App() {
         <header className="sd-page-header">{logo}</header>
         {state.error && <Banner variant="critical" title={state.error} />}
         {state.screen === "onboarding" && (
-          <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />
+          <Onboarding
+            onDone={() =>
+              dispatch({
+                type: "status",
+                configured: true,
+                unlocked: false,
+                session: stateRef.current.session,
+              })
+            }
+          />
         )}
         {state.screen === "unlock" && (
           <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
@@ -299,9 +333,11 @@ export default function App() {
           onReveal={(field) => void doReveal(state.itemView!.id, field)}
           onCopy={(field) => void doCopy(state.itemView!.id, field)}
           onTotp={async () => {
+            const id = state.itemView!.id;
+            const session = stateRef.current.session;
             try {
-              const code = await api.totpCode(state.itemView!.id);
-              dispatch({ type: "totp", value: code });
+              const code = await api.totpCode(id);
+              dispatch({ type: "totp", itemId: id, value: code, session });
             } catch (e) {
               dispatch({ type: "error", message: String(e) });
             }
@@ -332,10 +368,11 @@ export default function App() {
         {state.screen === "import" && (
           <Import
             onImport={async (format, content) => {
+              const session = stateRef.current.session;
               const result = await api.importItems(format, content);
               dispatch({ type: "importResult", result });
               const items = await api.listItems();
-              dispatch({ type: "items", items });
+              dispatch({ type: "items", items, session });
               return result;
             }}
           />
