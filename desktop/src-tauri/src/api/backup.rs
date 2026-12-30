@@ -1,52 +1,67 @@
-//! S3 verified local backup — desktop backend (work order 2026-12-30, part B).
+//! S3 verified local backup — desktop backend (work orders 2026-12-30 and
+//! 2026-12-30b, part B).
 //!
 //! A one-time local file, made before the first sync and before any local
 //! vault is replaced (sync design §9, D-S5). It is NOT a cloud backup, NOT
 //! automatic, and has no screens yet: these are the backend functions the
 //! later screen and the sync code will call.
 //!
-//! Guarantees (B1–B5):
+//! Guarantees (B1–B9 of the 2026-12-30b work order):
 //! - B1: the backup is a consistent SQLite snapshot taken with SQLite's own
 //!   online backup API — never a copy of an open file — written to a temp
 //!   file in the same folder, flushed, then renamed. An older backup is
 //!   never overwritten. The file carries the vault's own restricted
 //!   permissions from its first byte and contains only what the vault
-//!   database already stores encrypted.
+//!   database already stores encrypted. The RESTORE overwrites the live
+//!   database's CONTENT through the same backup API while SQLite's own
+//!   EXCLUSIVE lock is held (no file is renamed): every writer — this
+//!   process or another one such as the CLI — is kept out for the whole
+//!   critical window, so a save is either refused with a clear error
+//!   ([`ApiError::VaultBusy`]) or lands in the kept copy or the active
+//!   vault. A file lock follows the inode, so a rename swap could never
+//!   hold a lock over the name `studge.db` (and Windows refuses to rename
+//!   an open file at all) — that is why the restore writes content instead.
 //! - B2: a backup counts only after the finished file is reopened READ-ONLY
 //!   and passes SQLite's integrity check, the schema-version check, opening
-//!   with the unlocked vault's keys, signed-history verification (ops, vault
-//!   keys, items and the signed local head), and an item-count and
-//!   history-heads comparison with the live vault. Any failure is a clear
-//!   error and the file is removed — never a reported success.
+//!   with the unlocked vault's keys, signed-history verification, and an
+//!   item-count and history-heads comparison with the live vault. The
+//!   restore's kept copy of the present vault is made the same way
+//!   (snapshot + flush + verify) BEFORE the present vault is touched; if
+//!   the present vault is too damaged for that, a byte-for-byte copy is
+//!   flushed and compared with the source and the result says so
+//!   ([`KeptCopyMethod::ByteCopy`]). Any failure is a clear error — never a
+//!   reported success.
 //! - B3: restore verifies first with the same checks on a working COPY (the
 //!   original backup file is never modified), keeps the present vault as a
-//!   second file until the restored one has been opened successfully through
-//!   the normal unlock path, and refuses a different account or vault and an
+//!   second file until the restored content has been verified through the
+//!   locked live connection, and refuses a different account or vault and an
 //!   unsupported schema. A failure at any point leaves the present vault
-//!   usable.
+//!   usable; a failed overwrite leaves the live database unchanged (SQLite
+//!   rolls the destination transaction back), and a failure AFTER the
+//!   overwrite rolls the live database back from the kept copy — rollback
+//!   errors are never ignored: they return [`ApiError::RollbackFailed`]
+//!   naming the kept file. `unlock` never creates a new empty database when
+//!   the config already names an account ([`ApiError::VaultFileMissing`]).
 //! - B4: a restore keeps the newest known SERVER head (the sync-state
 //!   `pinned_head`) separate from the local head, so a server showing an
-//!   older history after the restore is still detected as a rollback. A
-//!   restore never makes the client forget what it has seen from the server.
+//!   older history after the restore is still detected as a rollback
+//!   (core engine, B5). A restore never makes the client forget what it has
+//!   seen from the server.
 //! - B5: [`require_verified_backup`] is the one guard the later sync code
 //!   must call before the first sync and before any local-vault replacement.
+//!   It requires the recorded backup to contain EVERY op now in the live
+//!   vault, otherwise [`ApiError::NewBackupNeeded`].
+//! - B6: [`RestoreInfo::server_head`] says clearly whether the pinned head
+//!   was kept, none existed, or was lost because it was unreadable.
+//! - B9: a full disk (simulated in tests with `PRAGMA max_page_count` on the
+//!   writing connection) fails the backup or the restore overwrite with
+//!   [`ApiError::StorageFull`] and leaves the present vault usable.
 //!
 //! Secrets policy: nothing here logs, prints or returns secret material;
 //! the backup file itself holds only ciphertext (the same tables as the
 //! vault DB, D-0306).
 
 use super::*;
-
-/// Which operation the B5 guard is asked to approve. Both need the same
-/// proof today; the variant names the caller's intent for the later sync
-/// code (S4+), which must call this before acting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardedOperation {
-    /// The first sync of this vault.
-    FirstSync,
-    /// Any replacement of the local vault file.
-    ReplaceLocalVault,
-}
 
 /// Secret-free description of a verified backup (safe for the later UI).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,15 +72,47 @@ pub struct BackupInfo {
     pub op_count: usize,
 }
 
+/// B6: what happened to the newest known server head (the pin) across a
+/// restore. An unreadable pin in the present vault must never be silently
+/// treated as "none" — the rollback protection is lost and the result says
+/// so.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ServerHeadStatus {
+    /// A verified pin is in the restored vault (the present vault's, the
+    /// backup's, or the newer of both).
+    Kept,
+    /// Neither the present vault nor the backup had a pinned head.
+    NoneExisted,
+    /// The present vault HAD a pinned head but it could not be read or
+    /// verified. Takes precedence over [`ServerHeadStatus::Kept`]: the user
+    /// must know their present pin was unreadable (the kept backup pin may
+    /// be older).
+    LostUnreadable,
+}
+
+/// B2: how the kept copy of the present vault was made.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeptCopyMethod {
+    /// SQLite snapshot + flush + full verification (integrity, schema,
+    /// with-session checks).
+    SnapshotVerified,
+    /// The present vault was too damaged for a verified snapshot: a
+    /// byte-for-byte copy was flushed and compared with the source instead.
+    /// Its content is NOT verified — the result says so.
+    ByteCopy,
+}
+
 /// Secret-free result of a restore.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestoreInfo {
     pub restored_from: String,
     /// The present vault was kept as this second file (never auto-deleted).
     pub kept_present_vault_as: String,
+    /// How the kept copy was made (B2).
+    pub kept_copy_method: KeptCopyMethod,
     pub item_count: usize,
-    /// Whether a newest-known server head was preserved across the restore.
-    pub server_head_kept: bool,
+    /// What happened to the newest known server head (B6).
+    pub server_head: ServerHeadStatus,
 }
 
 /// The verification record written into the store's meta table after a
@@ -136,6 +183,61 @@ fn fail_point(fail_at_step: Option<usize>, step: usize) -> Result<(), ApiError> 
 #[cfg(not(test))]
 fn fail_point(_fail_at_step: Option<usize>, _step: usize) -> Result<(), ApiError> {
     Ok(())
+}
+
+/// B9 test support: which write of a restore simulates a full disk.
+/// `None` in every production caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimFull {
+    None,
+    /// The overwrite of the live database hits SQLITE_FULL (limit applied
+    /// before the overwrite).
+    Overwrite,
+    /// The rollback after a post-overwrite failure hits SQLITE_FULL (limit
+    /// applied after the overwrite succeeded).
+    Rollback,
+}
+
+/// B9 test support: simulates a full disk on a SQLite connection with
+/// `PRAGMA max_page_count` (per-connection, so it must be set on the
+/// connection that does the writing — verified by core test
+/// `a_failed_backup_into_leaves_the_destination_unchanged`). The limit is
+/// set to the current page count (at least 1), so the next growth fails
+/// with SQLITE_FULL. No-op in release builds.
+#[cfg(test)]
+fn apply_simulated_full(connection: &rusqlite::Connection, on: bool) {
+    if on {
+        let pages: i64 = connection
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .expect("page count");
+        let limit = pages.max(1);
+        connection
+            .execute_batch(&format!("PRAGMA max_page_count = {limit}"))
+            .expect("max_page_count");
+    }
+}
+
+#[cfg(not(test))]
+fn apply_simulated_full(_connection: &rusqlite::Connection, _on: bool) {}
+
+/// B9 test support: lifts a simulated full-disk limit again.
+#[cfg(test)]
+fn clear_simulated_full(connection: &rusqlite::Connection) {
+    let _ = connection.execute_batch("PRAGMA max_page_count = 4294967294");
+}
+
+#[cfg(not(test))]
+fn clear_simulated_full(_connection: &rusqlite::Connection) {}
+
+/// Flushes a file to disk (sync_all) — a backup or kept copy is not
+/// durable until this succeeds.
+fn flush_file(path: &Path) -> Result<(), ApiError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| ApiError::Internal)?;
+    file.sync_all().map_err(|_| ApiError::Internal)
 }
 
 /// The outcome of verifying one store with the unlocked session's keys.
@@ -285,13 +387,14 @@ fn record_for(file_name: &str, verified: &VerifiedVault) -> Result<VerificationR
 /// later screen): the existing `recovery_kit_confirmed` flag must be set,
 /// otherwise the backup is refused with [`ApiError::RecoveryKitNotConfirmed`].
 pub fn create_verified_backup(state: &AppState) -> Result<BackupInfo, ApiError> {
-    create_verified_backup_inner(state, &mut || {}, &mut || {})
+    create_verified_backup_inner(state, &mut || {}, &mut || {}, false)
 }
 
 fn create_verified_backup_inner(
     state: &AppState,
     on_step: &mut dyn FnMut(),
     after_snapshot: &mut dyn FnMut(),
+    simulate_full_snapshot: bool,
 ) -> Result<BackupInfo, ApiError> {
     let cfg = read_config(&state.home)?;
     if cfg.get("recovery_kit_confirmed").and_then(|v| v.as_bool()) != Some(true) {
@@ -299,7 +402,10 @@ fn create_verified_backup_inner(
     }
     let (session, account_key) = session_and_key(state)?;
     let db_path = state.home.join("studge.db");
-    let mut live = SqliteStore::open(&db_path).map_err(|_| ApiError::Internal)?;
+    if !db_path.is_file() {
+        return Err(ApiError::VaultFileMissing);
+    }
+    let mut live = SqliteStore::open(&db_path).map_err(ApiError::from)?;
 
     // B1: consistent snapshot via SQLite's own backup API into a temp file
     // in the same folder, pre-created with the vault's own permissions so
@@ -320,18 +426,19 @@ fn create_verified_backup_inner(
             file.set_permissions(permissions)
                 .map_err(|_| ApiError::Internal)?;
         }
-        live.snapshot_to(&temp_path, on_step)
-            .map_err(|_| ApiError::Internal)?;
+        // The destination connection is opened here (not inside core) so
+        // tests can simulate a full disk on it (B9).
+        let mut destination =
+            rusqlite::Connection::open(&temp_path).map_err(|_| ApiError::Internal)?;
+        apply_simulated_full(&destination, simulate_full_snapshot);
+        let result = live
+            .backup_into(&mut destination, on_step)
+            .map_err(ApiError::from);
+        drop(destination);
+        result?;
         // Flush, then rename into place. The final name is unique and must
         // not exist: an older backup is never overwritten.
-        {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&temp_path)
-                .map_err(|_| ApiError::Internal)?;
-            file.sync_all().map_err(|_| ApiError::Internal)?;
-        }
+        flush_file(&temp_path)?;
         if final_path.exists() {
             return Err(ApiError::Internal);
         }
@@ -371,7 +478,7 @@ fn create_verified_backup_inner(
         &verified_backup_meta_key(&session.vault_id),
         &serde_json::to_vec(&record).map_err(|_| ApiError::Internal)?,
     )
-    .map_err(|_| ApiError::Internal)?;
+    .map_err(ApiError::from)?;
     Ok(BackupInfo {
         file_name: record.file_name,
         created_at: record.created_at,
@@ -380,26 +487,51 @@ fn create_verified_backup_inner(
     })
 }
 
-/// B4: reads the newest known server head (the sync-state `pinned_head`)
+/// B6: the outcome of reading one store's pinned head. `Unreadable` means a
+/// sync state with a pinned head EXISTS but could not be read or verified —
+/// distinct from `Absent`, so a restore can report the loss instead of
+/// silently treating it as "none".
+enum PinRead {
+    Present(VaultHead),
+    Absent,
+    Unreadable,
+}
+
+/// B4/B6: reads the newest known server head (the sync-state `pinned_head`)
 /// from a store, verifying its signature with that store's own account
-/// bundle. Unreadable or unverifiable data yields `None`: a restore must
-/// remain possible exactly when the present vault is damaged, and
-/// unverifiable data is never kept.
-fn read_pinned_head(
-    store: &SqliteStore,
-    session: &Session,
-    account_key: &AccountKey,
-) -> Option<VaultHead> {
-    let aid: [u8; 16] = hex_decode(&session.account_id_hex).ok()?.try_into().ok()?;
-    let bundle = store.get_bundle(&aid).ok()??;
-    let devices = studge_core::account::device_registry_from_bundle(account_key, &bundle).ok()?;
-    let record = store.get_sync_state(&session.vault_id).ok()??;
-    let head = record.pinned_head?;
-    head.verify(&devices).ok()?;
-    if head.vault_id() != &session.vault_id {
-        return None;
+/// bundle. Unreadable or unverifiable data is `Unreadable`, never silently
+/// `Absent`: a restore must remain possible exactly when the present vault
+/// is damaged, but the result must say the protection was lost.
+fn read_pinned_head(store: &SqliteStore, session: &Session, account_key: &AccountKey) -> PinRead {
+    let aid: [u8; 16] = match hex_decode(&session.account_id_hex)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+    {
+        Some(aid) => aid,
+        None => return PinRead::Unreadable,
+    };
+    let bundle = match store.get_bundle(&aid) {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return PinRead::Absent,
+        Err(_) => return PinRead::Unreadable,
+    };
+    let devices = match studge_core::account::device_registry_from_bundle(account_key, &bundle) {
+        Ok(devices) => devices,
+        Err(_) => return PinRead::Unreadable,
+    };
+    let record = match store.get_sync_state(&session.vault_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return PinRead::Absent,
+        Err(_) => return PinRead::Unreadable,
+    };
+    let head = match record.pinned_head {
+        Some(head) => head,
+        None => return PinRead::Absent,
+    };
+    if head.verify(&devices).is_err() || head.vault_id() != &session.vault_id {
+        return PinRead::Unreadable;
     }
-    Some(head)
+    PinRead::Present(head)
 }
 
 /// B4 merge rule: of two verified server heads, the strictly newer one (by
@@ -427,39 +559,72 @@ fn newer_pin(a: &VaultHead, b: &VaultHead) -> Result<VaultHead, ApiError> {
     }
 }
 
-/// B3+B4: restore a verified backup over the present vault.
+/// B4 merge rule over the tri-state reads: of two verified server heads the
+/// strictly newer one wins; an unreadable side is treated as absent for the
+/// MERGE (it is still reported through [`server_head_status`]).
+fn merge_pins(present: &PinRead, backup: &PinRead) -> Result<Option<VaultHead>, ApiError> {
+    match (present, backup) {
+        (PinRead::Present(p), PinRead::Present(b)) => newer_pin(p, b).map(Some),
+        (PinRead::Present(p), _) => Ok(Some(p.clone())),
+        (_, PinRead::Present(b)) => Ok(Some(b.clone())),
+        _ => Ok(None),
+    }
+}
+
+/// B6: what the restore result reports about the pinned head. An unreadable
+/// pin in the PRESENT vault takes precedence — the user must know their
+/// present pin was lost, even if a (possibly older) backup pin was kept.
+fn server_head_status(present: &PinRead, merged: &Option<VaultHead>) -> ServerHeadStatus {
+    if matches!(present, PinRead::Unreadable) {
+        ServerHeadStatus::LostUnreadable
+    } else if merged.is_some() {
+        ServerHeadStatus::Kept
+    } else {
+        ServerHeadStatus::NoneExisted
+    }
+}
+
+/// B3+B4+B6: restore a verified backup over the present vault.
 ///
 /// The backup is verified first with the B2 checks on a working copy (an
 /// older schema migrates there; a newer one is refused). The present vault
-/// is kept as a second file (`studge.db.pre-restore-…`, never auto-deleted)
-/// until the restored one has been opened successfully through the normal
-/// unlock path. A failure at any point leaves the present vault usable.
+/// is kept as a second file (`studge.db.pre-restore-…`, never auto-deleted),
+/// made with the same snapshot + flush + verify as a backup (byte-copy
+/// fallback stated in the result). The restore then overwrites the live
+/// database's CONTENT through SQLite's backup API while holding SQLite's
+/// own EXCLUSIVE lock on it — no file is renamed — so every writer is kept
+/// out for the whole critical window (B1). A failure at any point leaves
+/// the present vault usable; a failure after the overwrite rolls the live
+/// database back from the kept copy, and a failed rollback returns
+/// [`ApiError::RollbackFailed`] naming the kept file (B3).
 pub fn restore_verified_backup(state: &AppState, file_name: &str) -> Result<RestoreInfo, ApiError> {
-    restore_inner(state, file_name, None)
+    restore_inner(state, file_name, None, &mut || {}, SimFull::None)
 }
 
 fn restore_inner(
     state: &AppState,
     file_name: &str,
     fail_at_step: Option<usize>,
+    on_critical_point: &mut dyn FnMut(),
+    simulate_full: SimFull,
 ) -> Result<RestoreInfo, ApiError> {
     let (session, account_key) = session_and_key(state)?;
     let db_path = state.home.join("studge.db");
     if !db_path.is_file() {
-        return Err(ApiError::Internal);
+        return Err(ApiError::VaultFileMissing);
     }
     let backup = backup_path(&state.home, file_name)?;
     fail_point(fail_at_step, 1)?;
 
-    // Phase 1 — everything before the swap. Any error removes the working
-    // copy and leaves the present vault untouched. The work happens on a
-    // COPY: the original backup file is never opened for writing and never
-    // modified — it stays the user's untouched recovery evidence.
+    // ── Phase 1 — verify the backup on a working COPY. ──────────────────
+    // Any error removes the working copy and leaves the present vault
+    // untouched. The original backup file is never opened for writing and
+    // never modified — it stays the user's untouched recovery evidence.
     let work_path = state.home.join(unique_name(".studge-restore-", ".tmp")?);
-    let phase1 = (|| -> Result<(VerifiedVault, Option<VaultHead>), ApiError> {
+    let phase1 = (|| -> Result<(VerifiedVault, PinRead), ApiError> {
         std::fs::copy(&backup, &work_path).map_err(|_| ApiError::Internal)?;
         fail_point(fail_at_step, 2)?;
-        let mut working = match SqliteStore::open(&work_path) {
+        let working = match SqliteStore::open(&work_path) {
             Ok(store) => store,
             Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
                 return Err(ApiError::BackupSchemaUnsupported)
@@ -473,44 +638,13 @@ fn restore_inner(
         fail_point(fail_at_step, 4)?;
         let verified = verify_store_with_session(&working, &session, &account_key)?;
         fail_point(fail_at_step, 5)?;
-
-        // B4: keep the newest known server head across the restore,
-        // separate from the local head (which stays the backup's own).
         let backup_pin = read_pinned_head(&working, &session, &account_key);
-        let present_pin = SqliteStore::open_read_only(&db_path)
-            .ok()
-            .and_then(|present| read_pinned_head(&present, &session, &account_key));
-        let merged_pin = match (present_pin, backup_pin) {
-            (Some(present), Some(backup)) => Some(newer_pin(&present, &backup)?),
-            (Some(present), None) => Some(present),
-            (None, Some(backup)) => Some(backup),
-            (None, None) => None,
-        };
-        if let Some(pin) = merged_pin.clone() {
-            let mut record = working
-                .get_sync_state(&session.vault_id)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            record.pinned_head = Some(pin);
-            working
-                .put_sync_state(&session.vault_id, &record)
-                .map_err(|_| ApiError::Internal)?;
-        }
-        fail_point(fail_at_step, 6)?;
         drop(working);
-        // Flush the working copy before it takes the vault's place.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&work_path)
-            .map_err(|_| ApiError::Internal)?;
-        file.sync_all().map_err(|_| ApiError::Internal)?;
-        drop(file);
-        fail_point(fail_at_step, 7)?;
-        Ok((verified, merged_pin))
+        flush_file(&work_path)?;
+        fail_point(fail_at_step, 6)?;
+        Ok((verified, backup_pin))
     })();
-    let (verified, merged_pin) = match phase1 {
+    let (verified, backup_pin) = match phase1 {
         Ok(done) => done,
         Err(error) => {
             let _ = std::fs::remove_file(&work_path);
@@ -518,136 +652,276 @@ fn restore_inner(
         }
     };
 
-    // Phase 2 — keep the present vault as a second file, then swap.
-    let keep_name = unique_name("studge.db.pre-restore-", "")?;
-    let keep_path = state.home.join(&keep_name);
-    if let Err(error) = std::fs::copy(&db_path, &keep_path).map_err(|_| ApiError::Internal) {
-        let _ = std::fs::remove_file(&work_path);
-        return Err(error);
-    }
-    if let Err(error) = fail_point(fail_at_step, 8) {
-        let _ = std::fs::remove_file(&work_path);
-        return Err(error);
-    }
-
-    // Everything from here on is transactional: any failure rolls the
-    // present vault back to its expected path before the error is returned.
-    let rollback = |keep_path: &Path| {
-        // Move the swapped-in file aside (never delete user data) and put
-        // the kept present vault back. Best effort: the keep-copy still
-        // exists under its own name even if a rename fails.
-        if let Ok(name) = unique_name(".studge-failed-restore-", ".tmp") {
-            let _ = std::fs::rename(&db_path, state.home.join(name));
-        }
-        let _ = std::fs::rename(keep_path, &db_path);
-        // Resync the in-memory session with the file now on disk, so the
-        // session never shows a vault that is no longer the active one.
-        if let Ok((_, ctx)) = open_vault(state) {
-            let _ = refresh_items(state, &ctx);
+    // ── Phase 2 — the critical window, under SQLite's own lock. ─────────
+    // If the present vault cannot be opened at all, refuse BEFORE touching
+    // it — but keep a byte-for-byte copy first (B2 fallback, named in the
+    // error).
+    let mut live = match SqliteStore::open(&db_path) {
+        Ok(store) => store,
+        Err(_) => {
+            let keep_name = unique_name("studge.db.pre-restore-", "")?;
+            let keep_path = state.home.join(&keep_name);
+            let _ = std::fs::remove_file(&work_path);
+            return match byte_copy_kept(&db_path, &keep_path) {
+                Ok(()) => Err(ApiError::PresentVaultUnreadable(keep_name)),
+                Err(error) => Err(error),
+            };
         }
     };
-
-    // Swap: rename the verified working copy over studge.db. Platforms
-    // whose rename replaces an existing target do this in one step; the
-    // fallback moves the present vault aside first and puts it back on any
-    // failure (the keep-copy above exists either way).
-    if std::fs::rename(&work_path, &db_path).is_err() {
-        let aside_path = state.home.join(unique_name(".studge-aside-", ".tmp")?);
-        if std::fs::rename(&db_path, &aside_path).is_err() {
-            let _ = std::fs::remove_file(&work_path);
-            return Err(ApiError::Internal);
-        }
-        if std::fs::rename(&work_path, &db_path).is_err() {
-            let _ = std::fs::rename(&aside_path, &db_path);
-            let _ = std::fs::remove_file(&work_path);
-            return Err(ApiError::Internal);
-        }
-        // The aside file is an exact duplicate of the keep-copy, which is
-        // kept; remove the duplicate.
-        let _ = std::fs::remove_file(&aside_path);
-    }
-    if let Err(error) = fail_point(fail_at_step, 9) {
-        rollback(&keep_path);
-        return Err(error);
+    // B1: lock out EVERY writer — this process and other processes such as
+    // the CLI — for the whole critical window. A lock that stays busy means
+    // a writer is mid-transaction: fail clearly before anything is touched.
+    if let Err(error) = live.lock_exclusive() {
+        let _ = std::fs::remove_file(&work_path);
+        return Err(ApiError::from(error));
     }
 
-    // The restored vault must open successfully through the normal unlock
-    // path before success is reported (B3), and must match what was
-    // verified before the swap.
-    let post = (|| -> Result<(), ApiError> {
-        let (_, ctx) = open_vault(state)?;
-        if !ctx.rejected_ops.is_empty() {
-            return Err(ApiError::BackupVerificationFailed);
-        }
-        refresh_items(state, &ctx)?;
-        let materialised =
-            materialise(&ctx.dag, &ctx.ring).map_err(|_| ApiError::BackupVerificationFailed)?;
-        let mut heads = ctx.dag.heads();
-        heads.sort();
-        if materialised.items().count() != verified.item_count
-            || ctx.dag.len() != verified.op_count
-            || heads != verified.heads
+    let locked = (|| -> Result<RestoreInfo, ApiError> {
+        fail_point(fail_at_step, 7)?;
+        let present_pin = read_pinned_head(&live, &session, &account_key);
+
+        // B2: the kept copy of the present vault, made and verified BEFORE
+        // the present vault is touched.
+        let keep_name = unique_name("studge.db.pre-restore-", "")?;
+        let keep_path = state.home.join(&keep_name);
+        let kept_method = make_kept_copy(&live, &db_path, &keep_path, &session, &account_key)?;
+        fail_point(fail_at_step, 8)?;
+
+        // B4/B6: merge the newest known server head into the working copy
+        // (separate from the local head, which stays the backup's own).
+        let merged_pin = merge_pins(&present_pin, &backup_pin)?;
+        let server_head = server_head_status(&present_pin, &merged_pin);
         {
-            return Err(ApiError::BackupVerificationFailed);
+            let mut working = SqliteStore::open(&work_path).map_err(ApiError::from)?;
+            if let Some(pin) = &merged_pin {
+                let mut record = working
+                    .get_sync_state(&session.vault_id)
+                    .map_err(ApiError::from)?
+                    .unwrap_or_default();
+                record.pinned_head = Some(pin.clone());
+                working
+                    .put_sync_state(&session.vault_id, &record)
+                    .map_err(ApiError::from)?;
+            }
+            drop(working);
+            flush_file(&work_path)?;
         }
-        Ok(())
-    })();
-    if let Err(error) = post {
-        rollback(&keep_path);
-        return Err(error);
-    }
-    if let Err(error) = fail_point(fail_at_step, 10) {
-        rollback(&keep_path);
-        return Err(error);
-    }
+        let working = SqliteStore::open(&work_path).map_err(ApiError::from)?;
+        fail_point(fail_at_step, 9)?;
 
-    // Record the verification so the B5 guard passes after a restore: the
-    // file just restored from was verified above, and the record binds the
-    // guard's later standalone re-verification to it.
-    let record_result = (|| -> Result<(), ApiError> {
-        let mut store = SqliteStore::open(&db_path).map_err(|_| ApiError::Internal)?;
-        let record = record_for(file_name, &verified)?;
-        store
-            .put_meta(
+        // The exact point the founder reproduced the save-loss bug: between
+        // the kept copy and the overwrite. A save here is REFUSED with a
+        // clear error (the lock holds) — never silently lost (B1).
+        on_critical_point();
+
+        // B1: overwrite the live database's CONTENT with SQLite's backup
+        // API while the exclusive lock is held. No file is renamed, so the
+        // lock keeps covering the name studge.db for every writer. A failed
+        // overwrite leaves the destination UNCHANGED (SQLite rolls its
+        // transaction back) — no rollback is needed on this path.
+        if simulate_full == SimFull::Overwrite {
+            apply_simulated_full(live.connection(), true);
+        }
+        let overwrite = working.backup_into(live.connection_mut(), &mut || {});
+        drop(working);
+        if let Err(error) = overwrite {
+            clear_simulated_full(live.connection());
+            return Err(ApiError::from(error));
+        }
+        if simulate_full == SimFull::Rollback {
+            apply_simulated_full(live.connection(), true);
+        }
+
+        // Everything after the overwrite rolls back on failure (B3).
+        let post = (|| -> Result<(), ApiError> {
+            fail_point(fail_at_step, 10)?;
+            // Post-verify through the SAME locked connection: a second
+            // connection cannot open the file while the lock is held — by
+            // design, that is what keeps writers out. The content verified
+            // here is the live file's content.
+            let after = verify_store_with_session(&live, &session, &account_key)?;
+            if after != verified {
+                return Err(ApiError::BackupVerificationFailed);
+            }
+            fail_point(fail_at_step, 11)?;
+            // Record the verification so the B5 guard passes after a
+            // restore: the file just restored from was verified above.
+            let record = record_for(file_name, &verified)?;
+            live.put_meta(
                 &verified_backup_meta_key(&session.vault_id),
                 &serde_json::to_vec(&record).map_err(|_| ApiError::Internal)?,
             )
+            .map_err(ApiError::from)?;
+            fail_point(fail_at_step, 12)?;
+            Ok(())
+        })();
+        if let Err(error) = post {
+            // B3: put the kept present vault back into the live database,
+            // still under the lock. A failed rollback is NEVER ignored: the
+            // error names the kept file so the user can recover manually.
+            let rollback = rollback_from_kept(&mut live, &keep_path);
+            clear_simulated_full(live.connection());
+            return match rollback {
+                Ok(()) => Err(error),
+                Err(()) => Err(ApiError::RollbackFailed(keep_name)),
+            };
+        }
+        clear_simulated_full(live.connection());
+
+        // Refresh the in-memory session from the locked connection (no
+        // second connection can open the file while the lock is held).
+        refresh_session_from_store(state, &live, &session, &account_key)?;
+
+        Ok(RestoreInfo {
+            restored_from: file_name.to_string(),
+            kept_present_vault_as: keep_name,
+            kept_copy_method: kept_method,
+            item_count: verified.item_count,
+            server_head,
+        })
+    })();
+
+    // Always release the lock and remove the working copy, on every path.
+    let unlock_result = live.unlock_exclusive();
+    drop(live);
+    let _ = std::fs::remove_file(&work_path);
+    let info = locked?;
+    unlock_result.map_err(ApiError::from)?;
+    Ok(info)
+}
+
+/// B2: makes the kept copy of the present vault — the same snapshot +
+/// flush + verify as a backup — BEFORE the present vault is touched. If the
+/// present vault is too damaged for a verified snapshot, falls back to a
+/// byte-for-byte copy (flushed and compared with the source) and says so in
+/// the result.
+fn make_kept_copy(
+    live: &SqliteStore,
+    db_path: &Path,
+    keep_path: &Path,
+    session: &Session,
+    account_key: &AccountKey,
+) -> Result<KeptCopyMethod, ApiError> {
+    // Pre-create with the vault's own permissions (restricted from the
+    // first byte).
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(keep_path)
             .map_err(|_| ApiError::Internal)?;
+        let permissions = std::fs::metadata(db_path)
+            .map_err(|_| ApiError::Internal)?
+            .permissions();
+        file.set_permissions(permissions)
+            .map_err(|_| ApiError::Internal)?;
+    }
+    let snapshot = (|| -> Result<(), ApiError> {
+        let mut destination =
+            rusqlite::Connection::open(keep_path).map_err(|_| ApiError::Internal)?;
+        let result = live
+            .backup_into(&mut destination, &mut || {})
+            .map_err(ApiError::from);
+        drop(destination);
+        result?;
+        flush_file(keep_path)?;
+        // Verify the kept copy before the present vault is touched.
+        let kept = SqliteStore::open_read_only(keep_path)
+            .map_err(|_| ApiError::BackupVerificationFailed)?;
+        kept.integrity_check()
+            .map_err(|_| ApiError::BackupVerificationFailed)?;
+        verify_store_with_session(&kept, session, account_key)?;
         Ok(())
     })();
-    if let Err(error) = record_result {
-        rollback(&keep_path);
-        return Err(error);
+    match snapshot {
+        Ok(()) => Ok(KeptCopyMethod::SnapshotVerified),
+        Err(_) => {
+            let _ = std::fs::remove_file(keep_path);
+            byte_copy_kept(db_path, keep_path)?;
+            Ok(KeptCopyMethod::ByteCopy)
+        }
     }
-    if let Err(error) = fail_point(fail_at_step, 11) {
-        rollback(&keep_path);
-        return Err(error);
-    }
+}
 
-    Ok(RestoreInfo {
-        restored_from: file_name.to_string(),
-        kept_present_vault_as: keep_name,
-        item_count: verified.item_count,
-        server_head_kept: merged_pin.is_some(),
-    })
+/// B2 fallback: a byte-for-byte copy of the present vault, flushed and
+/// compared with the source. Used when the present vault is too damaged for
+/// a verified snapshot; the result states the method.
+fn byte_copy_kept(db_path: &Path, keep_path: &Path) -> Result<(), ApiError> {
+    std::fs::copy(db_path, keep_path).map_err(|_| ApiError::Internal)?;
+    flush_file(keep_path)?;
+    let source = std::fs::read(db_path).map_err(|_| ApiError::Internal)?;
+    let copy = std::fs::read(keep_path).map_err(|_| ApiError::Internal)?;
+    if source != copy {
+        return Err(ApiError::Internal);
+    }
+    Ok(())
+}
+
+/// B3: puts the kept present vault back into the live database (still under
+/// the lock). The kept file is opened READ-ONLY — it is the user's recovery
+/// evidence and is never modified. `Err(())` means the rollback could not
+/// be done; the caller turns that into [`ApiError::RollbackFailed`] naming
+/// the kept file.
+fn rollback_from_kept(live: &mut SqliteStore, keep_path: &Path) -> Result<(), ()> {
+    let kept = SqliteStore::open_read_only(keep_path).map_err(|_| ())?;
+    kept.backup_into(live.connection_mut(), &mut || {})
+        .map_err(|_| ())
+}
+
+/// Refreshes the in-memory session from an already-open store connection —
+/// the restore's locked live connection, which no second connection can
+/// open while the lock is held.
+fn refresh_session_from_store(
+    state: &AppState,
+    store: &SqliteStore,
+    session: &Session,
+    account_key: &AccountKey,
+) -> Result<(), ApiError> {
+    let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let bundle = store
+        .get_bundle(&aid)
+        .map_err(ApiError::from)?
+        .ok_or(ApiError::NoAccount)?;
+    let devices = studge_core::account::device_registry_from_bundle(account_key, &bundle)
+        .map_err(ApiError::from)?;
+    let (dag, rejected, _) = load_dag(store, session.vault_id, &devices)?;
+    let ring = studge_core::oplog::load_vault_keyring_readonly(
+        store,
+        account_key,
+        &session.vault_id,
+        &dag,
+    )
+    .map_err(ApiError::from)?;
+    let materialised = materialise(&dag, &ring).map_err(ApiError::from)?;
+    let items: Vec<Item> = materialised.items().cloned().collect();
+    let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    if let Some(live_session) = guard.as_mut() {
+        live_session.items = items;
+        live_session.rejected_ops = rejected.len();
+    }
+    Ok(())
 }
 
 /// B5: the one guard the later sync code must call before the first sync
 /// and before any replacement of the local vault. Refuses unless a verified
-/// backup from THIS vault exists and still verifies standalone against its
-/// verification record — which also detects a cut-off or changed backup
-/// file. Nothing calls sync yet, so this function is only tested here.
-pub fn require_verified_backup(
-    state: &AppState,
-    operation: GuardedOperation,
-) -> Result<(), ApiError> {
-    let _ = operation;
+/// backup from THIS vault exists, still verifies standalone against its
+/// verification record (which also detects a cut-off or changed backup
+/// file), AND contains every op now in the live vault — otherwise
+/// [`ApiError::NewBackupNeeded`]: a backup from before the latest edits
+/// would let the first sync run although newer items are in no backup
+/// (B4). Nothing calls sync yet, so this function is only tested here.
+pub fn require_verified_backup(state: &AppState) -> Result<(), ApiError> {
     let (session, account_key) = session_and_key(state)?;
     let db_path = state.home.join("studge.db");
-    let live = SqliteStore::open(&db_path).map_err(|_| ApiError::Internal)?;
+    if !db_path.is_file() {
+        return Err(ApiError::VaultFileMissing);
+    }
+    let live = SqliteStore::open(&db_path).map_err(ApiError::from)?;
     let raw = live
         .get_meta(&verified_backup_meta_key(&session.vault_id))
-        .map_err(|_| ApiError::Internal)?
+        .map_err(ApiError::from)?
         .ok_or(ApiError::NoVerifiedBackup)?;
     let record: VerificationRecord =
         serde_json::from_slice(&raw).map_err(|_| ApiError::BackupVerificationFailed)?;
@@ -682,6 +956,23 @@ pub fn require_verified_backup(
         {
             return Err(ApiError::BackupVerificationFailed);
         }
+        // B4: the recorded backup must contain EVERY op that is in the live
+        // vault now — otherwise a new backup is needed before the guarded
+        // operation.
+        let op_hashes =
+            |store: &SqliteStore| -> Result<std::collections::BTreeSet<OpHash>, ApiError> {
+                store
+                    .list_ops(&session.vault_id)
+                    .map_err(ApiError::from)?
+                    .iter()
+                    .map(|op| op.hash().map_err(ApiError::from))
+                    .collect()
+            };
+        let live_ops = op_hashes(&live)?;
+        let backup_ops = op_hashes(&working)?;
+        if !live_ops.is_subset(&backup_ops) {
+            return Err(ApiError::NewBackupNeeded);
+        }
         Ok(())
     })();
     let _ = std::fs::remove_file(&work_path);
@@ -693,6 +984,11 @@ mod tests {
     use super::*;
     use crate::api::TEST_ENV_LOCK as ENV_LOCK;
     use crate::api::{add_item, init, list, lock, recovery_kit_confirm, unlock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Shared save results of the writer thread in the B1 restore tests.
+    type SaveResults = Arc<Mutex<Vec<(String, Result<(), ApiError>)>>>;
 
     /// Run-time-built test password (CodeQL: no credential literals).
     fn pw() -> String {
@@ -751,6 +1047,37 @@ mod tests {
         titles
     }
 
+    /// The sorted item titles inside an arbitrary vault file (a kept copy),
+    /// verified with the session's keys — the file must be a readable vault
+    /// of this account.
+    fn titles_in_file(state: &AppState, path: &Path) -> Vec<String> {
+        let (session, account_key) = session_and_key(state).expect("session");
+        let aid: [u8; 16] = hex_decode(&session.account_id_hex)
+            .expect("aid")
+            .try_into()
+            .expect("16");
+        let store = SqliteStore::open_read_only(path).expect("open file");
+        let bundle = store.get_bundle(&aid).expect("bundle").expect("present");
+        let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
+            .expect("devices");
+        let (dag, rejected, _) = load_dag(&store, session.vault_id, &devices).expect("dag");
+        assert!(rejected.is_empty(), "no rejected ops in the file");
+        let ring = studge_core::oplog::load_vault_keyring_readonly(
+            &store,
+            &account_key,
+            &session.vault_id,
+            &dag,
+        )
+        .expect("ring");
+        let materialised = materialise(&dag, &ring).expect("materialise");
+        let mut titles: Vec<String> = materialised
+            .items()
+            .map(|i| i.field("title").unwrap_or("").to_string())
+            .collect();
+        titles.sort();
+        titles
+    }
+
     /// B1/B2: the required recovery-kit-confirmed input is enforced.
     #[test]
     fn backup_requires_the_confirmed_recovery_kit() {
@@ -769,8 +1096,9 @@ mod tests {
         assert!(create_verified_backup(&state).is_ok());
     }
 
-    /// B1/B3: a backup restores over a vault that moved on, and the present
-    /// vault is kept as a second file.
+    /// B1/B2/B3: a backup restores over a vault that moved on; the present
+    /// vault is kept as a verified second file that still holds the items
+    /// added after the backup.
     #[test]
     fn backup_and_restore_round_trip_keeps_the_present_vault() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -782,11 +1110,21 @@ mod tests {
         let restored = restore_verified_backup(&state, &info.file_name).expect("restore");
         assert_eq!(restored.restored_from, info.file_name);
         assert_eq!(restored.item_count, 2);
+        assert_eq!(restored.kept_copy_method, KeptCopyMethod::SnapshotVerified);
+        assert_eq!(restored.server_head, ServerHeadStatus::NoneExisted);
         assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
-        // The present vault was kept as a second file, never deleted.
-        assert!(state.home.join(&restored.kept_present_vault_as).is_file());
-        // The guard passes after a restore: the record was written.
-        require_verified_backup(&state, GuardedOperation::FirstSync).expect("guard");
+        // The present vault was kept as a second file, never deleted — and
+        // it still holds the item added after the backup (B1: a save before
+        // the restore lock is in the kept copy).
+        let kept = state.home.join(&restored.kept_present_vault_as);
+        assert!(kept.is_file());
+        assert_eq!(
+            titles_in_file(&state, &kept),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+        // The guard passes after a restore: the record was written and the
+        // restored vault contains exactly the backup's ops (B4).
+        require_verified_backup(&state).expect("guard");
         // And the restored vault survives a re-unlock.
         lock(&state);
         unlock(&state, &pw()).expect("re-unlock");
@@ -834,7 +1172,7 @@ mod tests {
         assert!(state.home.join(&second.file_name).is_file());
     }
 
-    /// B6: a write during the backup still yields one consistent, verified
+    /// B1/B6: a write during the backup still yields one consistent, verified
     /// snapshot (SQLite re-copies a source that changed mid-backup).
     #[test]
     fn a_write_during_the_backup_yields_a_consistent_verified_snapshot() {
@@ -845,7 +1183,7 @@ mod tests {
         // vault finishes in a single step).
         {
             let mut store = SqliteStore::open(&state.home.join("studge.db")).expect("live");
-            let pad = vec![0xAB; 300_000];
+            let pad = vec![0xABu8; 300_000];
             store.put_meta("pad", &pad).expect("pad");
         }
         let mut wrote = false;
@@ -859,6 +1197,7 @@ mod tests {
                 }
             },
             &mut || {},
+            false,
         )
         .expect("backup with a concurrent write");
         assert!(wrote, "the hook ran between backup steps");
@@ -866,7 +1205,7 @@ mod tests {
         assert_eq!(info.item_count, 2);
         assert_eq!(info.item_count, list(&state).expect("list").len());
         // It verifies standalone through the guard.
-        require_verified_backup(&state, GuardedOperation::FirstSync).expect("guard");
+        require_verified_backup(&state).expect("guard");
     }
 
     /// B2/B6: if the live vault moves on between the snapshot and the
@@ -877,15 +1216,20 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_dir, state) = unlocked_home(&["Alpha"]);
         let mut moved = false;
-        let result = create_verified_backup_inner(&state, &mut || {}, &mut || {
-            if !moved {
-                moved = true;
-                add_item(&state, login_input("Beta", &pw())).expect("add");
-            }
-        });
+        let result = create_verified_backup_inner(
+            &state,
+            &mut || {},
+            &mut || {
+                if !moved {
+                    moved = true;
+                    add_item(&state, login_input("Beta", &pw())).expect("add");
+                }
+            },
+            false,
+        );
         assert_eq!(result, Err(ApiError::BackupVerificationFailed));
         assert_eq!(
-            require_verified_backup(&state, GuardedOperation::FirstSync),
+            require_verified_backup(&state),
             Err(ApiError::NoVerifiedBackup)
         );
         let leftovers: Vec<_> = std::fs::read_dir(&state.home)
@@ -1107,9 +1451,11 @@ mod tests {
         assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
     }
 
-    /// B4: a restore keeps the newest known server head separate from the
-    /// local head, so a server showing an older history afterwards is still
-    /// detected as a rollback.
+    /// B4/B6: a restore keeps the newest known server head separate from the
+    /// local head. The restored client holds only the RESTORED history plus
+    /// the preserved pin — the kept file is not what a restored client
+    /// uses. Detection of an old server against that state is tested against
+    /// the real SyncEngine in core (b5_restored_client_*).
     #[test]
     fn server_rollback_after_a_restore_is_still_detected() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,11 +1463,6 @@ mod tests {
         let (session, account_key) = session_and_key(&state).expect("session");
         let device_key = session.device_key();
         let vault_id = vault_id_of(&state);
-        // The history after the first item: tips [hA], one op. Each
-        // open_vault context is dropped at the end of its block: a held
-        // connection would keep the vault file open, and Windows cannot
-        // replace an open file during the restore swap (the restore would
-        // fail closed with the present vault intact).
         let heads_v1 = {
             let (_, ctx) = open_vault(&state).expect("open vault");
             ctx.dag.heads()
@@ -1133,8 +1474,7 @@ mod tests {
             let (_, ctx) = open_vault(&state).expect("open vault");
             (ctx.dag.heads(), ctx.dag.len() as u64, ctx.dag.lamport_max())
         };
-        // The newest server head this client has seen and pinned (what the
-        // S2 engine persists after a verified pull).
+        // The newest server head this client has seen and pinned.
         let pin_v2 = VaultHead::create(
             &device_key,
             vault_id,
@@ -1154,21 +1494,10 @@ mod tests {
             record.pinned_head = Some(pin_v2.clone());
             store.put_sync_state(&vault_id, &record).expect("pin");
         }
-        // An older server head naming the first history.
-        let server_v1 = VaultHead::create(
-            &device_key,
-            vault_id,
-            session.device_id,
-            heads_v1.clone(),
-            1,
-            1,
-            Timestamp::now().expect("now"),
-        )
-        .expect("old head");
 
         // Restore the backup: the newer server head must survive it.
         let restored = restore_verified_backup(&state, &info.file_name).expect("restore");
-        assert!(restored.server_head_kept);
+        assert_eq!(restored.server_head, ServerHeadStatus::Kept);
         {
             let store = SqliteStore::open(&state.home.join("studge.db")).expect("restored");
             let record = store
@@ -1189,13 +1518,8 @@ mod tests {
                 .expect("local head");
             assert_eq!(local.op_count(), 1);
             assert_eq!(pin.op_count(), 2);
-        }
-        // A server now showing the OLDER history is detected as a rollback
-        // against the preserved pin (the DAG holds both ops, from the kept
-        // pre-restore file).
-        {
-            let keep = state.home.join(&restored.kept_present_vault_as);
-            let store = SqliteStore::open(&keep).expect("kept vault");
+            // The restored client's DAG holds only the RESTORED history —
+            // not the kept file's.
             let aid: [u8; 16] = hex_decode(&session.account_id_hex)
                 .expect("aid")
                 .try_into()
@@ -1205,38 +1529,42 @@ mod tests {
                 .expect("devices");
             let (dag, rejected, _) = load_dag(&store, vault_id, &devices).expect("dag");
             assert!(rejected.is_empty());
-            assert_eq!(dag.len(), 2);
             assert_eq!(
-                studge_core::oplog::check_head_update(&pin_v2, &server_v1, &dag),
-                Err(studge_core::CoreError::RollbackDetected)
+                dag.len(),
+                1,
+                "the restored client holds the restored history"
             );
+            assert!(heads_v1.iter().all(|h| dag.has(h)));
         }
     }
 
-    /// B5: the guard refuses the first sync and any vault replacement
-    /// without a verified backup, passes with one, keeps passing when the
-    /// live vault moves on, and detects a cut-off backup file.
+    /// B5/B4: the guard refuses without a verified backup, passes with one,
+    /// demands a NEW backup once the live vault has moved on (the backup must
+    /// contain every op now in the live vault), and still detects a cut-off
+    /// backup file.
     #[test]
     fn guard_refuses_without_a_backup_and_detects_a_changed_file() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_dir, state) = unlocked_home(&["Alpha"]);
         assert_eq!(
-            require_verified_backup(&state, GuardedOperation::FirstSync),
-            Err(ApiError::NoVerifiedBackup)
-        );
-        assert_eq!(
-            require_verified_backup(&state, GuardedOperation::ReplaceLocalVault),
+            require_verified_backup(&state),
             Err(ApiError::NoVerifiedBackup)
         );
         let info = create_verified_backup(&state).expect("backup");
-        require_verified_backup(&state, GuardedOperation::FirstSync).expect("guard");
-        require_verified_backup(&state, GuardedOperation::ReplaceLocalVault).expect("guard");
-        // The live vault moves on: the guard checks the file against its
-        // record, not against the live vault.
+        require_verified_backup(&state).expect("guard passes with a fresh backup");
+        // B4: the live vault moves on — the recorded backup no longer
+        // contains every op, so a new backup is needed (it no longer
+        // silently passes).
         add_item(&state, login_input("Beta", &pw())).expect("add");
-        require_verified_backup(&state, GuardedOperation::FirstSync).expect("still passes");
-        // A cut-off backup file is detected.
-        let path = state.home.join(&info.file_name);
+        assert_eq!(
+            require_verified_backup(&state),
+            Err(ApiError::NewBackupNeeded)
+        );
+        // A new backup satisfies the guard again.
+        let info2 = create_verified_backup(&state).expect("second backup");
+        require_verified_backup(&state).expect("guard passes after a new backup");
+        // A cut-off backup file is still detected as tampering.
+        let path = state.home.join(&info2.file_name);
         let len = std::fs::metadata(&path).expect("meta").len();
         std::fs::OpenOptions::new()
             .write(true)
@@ -1245,21 +1573,29 @@ mod tests {
             .set_len(len / 2)
             .expect("truncate");
         assert_eq!(
-            require_verified_backup(&state, GuardedOperation::FirstSync),
+            require_verified_backup(&state),
             Err(ApiError::BackupVerificationFailed)
         );
+        let _ = info;
     }
 
     /// B3/B6: a failure injected at every restore step leaves the present
     /// vault usable — it still opens, unlocks and holds all its items.
+    /// Steps after the overwrite exercise the rollback path.
     #[test]
     fn a_failure_at_every_restore_step_leaves_the_present_vault_usable() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for step in 1..=11usize {
+        for step in 1..=12usize {
             let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
             let info = create_verified_backup(&state).expect("backup");
             add_item(&state, login_input("Gamma", &pw())).expect("add gamma");
-            let result = restore_inner(&state, &info.file_name, Some(step));
+            let result = restore_inner(
+                &state,
+                &info.file_name,
+                Some(step),
+                &mut || {},
+                SimFull::None,
+            );
             assert!(result.is_err(), "step {step} must fail when injected");
             assert_eq!(
                 list(&state).expect("list").len(),
@@ -1321,15 +1657,19 @@ mod tests {
             .expect("vault")
             .to_string();
         let rendered = format!(
-            "{:?}{:?}{:?}{:?}{}{}{}{}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             info,
             restored,
             ApiError::BackupVerificationFailed,
             ApiError::NoVerifiedBackup,
-            ApiError::BackupVerificationFailed,
-            ApiError::NoVerifiedBackup,
             ApiError::RecoveryKitNotConfirmed,
             ApiError::BackupAccountMismatch,
+            ApiError::VaultBusy,
+            ApiError::StorageFull,
+            ApiError::VaultFileMissing,
+            ApiError::NewBackupNeeded,
+            ApiError::RollbackFailed("studge.db.pre-restore-0000-deadbeef".to_string()),
+            ApiError::PresentVaultUnreadable("studge.db.pre-restore-0000-deadbeef".to_string()),
         );
         let master = pw();
         for needle in [
@@ -1342,5 +1682,506 @@ mod tests {
         ] {
             assert!(!rendered.contains(needle), "a message leaked {needle:?}");
         }
+    }
+
+    // ── B1: a save during a restore is never lost ──────────────────────────
+
+    /// B1: the founder's exact reproduce point — a save between the kept
+    /// copy and the overwrite. It must be REFUSED with the clear busy error,
+    /// never silently lost; the save made before the restore is in the kept
+    /// copy.
+    #[test]
+    fn a_save_between_kept_copy_and_overwrite_is_refused_clearly() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        add_item(&state, login_input("Gamma", &pw())).expect("add gamma");
+        let mut save_result = None;
+        let restored = restore_inner(
+            &state,
+            &info.file_name,
+            None,
+            &mut || {
+                save_result = Some(add_item(&state, login_input("Delta", &pw())));
+            },
+            SimFull::None,
+        )
+        .expect("restore");
+        // The save at the exact reproduce point was refused with the clear
+        // error — not silently lost.
+        assert_eq!(save_result, Some(Err(ApiError::VaultBusy)));
+        // The active vault is the backup's content; the kept copy holds the
+        // present vault including the pre-restore save. Delta is nowhere —
+        // but the user was told.
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+        assert_eq!(
+            titles_in_file(&state, &state.home.join(&restored.kept_present_vault_as)),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+    }
+
+    /// B1: a thread saving items the whole time during a restore — every
+    /// save either succeeds (and is then in the active vault or the kept
+    /// copy) or is refused with the clear busy error. No successful save is
+    /// ever in neither.
+    #[test]
+    fn saves_during_the_whole_restore_are_never_lost() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        let stop = Arc::new(AtomicBool::new(false));
+        let results: SaveResults = Arc::new(Mutex::new(Vec::new()));
+        let mut restored_info = None;
+        std::thread::scope(|scope| {
+            let stop_thread = stop.clone();
+            let results_thread = results.clone();
+            let state_ref = &state;
+            scope.spawn(move || {
+                let mut i = 0u32;
+                while !stop_thread.load(Ordering::Relaxed) {
+                    i += 1;
+                    let title = format!("T{i}");
+                    let result = add_item(state_ref, login_input(&title, &pw())).map(|_| ());
+                    results_thread
+                        .lock()
+                        .expect("results")
+                        .push((title, result));
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            restored_info = Some(
+                restore_inner(
+                    &state,
+                    &info.file_name,
+                    None,
+                    // A window longer than the effective SQLite busy timeout
+                    // (rusqlite requests 5 s; ~7 s measured on Windows), so a
+                    // save attempted early in the window times out with the
+                    // clear VaultBusy error while the lock is still held. A
+                    // save attempted late in the window waits out the lock
+                    // and lands in the active vault — both branches satisfy
+                    // the B1 invariant, and the compare-and-swap guard in
+                    // commit_sync_point refuses any stale writer.
+                    &mut || std::thread::sleep(std::time::Duration::from_millis(9000)),
+                    SimFull::None,
+                )
+                .expect("restore"),
+            );
+            stop.store(true, Ordering::Relaxed);
+        });
+        let restored = restored_info.expect("restored");
+        let results = results.lock().expect("results");
+        assert!(!results.is_empty(), "the saver thread ran");
+        let active = sorted_titles(&state);
+        let kept = titles_in_file(&state, &state.home.join(&restored.kept_present_vault_as));
+        let mut refused = 0usize;
+        let mut succeeded = 0usize;
+        for (title, result) in results.iter() {
+            match result {
+                Ok(()) => {
+                    succeeded += 1;
+                    assert!(
+                        active.contains(title) || kept.contains(title),
+                        "a successful save ({title}) must be in the active vault or the kept copy"
+                    );
+                }
+                Err(ApiError::VaultBusy) | Err(ApiError::VaultChangedUnderneath) => refused += 1,
+                Err(other) => panic!("unexpected save error: {other:?}"),
+            }
+        }
+        assert!(succeeded > 0, "saves before/after the window succeed");
+        assert!(refused > 0, "saves during the window are refused");
+        // No orphaned ops: every op in the active vault verifies into its
+        // DAG (the compare-and-swap guard refused stale writers instead of
+        // letting them attach to replaced history).
+        let (_, ctx) = open_vault(&state).expect("open vault");
+        assert!(
+            ctx.rejected_ops.is_empty(),
+            "no orphaned ops after the restore"
+        );
+    }
+
+    /// Child entry point for the second-process test (run via current_exe):
+    /// attempts writes to the vault database from a SECOND PROCESS while the
+    /// parent holds the restore lock. Exit code 1 if any write succeeded.
+    #[test]
+    #[ignore]
+    fn b1_second_process_writer_child() {
+        let (Ok(db), Ok(ready), Ok(start), Ok(stop), Ok(report)) = (
+            std::env::var("SP_CHILD_DB"),
+            std::env::var("SP_CHILD_READY"),
+            std::env::var("SP_CHILD_START"),
+            std::env::var("SP_CHILD_STOP"),
+            std::env::var("SP_CHILD_REPORT"),
+        ) else {
+            return;
+        };
+        let conn = rusqlite::Connection::open(&db).expect("child open");
+        // Fail fast like a CLI that reports "database is locked" immediately
+        // instead of waiting out rusqlite's default 5 s busy timeout.
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .expect("busy timeout");
+        std::fs::write(&ready, b"ready").expect("ready signal");
+        // Wait for the parent's start signal (the lock is held from here).
+        for _ in 0..1200 {
+            if Path::new(&start).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut refused = 0usize;
+        let mut succeeded = 0usize;
+        for _ in 0..4000 {
+            if Path::new(&stop).exists() {
+                break;
+            }
+            match conn.execute_batch("CREATE TABLE IF NOT EXISTS _sp_child_probe (x INTEGER)") {
+                Ok(()) => {
+                    succeeded += 1;
+                    let _ = conn.execute_batch("DROP TABLE _sp_child_probe");
+                }
+                Err(_) => refused += 1,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::write(&report, format!("{refused} {succeeded}")).expect("report");
+        if succeeded > 0 {
+            std::process::exit(1);
+        }
+    }
+
+    /// B1: a second PROCESS (what the CLI would be) cannot write to the vault
+    /// during the restore's critical window — every attempt is refused at
+    /// the OS file-lock level. The child signals ready, the parent opens the
+    /// window inside the restore hook (lock held), and closes it before the
+    /// lock is released, so no attempt can race the release.
+    #[test]
+    fn a_second_process_cannot_write_during_the_restore_window() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        let home = state.home.clone();
+        let ready = home.join("sp-ready");
+        let start = home.join("sp-start");
+        let stop = home.join("sp-stop");
+        let report = home.join("sp-report");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .arg("api::backup::tests::b1_second_process_writer_child")
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("SP_CHILD_DB", home.join("studge.db"))
+            .env("SP_CHILD_READY", &ready)
+            .env("SP_CHILD_START", &start)
+            .env("SP_CHILD_STOP", &stop)
+            .env("SP_CHILD_REPORT", &report)
+            .spawn()
+            .expect("spawn child");
+        let restored = restore_inner(
+            &state,
+            &info.file_name,
+            None,
+            &mut || {
+                // Wait for the child to be ready, then open the window —
+                // all while the restore lock is held.
+                for _ in 0..1200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "the child signalled ready");
+                std::fs::write(&start, b"go").expect("start signal");
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::fs::write(&stop, b"stop").expect("stop signal");
+            },
+            SimFull::None,
+        )
+        .expect("restore");
+        let status = child.wait().expect("wait child");
+        let report_text = std::fs::read_to_string(&report).expect("attempt report");
+        let mut parts = report_text.split_whitespace();
+        let refused: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("refused count");
+        let succeeded: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("succeeded count");
+        assert!(
+            status.success(),
+            "the second process must never write during the window (report: {report_text})"
+        );
+        assert!(
+            refused > 0,
+            "the child actually attempted writes during the window"
+        );
+        assert_eq!(succeeded, 0, "no second-process write succeeded");
+        // The restore itself succeeded and the vault is usable.
+        assert_eq!(restored.item_count, 2);
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
+    // ── B2: the kept copy ──────────────────────────────────────────────────
+
+    /// B2: a present vault too damaged for a verified snapshot falls back to
+    /// a byte-for-byte copy (flushed and compared with the source), the
+    /// result says so, and the restore still succeeds.
+    #[test]
+    fn a_damaged_present_vault_keeps_a_byte_copy_and_says_so() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        // Damage the present vault's signed local head (one flipped byte
+        // inside the head CBOR): the vault still opens, but a verified
+        // snapshot of it cannot pass verification.
+        let db_path = state.home.join("studge.db");
+        let head_bytes = {
+            let store = SqliteStore::open(&db_path).expect("live");
+            store
+                .get_head(&vault_id_of(&state))
+                .expect("head")
+                .expect("present")
+                .to_cbor()
+                .expect("cbor")
+        };
+        let mut bytes = std::fs::read(&db_path).expect("read live");
+        let offset = bytes
+            .windows(head_bytes.len())
+            .position(|w| w == head_bytes.as_slice())
+            .expect("the signed head bytes are in the live file");
+        bytes[offset + head_bytes.len() / 2] ^= 0xFF;
+        std::fs::write(&db_path, &bytes).expect("write back");
+        // The corrupted head bytes as they now lie in the live file.
+        let mut corrupted_head = head_bytes.clone();
+        corrupted_head[head_bytes.len() / 2] ^= 0xFF;
+
+        let restored = restore_verified_backup(&state, &info.file_name).expect("restore");
+        assert_eq!(restored.kept_copy_method, KeptCopyMethod::ByteCopy);
+        // The kept file is a faithful byte copy of the damaged present
+        // vault: the corrupted head bytes are in it (the lock probe's own
+        // schema write means the file is not byte-identical to the
+        // pre-restore file, so compare content, not the whole file).
+        let kept_bytes =
+            std::fs::read(state.home.join(&restored.kept_present_vault_as)).expect("kept");
+        assert!(
+            kept_bytes
+                .windows(corrupted_head.len())
+                .any(|w| w == corrupted_head.as_slice()),
+            "the kept byte copy carries the damaged present vault's content"
+        );
+        // …and it is exactly the damaged vault: it does NOT verify.
+        {
+            let (session, account_key) = session_and_key(&state).expect("session");
+            let kept_store =
+                SqliteStore::open_read_only(&state.home.join(&restored.kept_present_vault_as))
+                    .expect("open kept");
+            assert!(
+                verify_store_with_session(&kept_store, &session, &account_key).is_err(),
+                "the kept byte copy is the damaged vault, not a verified one"
+            );
+        }
+        // The restored vault is healthy and usable.
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+        lock(&state);
+        unlock(&state, &pw()).expect("re-unlock");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
+    // ── B3: rollback errors and the missing vault file ────────────────────
+
+    /// B3: when putting the old vault back fails, the error names the kept
+    /// file — it is never ignored. Simulated with a full disk that is still
+    /// active during the rollback.
+    #[test]
+    fn a_failed_rollback_returns_an_error_naming_the_kept_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        // The backup is made while the vault is small; the live vault is
+        // padded afterwards, so the kept copy is much larger than the
+        // restored content and the rollback must grow the live database.
+        let info = create_verified_backup(&state).expect("backup");
+        {
+            let mut store = SqliteStore::open(&state.home.join("studge.db")).expect("live");
+            store.put_meta("pad", &vec![0xABu8; 300_000]).expect("pad");
+        }
+        add_item(&state, login_input("Gamma", &pw())).expect("add gamma");
+        // Fail after the overwrite (post-check step) with the simulated full
+        // disk applied after the overwrite, so the rollback also fails.
+        let result = restore_inner(
+            &state,
+            &info.file_name,
+            Some(10),
+            &mut || {},
+            SimFull::Rollback,
+        );
+        match result {
+            Err(ApiError::RollbackFailed(name)) => {
+                assert!(name.starts_with("studge.db.pre-restore-"));
+                assert!(
+                    state.home.join(&name).is_file(),
+                    "the kept file exists for manual recovery"
+                );
+            }
+            other => panic!("expected RollbackFailed, got {other:?}"),
+        }
+        // The live database still opens and is usable (it holds the restored
+        // content, which was verified before the injected failure).
+        lock(&state);
+        unlock(&state, &pw()).expect("re-unlock");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
+    /// B3: unlock never creates a new empty database when the config already
+    /// names an account; creating a new account on a fresh home still works.
+    #[test]
+    fn unlock_never_creates_an_empty_database_for_a_configured_account() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        lock(&state);
+        std::fs::remove_file(state.home.join("studge.db")).expect("delete vault file");
+        assert_eq!(unlock(&state, &pw()), Err(ApiError::VaultFileMissing));
+        assert!(
+            !state.home.join("studge.db").exists(),
+            "unlock must not create a new empty database"
+        );
+        // A fresh home still creates a new account normally.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let home2 = dir2.path().join("home");
+        std::env::set_var("STUDGE_HOME", &home2);
+        let state2 = AppState::new(home2);
+        init(&state2, &pw()).expect("init on a fresh home");
+        unlock(&state2, &pw()).expect("unlock the fresh account");
+        assert!(state2.home.join("studge.db").is_file());
+    }
+
+    // ── B6: the pinned-head status in the restore result ──────────────────
+
+    /// B6: an unreadable pinned head in the present vault is reported as
+    /// lost — never silently treated as "none" — while the restore itself
+    /// stays possible.
+    #[test]
+    fn restore_reports_an_unreadable_present_pin_as_lost() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        let (session, _) = session_and_key(&state).expect("session");
+        let vault_id = vault_id_of(&state);
+        // Pin a server head in the present vault.
+        let pin = {
+            let (_, ctx) = open_vault(&state).expect("open vault");
+            VaultHead::create(
+                &session.device_key(),
+                vault_id,
+                session.device_id,
+                ctx.dag.heads(),
+                ctx.dag.len() as u64,
+                ctx.dag.lamport_max(),
+                Timestamp::now().expect("now"),
+            )
+            .expect("pin")
+        };
+        {
+            let mut store = SqliteStore::open(&state.home.join("studge.db")).expect("live");
+            let mut record = store
+                .get_sync_state(&vault_id)
+                .expect("sync")
+                .unwrap_or_default();
+            record.pinned_head = Some(pin);
+            store.put_sync_state(&vault_id, &record).expect("pin");
+        }
+        // The backup (made now) contains the valid pin.
+        let info = create_verified_backup(&state).expect("backup");
+        // Corrupt the PRESENT vault's sync state so its pin is unreadable.
+        {
+            let conn = rusqlite::Connection::open(state.home.join("studge.db")).expect("live");
+            conn.execute(
+                "UPDATE sync_state SET body = x'FF' WHERE vault_id = ?1",
+                rusqlite::params![vault_id.to_vec()],
+            )
+            .expect("corrupt sync state");
+        }
+        let restored = restore_verified_backup(&state, &info.file_name).expect("restore");
+        assert_eq!(restored.server_head, ServerHeadStatus::LostUnreadable);
+        // The restore stayed possible and the vault is usable.
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    // ── B9: simulated full disk ────────────────────────────────────────────
+
+    /// B9: a full disk during the backup snapshot is a clean, clear error —
+    /// no leftover file, no record, the live vault untouched.
+    #[test]
+    fn a_full_disk_during_the_backup_snapshot_is_a_clean_error() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        let result = create_verified_backup_inner(&state, &mut || {}, &mut || {}, true);
+        assert_eq!(result, Err(ApiError::StorageFull));
+        let leftovers: Vec<_> = std::fs::read_dir(&state.home)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(BACKUP_FILE_PREFIX)
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no partial backup file left behind");
+        assert_eq!(
+            list(&state).expect("list").len(),
+            1,
+            "the live vault is untouched"
+        );
+        assert_eq!(
+            require_verified_backup(&state),
+            Err(ApiError::NoVerifiedBackup),
+            "no verification record was written"
+        );
+    }
+
+    /// B9: a full disk during the restore overwrite is a clean, clear error
+    /// and the present vault is left unchanged and usable (the failed
+    /// overwrite rolls its transaction back).
+    #[test]
+    fn a_full_disk_during_the_restore_overwrite_leaves_the_present_vault_usable() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        add_item(&state, login_input("Gamma", &pw())).expect("add gamma");
+        // Pad the BACKUP FILE so the overwrite would have to grow the live
+        // database past its simulated limit.
+        {
+            let conn =
+                rusqlite::Connection::open(state.home.join(&info.file_name)).expect("open backup");
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('pad', ?1)",
+                rusqlite::params![vec![0xABu8; 300_000]],
+            )
+            .expect("pad backup");
+        }
+        let result = restore_inner(
+            &state,
+            &info.file_name,
+            None,
+            &mut || {},
+            SimFull::Overwrite,
+        );
+        assert_eq!(result, Err(ApiError::StorageFull));
+        // The present vault is unchanged and usable.
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Gamma"]);
+        lock(&state);
+        unlock(&state, &pw()).expect("re-unlock");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Gamma"]);
+        // The kept copy of the present vault exists for recovery.
+        let kept: Vec<_> = std::fs::read_dir(&state.home)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("studge.db.pre-restore-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "the present vault was kept as a second file");
     }
 }
