@@ -135,4 +135,20 @@
     <string name="settings_autolock_note">Screen off always locks immediately. The grace period lets copy-paste into another app keep working.</string>
     <string name="settings_sync">Sync</string>
     <string name="settings_sync_later">Coming later — this vault is local-only on this device for now (issue #100).</string>
+
+    <!-- 13b: autofill service + save confirmation -->
+    <string name="autofill_service_label">Studge Pass autofill</string>
+    <string name="autofill_dataset_label">%1$s — %2$s</string>
+    <string name="autofill_unlock_action">Unlock Studge Pass to fill</string>
+    <string name="unlock_to_fill_title">Unlock to fill</string>
+    <string name="unlock_to_fill_body">Your vault is locked. Unlock it to fill this login.</string>
+    <string name="unlock_to_save_title">Unlock to save</string>
+    <string name="unlock_to_save_body">Your vault is locked. Unlock it to save this login.</string>
+    <string name="save_login_title">Save this login?</string>
+    <string name="save_login_site">Site: %1$s</string>
+    <string name="save_login_username">Username: %1$s</string>
+    <string name="save_login_password_masked">Password: ••••••••</string>
+    <string name="action_save">Save</string>
+    <string name="action_dont_save">Don\'t save</string>
+    <string name="save_failed">Could not save this login. You can add it from the app instead.</string>
 </resources>

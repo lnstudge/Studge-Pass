@@ -95,6 +95,9 @@ dependencies {
   // BiometricPrompt guards unlock (SPEC §12.1, R-1307).
   implementation(libs.androidx.biometric)
 
+  // Inline autofill suggestions on API 30+ keyboards (13b, SPEC §12.3).
+  implementation(libs.androidx.autofill)
+
   // JNA is the runtime the generated UniFFI Kotlin bindings load the native
   // library through; Android requires the @aar artifact.
   implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
