@@ -3,12 +3,13 @@
     "name": "Studge Pass"
   },
   "nav": {
+    "label": "Sections",
     "vault": "Vault",
     "devices": "Devices",
     "settings": "Settings",
     "import": "Import",
     "generator": "Generator",
-    "health": "Health",
+    "health": "Vault health",
     "share": "Share",
     "recovery": "Recovery"
   },
@@ -20,6 +21,7 @@
     "add": "Add item",
     "pinned": "Pinned",
     "passwordHidden": "Password hidden",
+    "selectItem": "Select an item to see its details.",
     "noResults": "No items match “{{query}}”",
     "kinds": {
       "login": "Login",
@@ -39,7 +41,13 @@
     "totp": "TOTP",
     "urls": "URLs",
     "tags": "Tags",
-    "deleteConfirm": "Delete this item on every synced device?"
+    "deleteConfirm": "Delete this item on every synced device?",
+    "paneLabel": "Item details",
+    "copySecret": "Copy {{field}}",
+    "password": "Password",
+    "oneTimeCode": "One-time code",
+    "website": "Website",
+    "codeHidden": "One-time code hidden"
   },
   "editor": {
     "new": "New item",

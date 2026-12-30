@@ -53,7 +53,7 @@ export const initialState: UiState = {
 
 export const CLIPBOARD_SECONDS = 30;
 
-/// Items matching the search query (title, kind, tags via summaries).
+/// Items matching the search query (title, kind via summaries).
 export function filterItems(items: ItemSummary[], query: string): ItemSummary[] {
   const q = query.trim().toLowerCase();
   if (!q) return items;
@@ -61,6 +61,22 @@ export function filterItems(items: ItemSummary[], query: string): ItemSummary[] 
     (item) =>
       item.title.toLowerCase().includes(q) || item.kind.toLowerCase().includes(q),
   );
+}
+
+/**
+ * Vault screen split (desktop layout, figma VaultList__vault): the first
+ * favourite matching the query renders as the lime hero card and is NOT
+ * repeated in the list below; every other match is a list row. Both the app
+ * keyboard handler and the VaultList component must use this same split so
+ * arrow-key indices line up with the rendered rows.
+ */
+export function vaultRows(items: ItemSummary[], query: string): { featured: ItemSummary | null; rows: ItemSummary[] } {
+  const visible = filterItems(items, query);
+  const featured = visible.find((item) => item.favourite) ?? null;
+  return {
+    featured,
+    rows: featured ? visible.filter((item) => item.id !== featured.id) : visible,
+  };
 }
 
 export type Action =
@@ -147,7 +163,10 @@ export function reducer(state: UiState, action: Action): UiState {
     case "clearSecrets":
       return { ...state, revealed: null, totp: null, clipboard: null };
     case "navigate":
-      return { ...state, screen: action.screen, error: null, importResult: null };
+      // Leaving a screen drops any revealed secret: revealed values and TOTP
+      // codes are only ever shown on the details column, so they must not
+      // survive navigation (defence in depth on top of lock/item-change).
+      return { ...state, screen: action.screen, error: null, importResult: null, revealed: null, totp: null };
     case "query":
       return { ...state, query: action.query, activeIndex: 0 };
     case "activeIndex":

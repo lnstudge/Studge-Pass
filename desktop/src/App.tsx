@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Banner, Button, IconButton } from "@studge/design";
+import { AppFrame, Banner, Button, SideMenu } from "@studge/design";
 import logoDarkUrl from "@studge/design/brand/monochrome/logo-dark.svg";
 import logoLightUrl from "@studge/design/brand/monochrome/logo-light.svg";
-import { Lock, Plus, Download, KeyRound, Settings as SettingsIcon, MonitorSmartphone, ShieldCheck, Users, LifeBuoy, Vault } from "lucide-react";
+import {
+  Download,
+  HeartPulse,
+  LifeBuoy,
+  Lock,
+  MonitorSmartphone,
+  Settings as SettingsIcon,
+  Users,
+  Vault,
+  WandSparkles,
+} from "lucide-react";
 import * as api from "./lib/api";
-import { filterItems, initialState, reducer } from "./lib/state";
+import { initialState, reducer, vaultRows } from "./lib/state";
 import { initI18n, resolveLanguage, setLanguage } from "./i18n";
 import { Onboarding } from "./screens/Onboarding";
 import { Unlock } from "./screens/Unlock";
@@ -181,88 +191,107 @@ export default function App() {
   };
 
   const onVaultKeyDown = (e: React.KeyboardEvent) => {
-    const visible = filterItems(state.items, state.query);
+    // Same row split as the VaultList renders (hero card excluded).
+    const { rows } = vaultRows(state.items, state.query);
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      dispatch({ type: "activeIndex", index: Math.min(state.activeIndex + 1, visible.length - 1) });
+      dispatch({ type: "activeIndex", index: Math.min(state.activeIndex + 1, rows.length - 1) });
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       dispatch({ type: "activeIndex", index: Math.max(state.activeIndex - 1, 0) });
-    } else if (e.key === "Enter" && visible[state.activeIndex]) {
-      void openItem(visible[state.activeIndex].id);
+    } else if (e.key === "Enter" && rows[state.activeIndex]) {
+      void openItem(rows[state.activeIndex].id);
     }
   };
 
-  const go = (screen: "vault" | "generator" | "import" | "recovery" | "settings") => () => dispatch({ type: "navigate", screen });
+  const logo = (
+    <h1 className="sd-logo">
+      <img className="sd-logo-light" src={logoLightUrl} alt="" />
+      <img className="sd-logo-dark" src={logoDarkUrl} alt="" />
+      <span className="sd-visually-hidden">{t("app.name")}</span>
+    </h1>
+  );
+
+  // Locked: onboarding / unlock stay a calm centred column, no frame.
+  if (!state.unlocked) {
+    return (
+      <main className="sd-page sd-shell">
+        <header className="sd-page-header">{logo}</header>
+        {state.error && <Banner variant="critical" title={state.error} />}
+        {state.screen === "onboarding" && (
+          <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />
+        )}
+        {state.screen === "unlock" && (
+          <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
+        )}
+      </main>
+    );
+  }
+
+  // Unlocked: the desktop frame — side menu, middle column, details column.
+  const go = (screen: "vault" | "generator" | "import" | "recovery" | "settings") => () =>
+    dispatch({ type: "navigate", screen });
   const sections = [
     { id: "vault", icon: Vault, open: go("vault") },
-    { id: "generator", icon: KeyRound, open: go("generator") },
-    { id: "import", icon: Download, open: go("import") },
+    { id: "generator", icon: WandSparkles, open: go("generator") },
+    { id: "health", icon: HeartPulse, open: () => void openHealth() },
     { id: "devices", icon: MonitorSmartphone, open: () => void openDevices() },
     { id: "share", icon: Users, open: () => void openShare() },
     { id: "recovery", icon: LifeBuoy, open: go("recovery") },
-    { id: "health", icon: ShieldCheck, open: () => void openHealth() },
+    { id: "import", icon: Download, open: go("import") },
     { id: "settings", icon: SettingsIcon, open: go("settings") },
   ];
-  const nav = state.unlocked ? (
-    <nav className="sd-nav" aria-label="Sections">
-      {sections.map(({ id, icon: Icon, open }) => (
-        <button key={id} type="button" className="sd-nav-item" aria-current={state.screen === id ? "page" : undefined} onClick={open}>
-          <Icon size={18} aria-hidden="true" /> {t(`nav.${id}`)}
-        </button>
-      ))}
-    </nav>
-  ) : null;
+  const vaultActive = state.screen === "vault" || state.screen === "detail";
+  const vaultCurrent =
+    state.screen === "vault" || state.screen === "detail" || state.screen === "editor";
+  const detailOpen = state.screen === "detail" && state.itemView != null;
 
-  return (
-    <main className="sd-page sd-shell">
-      <header className="sd-page-header">
-        <h1 className="sd-logo">
-          <img className="sd-logo-light" src={logoLightUrl} alt="" />
-          <img className="sd-logo-dark" src={logoDarkUrl} alt="" />
-          <span className="sd-visually-hidden">{t("app.name")}</span>
-        </h1>
-        <div className="sd-row">
-          {state.unlocked && (
-            <>
-              <IconButton label={t("vault.add")} onClick={() => dispatch({ type: "editor", itemId: null })}>
-                <Plus size={18} />
-              </IconButton>
-              <Button size="sm" onClick={doLock}>
-                <Lock size={16} aria-hidden="true" /> {t("common.lock")}
-              </Button>
-            </>
-          )}
-        </div>
-      </header>
-      <div className={nav ? "sd-shell-body sd-shell-body--nav" : "sd-shell-body"}>
-      {nav}
-      <div className="sd-stack">
-      {state.error && <Banner variant="critical" title={state.error} />}
-      {state.screen === "onboarding" && (
-        <Onboarding onDone={() => dispatch({ type: "status", configured: true, unlocked: false })} />
-      )}
-      {state.screen === "unlock" && (
-        <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
-      )}
-      {state.screen === "vault" && (
-        <>
-          <LockoutGuardBanner />
-          <VaultList
-            items={state.items}
-            query={state.query}
-            activeIndex={state.activeIndex}
-            onQuery={(q) => dispatch({ type: "query", query: q })}
-            onActiveIndex={(i) => dispatch({ type: "activeIndex", index: i })}
-            onSelect={(id) => void openItem(id)}
-            onKeyDown={onVaultKeyDown}
-            clipboardSecondsLeft={state.clipboard?.secondsLeft ?? null}
-            clipboardField={state.clipboard?.field ?? null}
-            clipboardTotal={state.settings.clipboard_seconds}
-          />
-        </>
-      )}
-      {state.screen === "detail" && state.itemView && (
+  const sideMenu = (
+    <SideMenu
+      logo={logo}
+      label={t("nav.label")}
+      items={sections.map(({ id, icon: Icon, open }) => ({
+        id,
+        label: t(`nav.${id}`),
+        icon: <Icon size={20} />,
+        onClick: open,
+        current: id === "vault" ? vaultCurrent : state.screen === id,
+      }))}
+      footer={
+        <Button size="sm" onClick={() => void doLock()}>
+          <Lock size={16} aria-hidden="true" /> {t("common.lock")}
+        </Button>
+      }
+    />
+  );
+
+  const errorBanner = state.error ? <Banner variant="critical" title={state.error} /> : null;
+
+  let main: React.ReactNode;
+  let detail: React.ReactNode | undefined;
+  if (vaultActive) {
+    main = (
+      <>
+        {errorBanner}
+        <LockoutGuardBanner />
+        <VaultList
+          items={state.items}
+          query={state.query}
+          activeIndex={state.activeIndex}
+          selectedId={state.selectedId}
+          onQuery={(q) => dispatch({ type: "query", query: q })}
+          onActiveIndex={(i) => dispatch({ type: "activeIndex", index: i })}
+          onSelect={(id) => void openItem(id)}
+          onAdd={() => dispatch({ type: "editor", itemId: null })}
+          onKeyDown={onVaultKeyDown}
+          clipboardSecondsLeft={state.clipboard?.secondsLeft ?? null}
+          clipboardField={state.clipboard?.field ?? null}
+          clipboardTotal={state.settings.clipboard_seconds}
+        />
+      </>
+    );
+    detail =
+      detailOpen && state.itemView ? (
         <ItemDetail
           item={state.itemView}
           revealed={state.revealed}
@@ -281,55 +310,77 @@ export default function App() {
           onDelete={() => void doDelete()}
           onBack={() => dispatch({ type: "navigate", screen: "vault" })}
         />
-      )}
-      {state.screen === "editor" && (
-        <ItemEditor
-          kinds={state.kinds}
-          existing={state.screen === "editor" && state.selectedId ? state.itemView : null}
-          onSave={(input) => void saveItem(input)}
-          onCancel={() => dispatch({ type: "navigate", screen: state.itemView ? "detail" : "vault" })}
-          onGenerate={async () => api.generatePassword(20, true)}
-        />
-      )}
-      {state.screen === "generator" && (
-        <Generator onGenerate={async (len, sym) => api.generatePassword(len, sym)} />
-      )}
-      {state.screen === "import" && (
-        <Import
-          onImport={async (format, content) => {
-            const result = await api.importItems(format, content);
-            dispatch({ type: "importResult", result });
-            const items = await api.listItems();
-            dispatch({ type: "items", items });
-            return result;
-          }}
-        />
-      )}
-      {state.screen === "devices" && <Devices devices={state.devices} />}
-      {state.screen === "settings" && <Settings settings={state.settings} onSave={(s) => void saveSettings(s)} />}
-      {state.screen === "share" && state.shareOverview && (
-        <Share
-          overview={state.shareOverview}
-          onChanged={(o) => dispatch({ type: "shareOverview", overview: o })}
-          onError={(message) => dispatch({ type: "error", message })}
-        />
-      )}
-      {state.screen === "recovery" && (
-        <Recovery onError={(message) => dispatch({ type: "error", message })} />
-      )}
-      {state.screen === "health" && (
-        <>
-          <LockoutGuardBanner />
-          <Health
-            view={state.health}
-            loading={state.healthLoading}
-            onOpenItem={(id) => void openItem(id)}
-            onRefresh={() => void openHealth()}
+      ) : (
+        <p className="sd-muted">{t("vault.selectItem")}</p>
+      );
+  } else {
+    main = (
+      <>
+        {errorBanner}
+        {state.screen === "editor" && (
+          <ItemEditor
+            kinds={state.kinds}
+            existing={state.selectedId ? state.itemView : null}
+            onSave={(input) => void saveItem(input)}
+            onCancel={() => dispatch({ type: "navigate", screen: state.itemView ? "detail" : "vault" })}
+            onGenerate={async () => api.generatePassword(20, true)}
           />
-        </>
-      )}
-      </div>
-      </div>
-    </main>
+        )}
+        {state.screen === "generator" && (
+          <Generator onGenerate={async (len, sym) => api.generatePassword(len, sym)} />
+        )}
+        {state.screen === "import" && (
+          <Import
+            onImport={async (format, content) => {
+              const result = await api.importItems(format, content);
+              dispatch({ type: "importResult", result });
+              const items = await api.listItems();
+              dispatch({ type: "items", items });
+              return result;
+            }}
+          />
+        )}
+        {state.screen === "devices" && <Devices devices={state.devices} />}
+        {state.screen === "settings" && <Settings settings={state.settings} onSave={(s) => void saveSettings(s)} />}
+        {state.screen === "share" && state.shareOverview && (
+          <Share
+            overview={state.shareOverview}
+            onChanged={(o) => dispatch({ type: "shareOverview", overview: o })}
+            onError={(message) => dispatch({ type: "error", message })}
+          />
+        )}
+        {state.screen === "recovery" && (
+          <Recovery onError={(message) => dispatch({ type: "error", message })} />
+        )}
+        {state.screen === "health" && (
+          <>
+            <LockoutGuardBanner />
+            <Health
+              view={state.health}
+              loading={state.healthLoading}
+              onOpenItem={(id) => void openItem(id)}
+              onRefresh={() => void openHealth()}
+            />
+          </>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <AppFrame
+      side={sideMenu}
+      main={main}
+      detail={detail}
+      detailOpen={detailOpen}
+      mainLabel={
+        vaultActive
+          ? t("vault.title")
+          : state.screen === "editor"
+            ? undefined
+            : t(`nav.${state.screen}`)
+      }
+      detailLabel={t("detail.paneLabel")}
+    />
   );
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterItems, initialState, reducer, CLIPBOARD_SECONDS, type UiState } from "../src/lib/state";
+import { filterItems, initialState, reducer, vaultRows, CLIPBOARD_SECONDS, type UiState } from "../src/lib/state";
 
 describe("ui state machine", () => {
   it("starts locked and unconfigured", () => {
@@ -88,5 +88,54 @@ describe("phase 7 flows", () => {
     });
     const s = reducer(withSettings, { type: "copied", value: "v", field: "password" });
     expect(s.clipboard?.secondsLeft).toBe(10);
+  });
+
+  // L4: changing the item clears the details column at once — a revealed
+  // secret or TOTP code of item A must never show for item B.
+  it("changing the item clears revealed secrets and the TOTP code at once", () => {
+    const viewA = { id: "aa".repeat(16), kind: "login", title: "A", favourite: false, tags: [], fields: [], urls: [], custom: [], has_totp: true };
+    const viewB = { id: "bb".repeat(16), kind: "login", title: "B", favourite: false, tags: [], fields: [], urls: [], custom: [], has_totp: false };
+    let s: UiState = reducer(initialState, { type: "unlocked", items: [] });
+    s = reducer(s, { type: "select", id: viewA.id, view: viewA });
+    s = reducer(s, { type: "revealed", value: "hunter2" });
+    s = reducer(s, { type: "totp", value: "123456" });
+    expect(s.revealed).toBe("hunter2");
+    s = reducer(s, { type: "select", id: viewB.id, view: viewB });
+    expect(s.selectedId).toBe(viewB.id);
+    expect(s.itemView?.id).toBe(viewB.id);
+    expect(s.revealed).toBeNull();
+    expect(s.totp).toBeNull();
+  });
+
+  // L4 defence in depth: navigating away also drops revealed secrets.
+  it("navigate clears revealed secrets and the TOTP code", () => {
+    let s: UiState = reducer(initialState, { type: "unlocked", items: [] });
+    s = reducer(s, { type: "revealed", value: "hunter2" });
+    s = reducer(s, { type: "totp", value: "123456" });
+    s = reducer(s, { type: "navigate", screen: "settings" });
+    expect(s.revealed).toBeNull();
+    expect(s.totp).toBeNull();
+  });
+
+  // Desktop layout: the first favourite becomes the hero card and is not
+  // repeated in the list; keyboard indices must line up with these rows.
+  it("vaultRows splits the first favourite into the hero card", () => {
+    const items = [
+      { id: "1", kind: "login", title: "GitHub", favourite: true },
+      { id: "2", kind: "login", title: "Google", favourite: false },
+      { id: "3", kind: "note", title: "Wifi words", favourite: false },
+      { id: "4", kind: "login", title: "Figma", favourite: true },
+    ];
+    const { featured, rows } = vaultRows(items, "");
+    expect(featured?.id).toBe("1");
+    expect(rows.map((r) => r.id)).toEqual(["2", "3", "4"]);
+    // A query that excludes the favourite leaves every match in the list.
+    const filtered = vaultRows(items, "wifi");
+    expect(filtered.featured).toBeNull();
+    expect(filtered.rows.map((r) => r.id)).toEqual(["3"]);
+    // No favourites at all: everything is a row.
+    const none = vaultRows(items.map((i) => ({ ...i, favourite: false })), "");
+    expect(none.featured).toBeNull();
+    expect(none.rows).toHaveLength(4);
   });
 });
