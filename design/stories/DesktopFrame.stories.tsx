@@ -78,7 +78,10 @@ function sideMenu(current: string) {
 }
 
 function middleColumn(selectedId: string | null) {
-  const featured = demoItems.find((item) => item.favourite);
+  // Same split as the app (desktop/src/lib/state.ts vaultRows): the first
+  // favourite is the hero card and is NOT repeated in the list below.
+  const featured = demoItems.find((item) => item.favourite) ?? null;
+  const rows = featured ? demoItems.filter((item) => item.id !== featured.id) : demoItems;
   return (
     <div className="sd-stack">
       <div className="sd-row">
@@ -98,7 +101,7 @@ function middleColumn(selectedId: string | null) {
         />
       )}
       <div role="list" aria-label="Vault" className="sd-list">
-        {demoItems.map((item) => (
+        {rows.map((item) => (
           <div role="listitem" key={item.id}>
             <VaultListRow
               title={item.title}

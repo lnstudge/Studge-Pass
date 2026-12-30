@@ -755,7 +755,9 @@
   padding: var(--space-6) var(--space-5);
 }
 .sd-side-menu-logo { padding: 0 var(--space-1); }
-.sd-side-menu-logo img { display: block; height: 44px; width: auto; }
+/* No display property here: the theme rules (.sd-logo-dark/.sd-logo-light)
+ * must keep control of which logo image is visible. */
+.sd-side-menu-logo img { height: 44px; width: auto; }
 .sd-side-menu-nav { display: flex; flex-direction: column; gap: var(--space-1); }
 .sd-side-menu-item {
   display: flex;
