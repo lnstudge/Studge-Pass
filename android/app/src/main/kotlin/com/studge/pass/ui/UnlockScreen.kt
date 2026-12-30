@@ -1,5 +1,6 @@
 package com.studge.pass.ui
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -13,15 +14,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
 import com.studge.pass.ui.theme.PrimaryButton
@@ -34,7 +39,23 @@ fun UnlockScreen(
     busy: Boolean,
     onUnlock: (password: String) -> Unit,
 ) {
-    var password by rememberSaveable { mutableStateOf("") }
+    // Plain remember, not rememberSaveable: the master password must never be
+    // written into Android's saved screen state (saved-state Bundle). Kotlin
+    // Strings also cannot be reliably wiped from memory once created (see
+    // docs/THREAT_MODEL.md), so the field is additionally cleared on lock and
+    // when the screen stops, to shorten the window the value exists at all.
+    var password by remember { mutableStateOf("") }
+    val activity = LocalActivity.current
+    DisposableEffect(activity) {
+        val owner = activity as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                password = ""
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose { owner?.lifecycle?.removeObserver(observer) }
+    }
 
     Column(
         modifier = Modifier
@@ -62,7 +83,13 @@ fun UnlockScreen(
                 keyboardType = KeyboardType.Password,
                 imeAction = ImeAction.Done,
             ),
-            keyboardActions = KeyboardActions(onDone = { if (!busy) onUnlock(password) }),
+            keyboardActions = KeyboardActions(
+                onDone = {
+                    if (password.isNotEmpty() && !busy) {
+                        onUnlock(password)
+                    }
+                },
+            ),
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
