@@ -16,6 +16,7 @@ import {
   LifeBuoy,
   MonitorSmartphone,
   Plus,
+  Search,
   Settings,
   Users,
   Vault as VaultIcon,
@@ -85,7 +86,11 @@ function middleColumn(selectedId: string | null) {
   return (
     <div className="sd-stack">
       <div className="sd-row">
-        <Input aria-label="Search your vault" placeholder="Search your vault" style={{ flex: 1 }} />
+        {/* Same search field as the app: magnifier inside the field. */}
+        <div className="sd-input-icon">
+          <Search size={16} aria-hidden="true" />
+          <Input aria-label="Search your vault" placeholder="Search your vault" />
+        </div>
         <IconButton label="Add item">
           <Plus size={18} />
         </IconButton>
@@ -126,6 +131,7 @@ const demoFields = [
 const detailLabels = {
   back: "Back",
   edit: "Edit",
+  editFull: "Edit login",
   delete: "Delete",
   reveal: "Reveal",
   hide: "Hide",

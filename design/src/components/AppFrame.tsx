@@ -114,6 +114,9 @@ export interface DetailPaneField {
 export interface DetailPaneLabels {
   back: string;
   edit: string;
+  /** Full accessible name of the edit button ("Edit login"); when given it
+   *  overrides the short visible text for screen readers (Part L4). */
+  editFull?: string;
   delete: string;
   reveal: string;
   /** Label of the hide button shown on a revealed field (Part L2). */
@@ -274,7 +277,7 @@ export function DetailPane({
         </Button>
       )}
       <div className="sd-detail-actions">
-        <Button size="sm" onClick={onEdit}>
+        <Button size="sm" onClick={onEdit} aria-label={labels.editFull}>
           {labels.edit}
         </Button>
         <Button size="sm" variant="danger-text" onClick={onDelete}>

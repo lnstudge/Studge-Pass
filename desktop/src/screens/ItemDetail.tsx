@@ -69,6 +69,9 @@ export function ItemDetail({
       labels={{
         back: t("detail.back"),
         edit: t("detail.edit"),
+        // Part L4: the visible button stays short ("Edit"); screen readers
+        // get the full name ("Edit login", "Edit card", ...).
+        editFull: t("detail.editFull", { kind: item.kind }),
         delete: t("detail.delete"),
         reveal: t("detail.reveal"),
         hide: t("detail.hide"),

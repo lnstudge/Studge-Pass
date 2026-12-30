@@ -134,3 +134,17 @@ test("keyboard focus is visible on nav entries and the search field", async ({ p
     )
     .not.toBe("rgba(0, 0, 0, 0)");
 });
+
+// Part L4 (PROMPT-2026-12-30c): the detail-pane tile is WHITE with dark
+// letters in both themes (design export: #FFFFFF tile, also in dark) — it
+// was the default lime-tinted avatar before the fix.
+for (const theme of ["light", "dark"] as const) {
+  test(`detail tile is white [${theme}]`, async ({ page }) => {
+    await openStory(page, "desktopframe--vault-detail", theme, 1280);
+    const bg = await page.evaluate(() => {
+      const el = document.querySelector(".sd-detail-pane-head .sd-avatar");
+      return el ? getComputedStyle(el).backgroundColor : "missing";
+    });
+    expect(bg).toBe("rgb(255, 255, 255)");
+  });
+}

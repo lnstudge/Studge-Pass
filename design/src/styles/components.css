@@ -112,6 +112,18 @@
   border-color: var(--color-accent-text);
 }
 .sd-input[aria-invalid="true"], .sd-select-trigger[aria-invalid="true"] { border-color: var(--color-critical); }
+
+/* Part L4 (2026-12-30): search field with the magnifier INSIDE the field,
+   as in the design (figma VaultList__vault / App__vault). The icon is
+   decorative (aria-hidden); the input keeps its own accessible name. */
+.sd-input-icon { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
+.sd-input-icon > svg {
+  position: absolute;
+  left: var(--space-3);
+  color: var(--color-fg-muted);
+  pointer-events: none;
+}
+.sd-input-icon > .sd-input { padding-left: var(--space-10); }
 /* E1: on a raised surface (card, dialog, sheet) the field is filled with the
    page background so it stays visible (figma: field inside the white Sheet has
    fill #F5F5F1, the page background). */
@@ -436,6 +448,17 @@
    generated monograms — never fetched site logos (privacy rule). */
 .sd-vault-row .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
 
+/* Part L4 (2026-12-30): narrow rows must not cut names off early when a
+   trailing badge is present. Measured at the 360px extension-popup width:
+   the "Flight bookings" title needed 111px but received 95px (rendered
+   "Flight booki..."). Inside a narrow list the row tightens its gaps,
+   inline padding and badge padding so the name keeps the room; every value
+   is a token. Covered by visual/narrow-rows.spec.ts. */
+@container (max-width: 360px) {
+  .sd-vault-row { gap: var(--space-2); padding-inline: var(--space-2); }
+  .sd-vault-row .sd-badge { padding-inline: var(--space-1); }
+}
+
 /* One rounded panel with inset dividers, as in Studge 2FA. Children are the
    rows themselves or role wrappers around them. */
 .sd-list {
@@ -445,6 +468,10 @@
   border-radius: var(--radius-l);
   border: 1px solid var(--color-line);
   background: var(--color-bg-raised);
+  /* Part L4: query container for the narrow-row rule below. The popup
+     stories set their width on a wrapper div, so a viewport media query
+     would not fire there — the query keys on the list's own width. */
+  container-type: inline-size;
 }
 .sd-list > * { position: relative; }
 .sd-list > * + *::before {
@@ -790,6 +817,11 @@
 /* Details column (right-hand pane). */
 .sd-detail-pane { display: flex; flex-direction: column; gap: var(--space-5); max-width: 580px; }
 .sd-detail-pane-head { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); text-align: center; }
+/* Part L4 (2026-12-30): the detail-pane tile is white with dark letters in
+   BOTH themes, like the row and hero-card tiles (design export: #FFFFFF
+   tile, also in dark). Letters stay locally generated monograms — never
+   fetched site logos (privacy rule). */
+.sd-detail-pane-head .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
 .sd-detail-pane-title {
   margin: var(--space-2) 0 0;
   font-size: var(--font-size-pane-title);

@@ -15,7 +15,7 @@
   },
   "vault": {
     "title": "Vault",
-    "search": "Search items…",
+    "search": "Search your vault",
     "empty": "No items yet",
     "emptyText": "Add one from the editor, or import from another manager. Everything is encrypted on this device first.",
     "add": "Add item",
@@ -34,6 +34,7 @@
   "detail": {
     "back": "Back",
     "edit": "Edit",
+    "editFull": "Edit {{kind}}",
     "delete": "Delete",
     "reveal": "Reveal",
     "hide": "Hide",

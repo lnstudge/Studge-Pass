@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge, Banner, EmptyState, HeroCard, IconButton, Input, ProgressBar, VaultListRow } from "@studge/design";
-import { Lock, Plus } from "lucide-react";
+import { Lock, Plus, Search } from "lucide-react";
 import type { ItemSummary } from "../lib/api";
 import { vaultRows } from "../lib/state";
 
@@ -40,15 +40,18 @@ export function VaultList({
   return (
     <section aria-label={t("vault.title")} className="sd-stack">
       <div className="sd-row">
-        <Input
-          aria-label={t("vault.search")}
-          placeholder={t("vault.search")}
-          value={query}
-          onChange={(e) => onQuery(e.target.value)}
-          onKeyDown={onKeyDown}
-          autoFocus
-          style={{ flex: 1, paddingLeft: 36 }}
-        />
+        {/* Part L4: the magnifier sits INSIDE the field, as in the design. */}
+        <div className="sd-input-icon">
+          <Search size={16} aria-hidden="true" />
+          <Input
+            aria-label={t("vault.search")}
+            placeholder={t("vault.search")}
+            value={query}
+            onChange={(e) => onQuery(e.target.value)}
+            onKeyDown={onKeyDown}
+            autoFocus
+          />
+        </div>
         <IconButton label={t("vault.add")} onClick={onAdd}>
           <Plus size={18} />
         </IconButton>
