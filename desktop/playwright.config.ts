@@ -4,6 +4,10 @@ import { defineConfig, devices } from "@playwright/test";
 // the onboarding screen without crashing and without console errors.
 export default defineConfig({
   testDir: "./visual",
+  // The mock-IPC preview shots run under playwright.preview.config.ts only
+  // (they need the --mode preview build); keep them out of this config,
+  // which serves the production build.
+  testIgnore: "**/preview-shots.spec.ts",
   timeout: 60_000,
   workers: 1,
   reporter: [["list"]],

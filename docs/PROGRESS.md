@@ -1793,3 +1793,67 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   `KT_LOG_PUBLIC_KEY` constant in `core/src/kt.rs` with its public key so
   clients verify STH signatures against the real log (D-1105, R-1101).
 
+
+## Part L (PR #148, feat/desktop-layout) — desktop layout secret handling + visual fixes (2026-12-30/31)
+
+Prompt: D:\dev\studge-vibe-notes\PROMPT-2026-12-30c.md, PART L (L1-L6).
+
+- **L1 — late async answers tied to item, field and unlock session.**
+  `UiState.session` increments on every unlock and lock; `status`,
+  `unlocked`, `items`, `select`, `revealRequest`, `revealed`, `totp`,
+  `copied` carry the session (+ item id, + field) they were requested in and
+  the reducer ignores stale answers. `App.tsx` mirrors the reducer state in
+  a ref updated synchronously on every dispatch, and `doCopy` re-checks
+  session + unlocked + selected item before `navigator.clipboard.writeText`
+  — a late copy after a lock never touches the clipboard, a late select
+  after a lock never leaves the lock screen. Tests written first, seen fail
+  pre-fix (6 reducer reproductions + 5 real-App reproductions).
+- **L2 — revealed secrets are per field.** `revealed` is now
+  `{ itemId, field, value }`; the DetailPane shows the value only in that
+  field (a card's number, CVV and PIN are independent), the eye button
+  toggles to a hide (EyeOff) button, and switching items / locking /
+  navigating / clearSecrets all clear it.
+- **L3 — tests at both levels.** Reducer level in `desktop/tests/state.test.ts`
+  (32 tests) and the real App component with deferred IPC answers in
+  `desktop/tests/late-answers.test.tsx` (6 tests).
+- **L4 — visual fixes.** Search magnifier inside the field (+ "Search your
+  vault" placeholder); detail tile white in both themes (was lime
+  rgb(229,243,201)/rgb(41,50,34)); edit button keeps visible "Edit" with
+  aria-label "Edit <kind>" (NOTE: the design export actually draws visible
+  "Edit login" — the prompt's finding was inverted; implemented per the
+  prompt's explicit instruction and flagged for the founder); narrow popup
+  rows with the Pinned badge no longer truncate names early (container
+  query on `.sd-list`; measured 111px needed vs 95px before, 123px after;
+  `design/visual/narrow-rows.spec.ts`).
+- **L5 — user name in the list summary, logins only (D-1320, R-1317).**
+  `ItemSummary.username` (Rust `Option<String>` gated on `ItemKind::Login`,
+  manual `Debug` redacts it; TS required `string | null`); rows and hero
+  card show it for logins, kind label otherwise. Never logged, cleared on
+  lock with the list, no other field added.
+- **L6 — real-App evidence images.** `desktop/preview.html` +
+  `src/devPreview/` render the REAL App with `@tauri-apps/api/mocks` and
+  demo data, built only with `vite build --mode preview` (outDir
+  `dist-preview`). `scripts/verify-no-mocks-in-release.mjs` proves the
+  release bundle contains no mock/demo markers (two-sided check: the
+  preview build must contain them). Images in
+  `docs/screenshots/phase-desktop-layout/`: `realapp-*-{light,dark}-{1080,760}.png`
+  (vault, detail, per-field reveal) and `sbs-L6-{light,dark}.png`
+  (design vs real app). Regenerate with
+  `STUDGE_UPDATE_GALLERY=1 pnpm --filter studge-desktop exec playwright test --config playwright.preview.config.ts`.
+- **Remaining differences vs the design** (all data/function-gated, listed
+  in the L6 commit and the PR): filter chips + filter button (no group
+  data; the app's "+" add button sits there instead), score rings and the
+  "Password strength" row (no per-item score data), site logos replaced by
+  monograms (privacy rule), one-time code hidden until clicked (design
+  shows it revealed), Website row static without chevron (no open-URL
+  function), Edit/Delete as small buttons instead of the design's centered
+  "Edit login" text link (Delete not drawn in the design; kept for
+  reachability), per-field eye+copy icons always visible (design draws
+  none on the password row), hero card without copy button/score ring, Lock
+  footer button not drawn in the design (reachability), tighter row dots.
+- **Checks**: desktop vitest 67 passed, design vitest 123 passed, design
+  Playwright 108 passed, desktop Playwright smoke 2 passed + preview shots
+  6 passed, tsc + eslint clean (desktop, design, extension), cargo check
+  --tests / clippy -D warnings / fmt --check clean on studge-desktop
+  (stable-x86_64-pc-windows-gnu), 2 new Rust tests pass,
+  `verify:no-mocks` PASS. Full workspace `pnpm -r lint` green.

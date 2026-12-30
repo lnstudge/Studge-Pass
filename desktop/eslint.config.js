@@ -1,7 +1,7 @@
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-  { ignores: ["dist/**", "src-tauri/**"] },
+  { ignores: ["dist/**", "dist-preview/**", "src-tauri/**"] },
   ...tseslint.configs.recommended,
   {
     rules: {
