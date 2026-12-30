@@ -1759,11 +1759,52 @@ changes. Sub-phases: 13a core-ffi + app shell, 13b autofill, 13c passkeys
 
 - An `AutofillService` provides fill and save; inline suggestions on
   Android 11+ (API 30), the classic dataset UI on API 28–29.
-- The origin always comes from the framework's `FillRequest` structure, never
-  from app-provided data; matching uses the same public-suffix matcher and
-  bundled sites dataset as the browser extension (D-1002).
+- Scope (founder-approved 13b): browser/WebView fills by web origin only.
+  Native-app (package-name) filling is deferred to issue #104 (app↔domain
+  association / Digital Asset Links design); TOTP fill to issue #105.
+- The web scheme (`ViewNode.getWebScheme`, API 28+) and web domain
+  (`getWebDomain`) in the `FillRequest` structure are **app-provided**:
+  any app can call `ViewStructure.setWebDomain()` on its own views, and
+  AOSP parses both the scheme and the domain out of that one string
+  (`AssistStructure.ViewNode.setWebDomain` sets `mWebScheme` and
+  `mWebDomain` from the app-supplied text — R-1301). They are therefore
+  never trusted on their own. The service fills only when all of these
+  hold (fail closed otherwise, compat-mode browsers included):
+  (1) the caller is a verified browser — the system-stamped
+  `structure.activityComponent` package is on the bundled browser
+  allowlist (D-1318, `docs/privileged-browsers.md`) and its signing
+  certificate SHA-256 matches a listed release signature, checked in the
+  service on every fill and save request and re-checked in
+  `AutofillAuthActivity` against the calling package passed in the
+  service's own immutable PendingIntent;
+  (2) the origin is resolved per field — each credential field's origin
+  comes from the nearest structure node carrying a web domain, and all
+  username + password fields must resolve to the SAME origin;
+  (3) the scheme is `http`/`https` and present on the same node as the
+  domain.
+- The origin is reconstructed as `scheme://domain/` and matched in Rust
+  core through the same public-suffix matcher as the browser extension
+  (D-0801), scheme-bound so an `https://` entry never fills on an
+  `http://` page. No matching logic lives in Kotlin.
+- A locked vault answers with one dataset carrying an authentication
+  intent plus a placeholder field value (AOSP requires at least one field
+  per dataset; the placeholder is never applied); no secrets appear in
+  any dataset before unlock. The auth UI (`AutofillAuthActivity`) is not
+  exported — only the service's immutable `PendingIntent` can launch it,
+  so no other app can start it with forged extras and harvest the
+  returned response. On unlock it returns the real `FillResponse` in
+  `AutofillManager.EXTRA_AUTHENTICATION_RESULT`; the framework replaces
+  the original response and re-shows the picker (AOSP never re-issues
+  `onFillRequest` after an auth activity — verified against
+  `Session.setAuthenticationResultLocked`). On any failure it returns
+  `RESULT_CANCELED` and nothing is filled.
+- Save requests offer an explicit confirmation activity (`FLAG_SECURE`)
+  which unlocks first when needed; nothing is saved without the user's
+  tap. Save drafts hand off in-process (bounded, expiring, single-use),
+  never in Intent extras or persisted storage.
 - No exported components except the autofill and credential provider
-  services, each guarded by its system signature permission.
+  services, each guarded by its system signature permission
+  (`BIND_AUTOFILL_SERVICE`).
 
 ### 12.4 Passkeys (sub-phase 13c)
 

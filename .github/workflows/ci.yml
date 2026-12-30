@@ -172,3 +172,443 @@ jobs:
         run: git diff --exit-code -- android/app/src/main/kotlin
       - name: Gradle build + unit tests
         run: cd android && ./gradlew --no-daemon assembleDebug testDebugUnitTest
+      # A2: the debug-only test-browser exception must be provably absent
+      # from release builds. Assemble release and assert the debug asset and
+      # the debug-only activity classes are not in the APK, while the
+      # bundled browser list is.
+      - name: Release build excludes the debug test-browser exception (A2)
+        run: |
+          cd android && ./gradlew --no-daemon assembleRelease
+          APK=$(ls app/build/outputs/apk/release/*.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::no release APK found under app/build/outputs/apk/release"
+            exit 1
+          fi
+          echo "checking release APK: $APK"
+          if unzip -l "$APK" | grep -q "debug_test_browser.json"; then
+            echo "::error::release APK contains the debug test-browser exception asset"
+            exit 1
+          fi
+          if unzip -l "$APK" | grep -q "privileged_browsers.json"; then
+            echo "release APK contains the bundled browser list: OK"
+          else
+            echo "::error::release APK is missing the bundled browser list"
+            exit 1
+          fi
+          for cls in TestBrowserActivity HostileFormActivity PendingIntentProbeActivity; do
+            if unzip -p "$APK" 'classes*.dex' | grep -q "$cls"; then
+              echo "::error::release APK contains debug-only class $cls"
+              exit 1
+            fi
+          done
+          echo "release APK excludes all debug-only autofill test components: OK"
+
+  android-emulator:
+    # ONE JOB PER TEST CLASS, each with a fresh emulator, so one class can
+    # never poison another through accumulated process state. Test count is
+    # unchanged apart from the added R-1301 hostile-app and A4
+    # pending-intent classes and the A2 auth-flow caller-gate test: the same
+    # 8 classes / 26 tests all still run
+    # and all are
+    # still required (fail-fast is false so every class reports; any leg
+    # failure fails the check).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - short: persistence
+            class: com.studge.pass.VaultPersistenceRegressionTest
+          - short: auth-flow
+            class: com.studge.pass.AutofillAuthFlowTest
+          - short: autofill-e2e
+            class: com.studge.pass.AutofillFlowsSmokeTest
+          - short: hostile-app
+            class: com.studge.pass.AutofillHostileAppTest
+          - short: pending-intent
+            class: com.studge.pass.AutofillPendingIntentTest
+          - short: realclock
+            class: com.studge.pass.AutofillAuthRealClockTest
+          - short: unlock-done
+            class: com.studge.pass.UnlockFormDoneActionTest
+          - short: saved-state
+            class: com.studge.pass.PasswordSavedStateTest
+    name: android emulator tests (${{ matrix.short }}, ubuntu-latest, KVM required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      # Align with ANDROID_HOME like the android job: AGP refuses to build
+      # when the two variables point at different SDKs.
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Rust toolchain (3 Android targets, SPEC 12.6)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo-ndk (pinned, matches docs/android-setup.md)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      # cmdline-tools 24.0 linux, pinned by URL + SHA-1 (same as the android job).
+      - name: Android cmdline-tools 24.0
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -sSL -o /tmp/cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+          echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  /tmp/cmdline-tools.zip" | sha1sum -c -
+          unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+      - name: Android SDK packages (+ emulator, API 34 x86_64 image — same as dev machine)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" \
+            "emulator" "system-images;android-34;google_apis;x86_64"
+      - name: Put Android tools on PATH
+        run: |
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+      # KVM is REQUIRED, not a slow fallback: without hardware acceleration
+      # the emulator is too slow to be a useful signal. Open /dev/kvm up and
+      # fail the job when it is not readable+writable.
+      - name: Require KVM hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm-ci.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sleep 2
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is not readable+writable; KVM is required for this job"
+            ls -l /dev/kvm || true
+            exit 1
+          fi
+          ls -l /dev/kvm
+      - name: Native libraries + Kotlin bindings + design tokens
+        run: pwsh -NoProfile -File ./scripts/android-build.ps1 -Toolchain stable
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
+      # The whole boot wait is bounded at 5 minutes; each adb call is bounded
+      # at 10 s so a half-up emulator cannot hang the step. On expiry the
+      # emulator log tail is printed before failing.
+      - name: Start emulator and wait for boot (5 minute bound)
+        run: |
+          echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
+          nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 \
+            > /tmp/emulator.log 2>&1 &
+          end=$((SECONDS+300))
+          while true; do
+            boot=$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [ "$boot" = "1" ]; then break; fi
+            if [ "$SECONDS" -ge "$end" ]; then
+              echo "::error::Emulator did not boot within 5 minutes; last emulator log lines:"
+              tail -40 /tmp/emulator.log
+              exit 1
+            fi
+            sleep 5
+          done
+          adb wait-for-device
+      - name: Steady the device (animations off, stay awake, unlocked)
+        run: |
+          # Window/transition/animator scales are read from the GLOBAL
+          # namespace; writing them to `system` is a silent no-op (proven by
+          # readback in the 13b diagnostics). Write all three to global and
+          # read back to confirm.
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          echo "readback: window=$(adb shell settings get global window_animation_scale | tr -d '\r') transition=$(adb shell settings get global transition_animation_scale | tr -d '\r') animator=$(adb shell settings get global animator_duration_scale | tr -d '\r')"
+          adb shell svc power stayon true || true
+          adb shell input keyevent 82
+          adb shell wm dismiss-keyguard || true
+      # Prove the keyboard works OUTSIDE our app before any test runs. Opens a simple text field (the dialer), locates the visible
+      # EditText through the accessibility tree (no blind coordinates), taps
+      # its centre, and waits bounded for the IME to report shown. On failure
+      # the emulator is restarted ONCE and the probe repeated; a second
+      # failure stops the job with "emulator keyboard not ready". That outcome
+      # is recorded and listed separately — it is not a test failure.
+      - name: Probe the keyboard outside our app (bounded, one restart)
+        run: |
+          # 3.1 (founder, 2026-12-27): evidence is saved on PASSING runs too,
+          # so a passing and a failing probe can be compared; and it is saved
+          # BEFORE anything that could wipe it (an emulator restart).
+          save_probe_evidence() {
+            local tag="$1"
+            local dir="/tmp/evidence/kb-probe-$tag"
+            mkdir -p "$dir"
+            adb shell logcat -d > "$dir/logcat.txt" 2>/dev/null || true
+            adb exec-out screencap -p > "$dir/screenshot.png" 2>/dev/null || true
+            adb shell dumpsys input_method > "$dir/input_method.txt" 2>/dev/null || true
+            adb shell dumpsys window > "$dir/window.txt" 2>/dev/null || true
+            adb shell dumpsys autofill > "$dir/autofill.txt" 2>/dev/null || true
+            adb shell uiautomator dump /sdcard/kb-probe-hierarchy.xml >/dev/null 2>&1 || true
+            adb pull /sdcard/kb-probe-hierarchy.xml "$dir/hierarchy.xml" >/dev/null 2>&1 || true
+            echo "probe evidence ($tag) saved to $dir: $(ls "$dir" 2>/dev/null | tr '\n' ' ')"
+          }
+          mkdir -p /tmp/evidence
+          PROBE_LOG=/tmp/evidence/kb-probe-log.txt
+          : > "$PROBE_LOG"
+          plog() { echo "$*" | tee -a "$PROBE_LOG"; }
+          # Evidence (2026-12-27): local fresh boot of the same
+          # google_apis image AND CI 518d3fe (autofill-e2e + persistence jobs
+          # red with "emulator keyboard not ready"): after every wipe the
+          # image runs a Google Play Services first-boot storm — logcat shows
+          # "ANR in com.google.android.gms" / "gms.persistent" /
+          # "com.google.android.as" with system_server at 48-78% kernel time
+          # and thousands of major page faults, and the focus window becomes
+          # "Application Not Responding: system". A probe running inside the
+          # storm times out. Wait BOUNDED for the storm to pass before
+          # probing: no ANR dialog focused and no new ANR for 15 s, at most
+          # 4 minutes. This is emulator setup, not a test-flow change.
+          wait_system_settled() {
+            local end=$((SECONDS+240))
+            while true; do
+              local anr_focus c1 c2
+              anr_focus=$(adb shell dumpsys window 2>/dev/null | grep -c "Application Not Responding" || true)
+              c1=$(adb shell logcat -d -s ActivityManager:E 2>/dev/null | grep -c "ANR in" || true)
+              sleep 15
+              c2=$(adb shell logcat -d -s ActivityManager:E 2>/dev/null | grep -c "ANR in" || true)
+              if [ "$anr_focus" = "0" ] && [ "$c1" = "$c2" ]; then
+                plog "system settled before probe (no ANR dialog, no new ANR for 15s)"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                plog "WARNING: system still ANR-ing after 240s (anr_focus=$anr_focus anvils=$c1->$c2); continuing — the restart path handles a hard wedge"
+                return 0
+              fi
+            done
+          }
+          dismiss_anr() {
+            # Evidence p3-run1 (local emulator, 2026-12-27): a cold boot can
+            # show "Process system isn't responding" over Settings; the
+            # hierarchy dump then finds no field. Dismiss ANR dialogs (tap
+            # "Wait") before probing, bounded.
+            end=$((SECONDS+90))
+            while true; do
+              adb shell uiautomator dump /sdcard/kb-anr.xml >/dev/null 2>&1 || true
+              line=$(adb shell cat /sdcard/kb-anr.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'text="Wait"')
+              if [ -z "$line" ]; then return 0; fi
+              coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
+              if [ -n "$coords" ]; then
+                set -- $coords
+                adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+                plog "ANR dialog dismissed (Wait tapped) — setup problem, not app proof"
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then return 1; fi
+              sleep 3
+            done
+          }
+          dismiss_anr || plog "WARNING: ANR dialog still present after 90s"
+          probe_keyboard() {
+            # Settings (not the dialer) and its search field, found by
+            # resource-id or class — never by text (3.1).
+            adb shell am start -a android.settings.SETTINGS >/dev/null 2>&1 || true
+            # Bounded wait for the Settings window instead of a fixed sleep.
+            end=$((SECONDS+20))
+            while true; do
+              adb shell dumpsys window 2>/dev/null | grep -q "mCurrentFocus=.*[Ss]ettings" && break
+              if [ "$SECONDS" -ge "$end" ]; then break; fi
+              sleep 1
+            done
+            if adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+              save_probe_evidence "already-shown"
+              return 0
+            fi
+            adb shell uiautomator dump /sdcard/kb-probe.xml >/dev/null 2>&1 || true
+            # sed split (3.1): tr '>' '>\n' read the wrong bounds.
+            line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'resource-id="[^"]*[Ss]earch[^"]*"')
+            if [ -z "$line" ]; then
+              line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'class="android.widget.EditText"')
+            fi
+            if [ -z "$line" ]; then
+              # Fallback (evidence p3-run1: this image's Settings homepage
+              # may show no EditText at all): the dialer's number field,
+              # found by class, with a bounded wait for its window.
+              plog "probe: no Settings field matched; dialer fallback used (setup note)"
+              adb shell am start -a android.intent.action.DIAL >/dev/null 2>&1 || true
+              end=$((SECONDS+15))
+              while true; do
+                adb shell dumpsys window 2>/dev/null | grep -q "mCurrentFocus=.*[Dd]ialer" && break
+                if [ "$SECONDS" -ge "$end" ]; then break; fi
+                sleep 1
+              done
+              adb shell uiautomator dump /sdcard/kb-probe.xml >/dev/null 2>&1 || true
+              line=$(adb shell cat /sdcard/kb-probe.xml 2>/dev/null | sed 's/></>\n</g' | grep -m1 'class="android.widget.EditText"')
+            fi
+            coords=$(echo "$line" | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p')
+            if [ -n "$coords" ]; then
+              plog "probe: tapping matched field: $(echo "$line" | grep -o 'resource-id="[^"]*"' | head -1) $(echo "$line" | grep -o 'class="[^"]*"' | head -1) bounds=$coords"
+              set -- $coords
+              adb shell input tap $(( ($1 + $3) / 2 )) $(( ($2 + $4) / 2 )) >/dev/null 2>&1 || true
+            else
+              plog "probe: no search field / EditText found in the hierarchy"
+            fi
+            end=$((SECONDS+45))
+            while true; do
+              if adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+                save_probe_evidence "shown"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                save_probe_evidence "timeout"
+                return 1
+              fi
+              sleep 2
+            done
+          }
+          close_settings_and_confirm_hidden() {
+            # 3.1: after the probe, close Settings and confirm the keyboard
+            # is hidden BEFORE the tests start.
+            adb shell input keyevent 4 >/dev/null 2>&1 || true
+            adb shell input keyevent 4 >/dev/null 2>&1 || true
+            adb shell am force-stop com.android.settings >/dev/null 2>&1 || true
+            end=$((SECONDS+15))
+            while true; do
+              if ! adb shell dumpsys input_method | grep -q "mInputShown=true"; then
+                echo "keyboard hidden after probe: yes"
+                return 0
+              fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                plog "SETUP FAILURE: keyboard still shown after closing Settings"
+                echo "::error::keyboard still shown after closing Settings (setup failure)"
+                save_probe_evidence "still-shown"
+                return 1
+              fi
+              sleep 1
+            done
+          }
+          restart_emulator() {
+            adb emu kill || true
+            sleep 5
+            nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
+              -gpu swiftshader_indirect -no-snapshot -memory 4096 \
+              > /tmp/emulator.log 2>&1 &
+            end=$((SECONDS+300))
+            while true; do
+              boot=$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+              if [ "$boot" = "1" ]; then break; fi
+              if [ "$SECONDS" -ge "$end" ]; then
+                echo "::error::emulator keyboard not ready (emulator did not reboot within 5 minutes)"
+                tail -40 /tmp/emulator.log
+                exit 1
+              fi
+              sleep 5
+            done
+            adb wait-for-device
+            adb shell settings put global window_animation_scale 0
+            adb shell settings put global transition_animation_scale 0
+            adb shell settings put global animator_duration_scale 0
+            adb shell input keyevent 82
+            adb shell wm dismiss-keyguard || true
+            wait_system_settled
+          }
+          wait_system_settled
+          echo "selected keyboard before probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+          if probe_keyboard; then
+            echo "keyboard probe: IME shown on first attempt"
+          else
+            echo "keyboard probe failed once; evidence already saved; restarting the emulator once"
+            save_probe_evidence "before-restart"
+            restart_emulator
+            if probe_keyboard; then
+              echo "keyboard probe: IME shown after one restart"
+            else
+              echo "::error::emulator keyboard not ready"
+              exit 1
+            fi
+          fi
+          close_settings_and_confirm_hidden || exit 1
+          echo "selected keyboard after probe: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+      # Record free memory, emulator RAM/CPU settings and the selected
+      # keyboard before and after the class.
+      - name: Record environment (before class)
+        run: |
+          echo "free memory: $(free -m | sed -n 2p)"
+          echo "cpus: $(nproc)"
+          echo "emulator cmdline: $(ps aux | grep -m1 '[e]mulator -avd' | grep -o '\-memory [0-9]*')"
+          echo "selected keyboard: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+      - name: Instrumented test class (${{ matrix.short }})
+        run: |
+          cd android
+          adb shell pm clear com.studge.pass || true
+          # 3.2: verbose autofill logging for the test run, so a phase-5
+          # timeout leaves framework evidence in logcat.
+          adb shell setprop log.tag.AutofillManager VERBOSE || true
+          adb shell setprop log.tag.AutofillService VERBOSE || true
+          adb shell setprop log.tag.AutofillSession VERBOSE || true
+          # D1: framework autofill log level verbose for the test run.
+          adb shell cmd autofill set log_level verbose || true
+          # D4 (2026-12-30): stop DeviceConfig settings pushes from landing
+          # mid-test. TEST ENVIRONMENT ONLY — the app is unchanged. Verified
+          # on the API 34 image: set exits 0, readback is exactly
+          # "persistent". Stop with a clear error if it was not accepted.
+          adb shell device_config set_sync_disabled_for_tests persistent
+          sync_disabled=$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')
+          echo "sync_disabled_for_tests readback: $sync_disabled"
+          if [ "$sync_disabled" != "persistent" ]; then
+            echo "::error::device_config set_sync_disabled_for_tests persistent was not accepted (readback: '$sync_disabled')"
+            exit 1
+          fi
+          ./gradlew --no-daemon connectedDebugAndroidTest \
+            -Pandroid.testInstrumentationRunnerArguments.class="${{ matrix.class }}"
+      # R-1301 hostile-app test diagnostics: the test writes its observations
+      # (offer observations, tap-focus state, dumpsys summary, the service's
+      # DEBUG-only boolean log lines — no origins, no ids, no secrets) to
+      # /sdcard/hostile-diagnostics.txt. Print it on every run, green or red,
+      # so a vacuous pass cannot hide a harness flaw. Other legs simply have
+      # no such file.
+      - name: Print hostile-app diagnostics (always)
+        if: always()
+        run: |
+          adb shell cat /sdcard/hostile-diagnostics.txt 2>/dev/null || echo "(no hostile diagnostics file for this leg)"
+      # D4: re-enable settings sync after the tests, also after a failure.
+      - name: Re-enable settings sync (D4, always)
+        if: always()
+        run: |
+          adb shell device_config set_sync_disabled_for_tests none || true
+          echo "sync_disabled_for_tests after: $(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')"
+      - name: Record environment (after class)
+        if: always()
+        run: |
+          echo "free memory: $(free -m | sed -n 2p)"
+          echo "selected keyboard: $(adb shell dumpsys input_method | grep -m1 mCurMethodId)"
+          echo "ime process alive: $(adb shell ps -A 2>/dev/null | grep -c inputmethod || true)"
+      # Evidence holds only throwaway test data: patterned test passwords,
+      # fake accounts and the test app's logcat on a wiped emulator.
+      - name: Collect failure evidence
+        if: failure()
+        run: |
+          mkdir -p /tmp/evidence
+          adb logcat -d > /tmp/evidence/logcat.txt 2>&1 || true
+          cp /tmp/emulator.log /tmp/evidence/emulator.log 2>/dev/null || true
+          adb exec-out screencap -p > /tmp/evidence/screenshot.png 2>/dev/null || true
+          # 3.2: on a timeout (or any failure) save dumpsys autofill,
+          # input_method and window plus the full view hierarchy.
+          adb shell dumpsys autofill > /tmp/evidence/dumpsys-autofill.txt 2>&1 || true
+          adb shell dumpsys input_method > /tmp/evidence/dumpsys-input_method.txt 2>&1 || true
+          adb shell dumpsys window > /tmp/evidence/dumpsys-window.txt 2>&1 || true
+          adb shell uiautomator dump /sdcard/failure-hierarchy.xml >/dev/null 2>&1 || true
+          adb pull /sdcard/failure-hierarchy.xml /tmp/evidence/hierarchy.xml >/dev/null 2>&1 || true
+          # D1: evidence captured INSIDE the test at the moment of a timeout
+          # (before any cleanup) persists on /sdcard; pull it now.
+          for d in $(adb shell ls /sdcard 2>/dev/null | grep '^timeout-evidence-' || true); do
+            adb pull "/sdcard/$d" /tmp/evidence/ >/dev/null 2>&1 || true
+          done
+          cp -r android/app/build/outputs/androidTest-results /tmp/evidence/androidTest-results 2>/dev/null || true
+          cp -r android/app/build/reports/androidTests /tmp/evidence/androidTest-reports 2>/dev/null || true
+          ls -la /tmp/evidence || true
+      - name: Upload evidence (pass and fail, D1)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-emulator-evidence-${{ matrix.short }}
+          path: /tmp/evidence
+          if-no-files-found: ignore
