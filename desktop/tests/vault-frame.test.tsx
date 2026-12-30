@@ -19,9 +19,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../src/lib/api", () => {
   const demoItems = [
-    { id: "1", kind: "login", title: "GitHub", favourite: true },
-    { id: "2", kind: "login", title: "Google", favourite: false },
-    { id: "3", kind: "note", title: "Wifi words", favourite: false },
+    { id: "1", kind: "login", title: "GitHub", favourite: true, username: "@alexchen" },
+    { id: "2", kind: "login", title: "Google", favourite: false, username: "alex@example.com" },
+    { id: "3", kind: "note", title: "Wifi words", favourite: false, username: null },
   ];
   const view = (id: string) => ({
     id,
@@ -151,9 +151,9 @@ beforeEach(() => {
   initI18n("en");
   vi.clearAllMocks();
   mocks.listItems.mockResolvedValue([
-    { id: "1", kind: "login", title: "GitHub", favourite: true },
-    { id: "2", kind: "login", title: "Google", favourite: false },
-    { id: "3", kind: "note", title: "Wifi words", favourite: false },
+    { id: "1", kind: "login", title: "GitHub", favourite: true, username: "@alexchen" },
+    { id: "2", kind: "login", title: "Google", favourite: false, username: "alex@example.com" },
+    { id: "3", kind: "note", title: "Wifi words", favourite: false, username: null },
   ]);
   mocks.itemView.mockImplementation(async (id: string) => ({
     id,

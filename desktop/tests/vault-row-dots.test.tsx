@@ -17,9 +17,9 @@ import type { ItemSummary } from "../src/lib/api";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const items: ItemSummary[] = [
-  { id: "1", kind: "login", title: "Demo Bank", favourite: false },
-  { id: "2", kind: "note", title: "Wifi words", favourite: false },
-  { id: "3", kind: "card", title: "Payment card", favourite: true },
+  { id: "1", kind: "login", title: "Demo Bank", favourite: false, username: null },
+  { id: "2", kind: "note", title: "Wifi words", favourite: false, username: null },
+  { id: "3", kind: "card", title: "Payment card", favourite: true, username: null },
 ];
 
 describe("desktop vault list dots (E3e)", () => {

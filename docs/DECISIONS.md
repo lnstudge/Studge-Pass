@@ -1718,3 +1718,32 @@ with the approved SPEC; the founder approves them by merging PR #47.
   may map only when a side-by-side shows no visible difference and WCAG AA
   still passes.
 - **Status:** Proposed (shared components PR; founder reviews before merge).
+
+## D-1320 — The vault list summary carries the user name for logins only
+
+- **Decision:** `list_items` (and the `add_item`/`update_item` results) now
+  include the item's **user name for login items only**; every other kind
+  returns null. The desktop vault rows and the hero card show it as the
+  subtitle (a login without a user name falls back to the kind label).
+  The user name is treated as **private data, not a secret**: it is never
+  logged (`ItemSummary` implements `Debug` manually and redacts the user
+  name), it is cleared on lock together with the rest of the list
+  (`locked` sets `items: []`), and **no other field** is added to the
+  summary — passwords, TOTP secrets, card numbers and notes never cross
+  in the list. Rendered as React text only (R-0708).
+- **Why:** the approved design (figma `VaultList__vault`, `App__vault`)
+  shows the user name under every login title in the rows and on the hero
+  card; without it the list cannot match the design. `item_view` already
+  returns the user name as a non-secret field, so the list carrying it
+  adds no new class of exposure — only a wider audience for data that is
+  already visible on the detail pane. Restricting it to logins keeps
+  cards/identity/note subtitles as kind labels (the design's
+  card/identity subtitles would need further fields, which this decision
+  explicitly does not add).
+- **Options considered:** (a) no user name in the list (rejected: the list
+  cannot match the approved design); (b) user name for every kind that
+  has one (rejected: scope creep beyond the design need and the founder's
+  "logins only" instruction); (c) fetch the user name lazily per row via
+  `item_view` (rejected: one IPC round-trip per visible row, and it would
+  load full item views for list rendering).
+- **Status:** Proposed (desktop layout PR; founder reviews before merge).

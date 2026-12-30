@@ -40,7 +40,7 @@ describe("ui state machine", () => {
   it("unlock moves to the vault screen with items and starts a new session", () => {
     const s = reducer(initialState, {
       type: "unlocked",
-      items: [{ id: "ab".repeat(16), kind: "login", title: "Example", favourite: false }],
+      items: [{ id: "ab".repeat(16), kind: "login", title: "Example", favourite: false, username: null }],
       session: 0,
     });
     expect(s.unlocked).toBe(true);
@@ -84,8 +84,8 @@ describe("ui state machine", () => {
 describe("phase 7 flows", () => {
   it("filterItems matches title and kind, case-insensitively", () => {
     const items = [
-      { id: "ab".repeat(16), kind: "login", title: "Demo Bank", favourite: false },
-      { id: "cd".repeat(16), kind: "note", title: "PAN card", favourite: false },
+      { id: "ab".repeat(16), kind: "login", title: "Demo Bank", favourite: false, username: null },
+      { id: "cd".repeat(16), kind: "note", title: "PAN card", favourite: false, username: null },
     ];
     expect(filterItems(items, "demo")).toHaveLength(1);
     expect(filterItems(items, "NOTE")).toHaveLength(1);
@@ -150,10 +150,10 @@ describe("phase 7 flows", () => {
   // repeated in the list; keyboard indices must line up with these rows.
   it("vaultRows splits the first favourite into the hero card", () => {
     const items = [
-      { id: "1", kind: "login", title: "GitHub", favourite: true },
-      { id: "2", kind: "login", title: "Google", favourite: false },
-      { id: "3", kind: "note", title: "Wifi words", favourite: false },
-      { id: "4", kind: "login", title: "Figma", favourite: true },
+      { id: "1", kind: "login", title: "GitHub", favourite: true, username: null },
+      { id: "2", kind: "login", title: "Google", favourite: false, username: null },
+      { id: "3", kind: "note", title: "Wifi words", favourite: false, username: null },
+      { id: "4", kind: "login", title: "Figma", favourite: true, username: null },
     ];
     const { featured, rows } = vaultRows(items, "");
     expect(featured?.id).toBe("1");
@@ -248,7 +248,7 @@ describe("Part L1 — late answers are tied to item, field and session", () => {
     s = reducer(s, { type: "locked" });
     s = reducer(s, {
       type: "items",
-      items: [{ id: "1", kind: "login", title: "GitHub", favourite: false }],
+      items: [{ id: "1", kind: "login", title: "GitHub", favourite: false, username: null }],
       session: 1,
     });
     expect(s.items).toHaveLength(0);

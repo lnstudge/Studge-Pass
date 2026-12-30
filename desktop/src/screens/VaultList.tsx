@@ -72,6 +72,8 @@ export function VaultList({
       {featured && (
         <HeroCard
           title={featured.title}
+          /* Part L5 / D-1320: user name for logins only. */
+          username={featured.kind === "login" ? featured.username ?? undefined : undefined}
           favourite
           pinnedLabel={t("vault.pinned")}
           dots={featured.kind === "login"}
@@ -105,7 +107,13 @@ export function VaultList({
             >
               <VaultListRow
                 title={item.title}
-                subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
+                /* Part L5 / D-1320: user name for logins only; every other
+                   kind keeps its kind label (no other field is added). */
+                subtitle={
+                  item.kind === "login" && item.username
+                    ? item.username
+                    : t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })
+                }
                 selected={item.id === selectedId || i === activeIndex}
                 dots={item.kind === "login"}
                 dotsLabel={t("vault.passwordHidden")}

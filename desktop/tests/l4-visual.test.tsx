@@ -48,8 +48,8 @@ import type { ItemSummary, ItemView } from "../src/lib/api";
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const items: ItemSummary[] = [
-  { id: "1", kind: "login", title: "GitHub", favourite: true },
-  { id: "2", kind: "login", title: "Google", favourite: false },
+  { id: "1", kind: "login", title: "GitHub", favourite: true, username: null },
+  { id: "2", kind: "login", title: "Google", favourite: false, username: null },
 ];
 
 const loginView: ItemView = {

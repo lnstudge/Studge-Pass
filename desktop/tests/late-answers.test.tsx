@@ -67,10 +67,10 @@ const DEMO_SECRET = "demo-only-password";
 const DEMO_TOTP = " demo-only-totp ";
 
 const demoItems = [
-  { id: "1", kind: "login", title: "GitHub", favourite: true },
-  { id: "2", kind: "login", title: "Google", favourite: false },
-  { id: "3", kind: "note", title: "Wifi words", favourite: false },
-  { id: "4", kind: "card", title: "Payment card", favourite: false },
+  { id: "1", kind: "login", title: "GitHub", favourite: true, username: "@alexchen" },
+  { id: "2", kind: "login", title: "Google", favourite: false, username: "alex@example.com" },
+  { id: "3", kind: "note", title: "Wifi words", favourite: false, username: null },
+  { id: "4", kind: "card", title: "Payment card", favourite: false, username: null },
 ];
 
 function demoView(id: string): ItemView {

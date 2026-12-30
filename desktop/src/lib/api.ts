@@ -14,6 +14,10 @@ export interface ItemSummary {
   kind: string;
   title: string;
   favourite: boolean;
+  /** User name for LOGINS only (D-1320); null for every other kind. Private
+   *  data: never logged, cleared on lock with the rest of the list. No other
+   *  field is added to the summary. */
+  username: string | null;
 }
 
 export interface InitInfo {
