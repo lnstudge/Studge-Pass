@@ -1691,7 +1691,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   forced-colors / prefers-contrast borders kept.
 - **Status:** Approved by founder (2026-12-30); revisit allowed.
 
-## D-1318 — Token corrections after founder review of D-1317 merges
+## D-1319 — Token corrections after founder review of D-1317 merges
 
 - **Decision:** (1) `font.size.secret` = 36px is added back. D-1317 merged
   the mockup's 36px secret display into the existing 39px (`3xl`); the
