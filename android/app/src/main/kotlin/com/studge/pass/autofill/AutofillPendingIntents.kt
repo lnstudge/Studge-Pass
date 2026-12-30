@@ -3,34 +3,40 @@ package com.studge.pass.autofill
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * PendingIntent factory for the autofill service (work-order step A4).
+ * PendingIntent factory for the autofill service (work-order step A4, fixed).
  *
- * The A4 bug: the service created its auth and save PendingIntents with one
- * FIXED request code per purpose plus FLAG_UPDATE_CURRENT, so a second open
- * request overwrote the first request's extras (origin, field ids, save id)
- * — two open requests could not coexist, and the first request could deliver
- * the second request's data.
+ * The A4 bug (fixed here): the service created its auth and save
+ * PendingIntents with one FIXED request code per purpose plus
+ * FLAG_UPDATE_CURRENT, so a second open request overwrote the first
+ * request's extras (origin, field ids, save id) — two open requests could
+ * not coexist, and the first request could deliver the second request's
+ * data.
  *
- * This commit is a behavior-preserving extraction: the constants below match
- * the previous inline code exactly, so the new tests
- * ([AutofillPendingIntentTest] instrumented, [AutofillPendingIntentsTest]
- * JVM) are RED against this behavior — that red run is the test-first
- * evidence for A4. The fix commit gives every request its own request code
- * and makes the PendingIntents one-shot + immutable.
+ * The fix: every request allocates its OWN request code from a monotonic
+ * allocator (starting at 2000; 1001-1003 stay reserved for the fixed-code
+ * intents elsewhere in the app) and every PendingIntent is one-shot +
+ * immutable with no FLAG_UPDATE_CURRENT, so no later request can overwrite
+ * an earlier one's extras and a sent PendingIntent cannot be replayed.
  */
 internal object AutofillPendingIntents {
 
-    const val REQUEST_AUTH = 1001
-    const val REQUEST_SAVE = 1002
+    /** 1001-1003 are used by fixed-code intents elsewhere; start above them. */
+    private const val FIRST_REQUEST_CODE = 2000
 
-    /** Matches the previous inline flags exactly (behavior-preserving). */
-    const val FLAGS: Int = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    private val nextRequestCode = AtomicInteger(FIRST_REQUEST_CODE)
+
+    /** One-shot + immutable; deliberately no FLAG_UPDATE_CURRENT (A4). */
+    const val FLAGS: Int = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+
+    /** Fresh request code per call; pure JVM (no Android dependency) for unit tests. */
+    internal fun allocateRequestCode(): Int = nextRequestCode.getAndIncrement()
 
     fun createAuth(context: Context, intent: Intent): PendingIntent =
-        PendingIntent.getActivity(context, REQUEST_AUTH, intent, FLAGS)
+        PendingIntent.getActivity(context, allocateRequestCode(), intent, FLAGS)
 
     fun createSave(context: Context, intent: Intent): PendingIntent =
-        PendingIntent.getActivity(context, REQUEST_SAVE, intent, FLAGS)
+        PendingIntent.getActivity(context, allocateRequestCode(), intent, FLAGS)
 }

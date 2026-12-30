@@ -6,10 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * JVM tests for the A4 PendingIntent factory contract. The flags test is RED
- * against the pre-fix behavior (fixed request codes + FLAG_UPDATE_CURRENT,
- * no FLAG_ONE_SHOT) — that red run is part of the A4 test-first evidence;
- * the fix commit makes it green and adds the request-code uniqueness test.
+ * JVM tests for the A4 PendingIntent factory contract (fixed behavior):
+ * one-shot + immutable flags, no FLAG_UPDATE_CURRENT, and a unique request
+ * code per request so two open requests can never overwrite each other.
  */
 class AutofillPendingIntentsTest {
 
@@ -30,5 +29,15 @@ class AutofillPendingIntentsTest {
             0,
             AutofillPendingIntents.FLAGS and PendingIntent.FLAG_UPDATE_CURRENT,
         )
+    }
+
+    @Test
+    fun requestCodesAreUniqueAndMonotonicPerRequest() {
+        // A4: two open requests must never share a request code, otherwise
+        // the later PendingIntent would overwrite the earlier one's extras.
+        val first = AutofillPendingIntents.allocateRequestCode()
+        val second = AutofillPendingIntents.allocateRequestCode()
+        assertTrue("each request needs its own request code (A4)", first != second)
+        assertTrue("request codes increase monotonically", second > first)
     }
 }
