@@ -1393,6 +1393,13 @@ only old keys), writes fail with "no current vault key" — a distinct error
 from damaged data. A client never tries one key after another and never
 guesses.
 
+The target design for turning removal on — the rotation payload naming the
+introduced and all retired key ids, the write-key rule, the signed revocation
+record (R-0107/R-0120), the retired-key rule, new-member key hand-over and
+the confirmed breakage list — is proposed in
+`docs/proposals/member-removal.md` (2026-12-29). Removal stays OFF until it
+is built and tested.
+
 ### 9.6 Invites
 
 An invite is a **link plus a one-time code sent by a different channel** (link
