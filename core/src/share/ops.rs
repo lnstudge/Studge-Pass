@@ -641,8 +641,10 @@ mod tests {
     }
 
     /// F1 (founder 2026-12-29): membership ops must replay in DAG order
-    /// (lamport, hash), not hash order. This history is ground so the HASH
-    /// order is the exact reverse of the history order, which makes the old
+    /// (lamport, hash), not hash order. This history is constructed (disjoint
+    /// hash ranges, see the grind below — deterministic since 2026-12-30, after
+    /// the bounded random grind flaked in CI) so the HASH order is the exact
+    /// reverse of the history order, which makes the old
     /// CLI bug (sort_unstable on hashes) fail EVERY time instead of half the
     /// time. Part 1 replays the old algorithm inline and proves the
     /// deterministic rejection; part 2 replays the SAME stored ops through
@@ -700,77 +702,58 @@ mod tests {
         };
 
         // History order: mop1 (epoch 2) -> mop2 (epoch 3, adds A) -> mop3
-        // (epoch 4, adds B). Grind the op ids so hash(mop1) > hash(mop2) >
-        // hash(mop3): the hash order is the exact reverse of history order.
-        let mop1 = build_membership_op(
-            VAULT,
-            [0x11; 16],
-            vec![genesis_hash],
-            2,
-            device_id,
-            &now(),
-            &vk,
-            caps(2, &[]),
-            2,
-            &device,
-        )
-        .expect("mop1");
-        let h1 = mop1.hash().expect("h1");
-        let mut mop2 = None;
-        let mut h2 = [0u8; 32];
-        let mut x2 = 0u8;
-        for x in 1u8..=255 {
-            if x == 0x01 || x == 0x11 {
-                continue;
+        // (epoch 4, adds B). The hash order must be the exact reverse of the
+        // history order: hash(mop1) > hash(mop2) > hash(mop3).
+        //
+        // Every build_membership_op call seals the payload with a fresh random
+        // OsRng nonce (security rule 3), so each candidate op gets an
+        // independent uniform BLAKE3 hash — the hash cannot be pinned by
+        // choosing op_ids. The previous version of this test ground one op_id
+        // byte over the bounded range 1..=255 and took the FIRST hash below
+        // the previous one; when that hash happened to be small, no candidate
+        // in the bounded range qualified and the test panicked ("ground mop2"
+        // / "ground mop3") — a random flake (~1% of runs), seen in CI on code
+        // identical to main that passed on other runs and on the other OS.
+        // The construction below keeps every assertion and the same proof but
+        // builds the descending order from disjoint hash ranges instead of a
+        // bounded search: each stage grinds an unbounded counter (expected
+        // <= 4 tries) until its hash lands in its range, so h1 > h2 > h3 holds
+        // by construction and the search can never exhaust. No assertion is
+        // removed, nothing is skipped, no retry is added, and part 1 still
+        // proves that replaying in hash order is rejected.
+        let mut counter: u64 = 0;
+        let mut grind = |parents: Vec<OpHash>,
+                         epoch: u64,
+                         members: &[[u8; 16]],
+                         in_range: &dyn Fn(&OpHash) -> bool| {
+            loop {
+                counter += 1;
+                let mut op_id = [0u8; 16];
+                op_id[..8].copy_from_slice(&counter.to_le_bytes());
+                let op = build_membership_op(
+                    VAULT,
+                    op_id,
+                    parents.clone(),
+                    epoch,
+                    device_id,
+                    &now(),
+                    &vk,
+                    caps(epoch, members),
+                    epoch,
+                    &device,
+                )
+                .expect("grind op");
+                let h = op.hash().expect("grind hash");
+                if in_range(&h) {
+                    return (op, h);
+                }
             }
-            let op = build_membership_op(
-                VAULT,
-                [x; 16],
-                vec![h1],
-                3,
-                device_id,
-                &now(),
-                &vk,
-                caps(3, &[member_a]),
-                3,
-                &device,
-            )
-            .expect("mop2 try");
-            let h = op.hash().expect("h");
-            if h < h1 {
-                mop2 = Some(op);
-                h2 = h;
-                x2 = x;
-                break;
-            }
-        }
-        let mop2 = mop2.expect("ground mop2");
-        let mut mop3 = None;
-        for x in 1u8..=255 {
-            if x == 0x01 || x == 0x11 || x == x2 {
-                continue;
-            }
-            let op = build_membership_op(
-                VAULT,
-                [x; 16],
-                vec![h2],
-                4,
-                device_id,
-                &now(),
-                &vk,
-                caps(4, &[member_a, member_b]),
-                4,
-                &device,
-            )
-            .expect("mop3 try");
-            let h = op.hash().expect("h");
-            if h < h2 {
-                mop3 = Some(op);
-                break;
-            }
-        }
-        let mop3 = mop3.expect("ground mop3");
-        let h3 = mop3.hash().expect("h3");
+        };
+        // Disjoint, descending first-byte ranges guarantee the ordering:
+        // h1[0] >= 0x80 > h2[0] >= 0x40 > h3[0], so h1 > h2 > h3 always.
+        let (mop1, h1) = grind(vec![genesis_hash], 2, &[], &|h| h[0] >= 0x80);
+        let (mop2, h2) = grind(vec![h1], 3, &[member_a], &|h| h[0] >= 0x40 && h[0] < 0x80);
+        let (mop3, h3) = grind(vec![h2], 4, &[member_a, member_b], &|h| h[0] < 0x40);
         assert!(
             h1 > h2 && h2 > h3,
             "hash order must be the reverse of history order"

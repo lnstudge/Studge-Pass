@@ -2,4 +2,7 @@
 <resources>
 
     <style name="Theme.StudgePass" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- Save-confirmation dialog (13b); content is Compose (StudgeTheme). -->
+    <style name="Theme.StudgePass.SaveDialog" parent="android:Theme.Material.Light.NoActionBar" />
 </resources>

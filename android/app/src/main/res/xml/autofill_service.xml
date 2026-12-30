@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Autofill service metadata (13b, SPEC §12.3). settingsActivity lets the
+     system's autofill settings screen link back to the app. -->
+<autofill-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="com.studge.pass.MainActivity" />
