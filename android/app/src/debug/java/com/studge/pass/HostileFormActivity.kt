@@ -27,7 +27,9 @@ import android.widget.LinearLayout
  *
  * The form is built the way a real hostile app would build it to maximise
  * the chance of an offer: explicit autofill hints, explicit
- * IMPORTANT_FOR_AUTOFILL_YES, focusable fields with real layout size.
+ * IMPORTANT_FOR_AUTOFILL_YES on the fields AND on the domain-claiming
+ * container (AOSP only captures important nodes), focusable fields with
+ * real layout size.
  *
  * The claimed origin is the loopback test origin the instrumented test saves
  * its throwaway login under. No network is involved — the attack needs no
@@ -52,6 +54,16 @@ class HostileFormActivity : Activity() {
         super.onCreate(savedInstanceState)
         val density = resources.displayMetrics.density
         val root = WebDomainClaimingLayout(this)
+        // AOSP flattens views that are not important for autofill out of the
+        // captured structure: ViewGroup.populateChildrenForAutofill recurses
+        // through a non-important ViewGroup WITHOUT calling its
+        // dispatchProvideAutofillStructure, so a setWebDomain() call on such
+        // a container never reaches the service (verified 2026-12-30: the
+        // first simulation stamped a non-important container and the service
+        // logged hasOrigin=false on every hostile request while the positive
+        // control filled normally). A real hostile app marks its form
+        // container important — the claim must sit on a CAPTURED node.
+        root.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
         root.orientation = LinearLayout.VERTICAL
         val pad = (16 * density).toInt()
         root.setPadding(pad, pad, pad, pad)
@@ -102,7 +114,9 @@ class HostileFormActivity : Activity() {
 /**
  * Ordinary view container that stamps an app-chosen web domain onto its own
  * autofill node — the exact R-1301 primitive. Any app can do this on its own
- * views; only a verified browser may be trusted when it does.
+ * views; only a verified browser may be trusted when it does. The container
+ * must be important for autofill (the activity sets that) or AOSP flattens
+ * it out of the captured structure and the claim never lands.
  */
 class WebDomainClaimingLayout(context: Context) : LinearLayout(context) {
 
