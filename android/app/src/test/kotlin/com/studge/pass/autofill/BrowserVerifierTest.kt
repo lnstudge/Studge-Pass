@@ -21,6 +21,12 @@ class BrowserVerifierTest {
             "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
         const val OTHER_FP =
             "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        const val SILK_RELEASE_FP_1 =
+            "2F:19:AD:EB:28:4E:B3:6F:7F:07:78:61:52:B9:A1:D1:4B:21:65:32:03:AD:0B:04:EB:BF:9C:73:AB:6D:76:25"
+        const val SILK_RELEASE_FP_2 =
+            "70:D5:68:EC:6A:E6:F3:38:BC:1A:63:99:A6:53:7E:E0:69:08:CA:1D:72:FB:8F:F0:48:74:AB:95:43:3B:25:0E"
+        const val SILK_USERDEBUG_FP =
+            "7C:AC:39:19:37:98:1B:61:34:BD:CE:1F:D9:83:4C:25:31:81:F5:AB:F9:1D:ED:60:78:21:0D:0F:91:AC:E3:60"
         const val TEST_BROWSER_COMPONENT = "com.studge.pass/com.studge.pass.TestBrowserActivity"
     }
 
@@ -49,7 +55,7 @@ class BrowserVerifierTest {
     @Test
     fun bundledListParsesToRealBrowsersOnly() {
         val entries = BrowserVerifier.parseList(bundledListFile().readText())
-        assertEquals(56, entries.size)
+        assertEquals(57, entries.size)
         val chrome = entries.first { it.packageName == CHROME }
         assertEquals(setOf(CHROME_RELEASE_FP), chrome.fingerprints)
         // No debug/test packages and no userdebug signatures made it in.
@@ -58,6 +64,19 @@ class BrowserVerifierTest {
         assertFalse(entries.any { it.packageName == "com.fido.fido2client" })
         assertFalse(entries.any { it.packageName.endsWith(".debug") })
         assertFalse(entries.any { it.packageName == "com.google.android.apps.chrome" })
+    }
+
+    @Test
+    fun bundledListContainsAmazonSilkWithReleaseFingerprintsOnly() {
+        // A1: com.amazon.cloud9 is Amazon's Silk browser (was wrongly
+        // excluded as "AWS Cloud9 IDE"). It must be allowlisted with its
+        // release fingerprints from the same Google source file, and its
+        // userdebug fingerprint must not be honored.
+        val entries = BrowserVerifier.parseList(bundledListFile().readText())
+        val silk = entries.firstOrNull { it.packageName == "com.amazon.cloud9" }
+            ?: throw AssertionError("com.amazon.cloud9 (Amazon Silk) missing from the bundled list")
+        assertEquals(setOf(SILK_RELEASE_FP_1, SILK_RELEASE_FP_2), silk.fingerprints)
+        assertFalse(silk.fingerprints.contains(SILK_USERDEBUG_FP))
     }
 
     @Test

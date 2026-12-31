@@ -55,7 +55,7 @@ object BrowserVerifier {
      * repo file against this pin (the CI tamper check).
      */
     const val PINNED_LIST_SHA256 =
-        "42d64a0a6338d37affeebf1b7fe7398d19c1b6f2ffd11a5664eb3ce13f7d26b4"
+        "9f5c154e77af46a07f1bc7346a569cafa4a37ee7f8d5377a4499a6e2e1b633db"
 
     /** One allowlisted browser: package name + accepted release fingerprints. */
     data class BrowserEntry(val packageName: String, val fingerprints: Set<String>)
