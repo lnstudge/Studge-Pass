@@ -1964,3 +1964,36 @@ with the approved SPEC; the founder approves them by merging PR #47.
   error, passing post-fix; asserts the new error, the locked session, and
   that the live vault is the restored backup).
 - **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0623 — The stale-history write guard lives inside the store, not in its callers
+
+- **Decision:** (B1 of 2026-12-30c; recorded here in the B6 docs pass — the
+  code landed in 047126d before this entry existed.) The check that refuses
+  an op or head write based on REPLACED history is enforced inside the store
+  itself, not only in `commit_sync_point`'s callers: `put_op` verifies every
+  parent exists in the SAME transaction as the insert (an idempotent
+  re-store of an identical op is a no-op checked first), `put_head` verifies
+  every op the head names, and `commit_sync_point` checks both the batched
+  ops' parents and the head tips in its guard phase — in the SQLite store
+  AND the memory store. A violating write fails with `CoreError::UnknownParent`
+  and writes nothing. All seven production writers (CLI add_login, CLI share
+  add, desktop share_add_member, core-ffi commit_op and import_store_into,
+  core-wasm commit_op and import_store_inner) additionally write op + head
+  through `commit_sync_point` in ONE transaction, so the op and the head that
+  names it can never land in different transactions. Because the guard is in
+  the store, no present or future caller can forget it — visibility/type
+  level enforcement, not a comment. By design NOT guarded: the core-internal
+  single-transaction replace primitives `replace_rebuilt_ops` (sync-engine
+  clock-held rebuild, replaces a known op set) and `commit_removal` (K3
+  member removal, currently OFF, no production caller) — they are atomic
+  replace primitives with their own invariants, not append paths.
+- **Why:** the founder reproduced a save lost when a restore replaced the
+  history between a writer's read and write phases (the writer's new op
+  named parents that no longer existed). Guarding only `commit_sync_point`
+  left every direct `put_op`/`put_head` caller unprotected; guarding only
+  the callers left the next caller one forgot away from the same bug.
+  Race tests with a real second writer seen failing pre-fix: the real CLI
+  binary (`add_login_refuses_a_write_based_on_replaced_history`), desktop
+  share add, core-ffi commit_op + import_store, core-wasm commit_op, and
+  store-level guard tests for both stores.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.

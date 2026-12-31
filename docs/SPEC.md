@@ -1678,7 +1678,7 @@ keys only after the waiting period), `GET /v1/emergency/pending`.
 - The relay validates every signature against the account record / KT pins and
   never stores a pad, `S`, a confirmation code, or a request private key.
 
-### 10.12 Verified local backup before first sync (S3, D-0610–D-0618)
+### 10.12 Verified local backup before first sync (S3, D-0610–D-0623)
 
 The desktop keeps a one-time **verified local backup** of `studge.db`, made
 before the first sync and before any local vault is replaced (sync design §9,
@@ -1691,7 +1691,10 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
   to a unique `studge-backup-<timestamp>-<random>.db` name. An older backup is
   never overwritten. The file holds only what the vault DB already stores
   encrypted (D-0306). The existing `recovery_kit_confirmed` flag must be set
-  first — the required input the later screen collects.
+  first — the required input the later screen collects. A vault with orphan
+  ops (parents missing from the store) still backs up: the orphans are
+  reported by hash-hex id in the result and the verification record and stay
+  in the file, never dropped or deleted (D-0619).
 - **Verification (B2):** the finished file is reopened read-only and must pass
   SQLite `integrity_check`, the schema-version check, opening with the
   unlocked vault's keys (same account: the bundle unwraps with the session's
@@ -1704,10 +1707,17 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
 - **Restore (B3, D-0616):** the backup is verified first with the same checks
   on a working copy (the original file is never modified; an older schema
   migrates there, a newer one is refused). The present vault is kept as
-  `studge.db.pre-restore-<timestamp>-<random>` (never auto-deleted), made with
-  the same snapshot + flush + verify as a backup — if the present vault is too
-  damaged for that, a byte-for-byte copy is flushed and compared with the
-  source and the result says so (`kept_copy_method`, D-0617). The restore then
+  `studge.db.pre-restore-<timestamp>-<random>` (never auto-deleted), made
+  through the SAME locked connection as a snapshot + flush + verify — while
+  the restore holds the lock, no code path opens the live file (or its
+  `-wal`/`-shm`) through a second handle, not `std::fs` and not a second
+  connection, because closing any handle would drop the process's POSIX
+  fcntl locks (D-0620). If the present vault is too damaged even for that
+  snapshot, the restore is REFUSED before anything is touched
+  (`PresentVaultUncopyable`); the kept-copy method is reported
+  (`SnapshotVerified` / `SnapshotUnverified` — content not verified, said
+  so — D-0617). A byte-for-byte `std::fs` copy happens only where NO lock is
+  held (D-0620). The restore then
   overwrites the live database's CONTENT through SQLite's backup API while
   holding SQLite's own EXCLUSIVE lock on it (no file is renamed): every writer
   — this process or another such as the CLI — is kept out for the whole
@@ -1718,9 +1728,50 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
   and a failed rollback returns `RollbackFailed` naming the kept file. A
   failed overwrite leaves the live database unchanged. A different account or
   vault is refused, path-like file names are refused, and a present vault that
-  cannot be opened at all refuses the restore with a named byte copy
-  (`PresentVaultUnreadable`, D-0618). `unlock` never creates a new empty
-  database when the config already names an account (`VaultFileMissing`).
+  cannot be opened at all refuses THIS restore with a named byte copy
+  (`PresentVaultUnreadable`, D-0618) — the no-openable-vault path below is the
+  way out for exactly that case. `unlock` never creates a new empty
+  database when the config already names an account (`VaultFileMissing`) and
+  maps open failures to clear errors (`VaultFileNewerSchema` / `VaultBusy` /
+  `VaultFileUnreadable`, never a bare `Internal`).
+- **Op and head write guard (2026-12-30c B1, D-0623):** every op and head
+  write goes through `commit_sync_point` in ONE transaction, and the
+  stale-history check lives inside the store itself — `put_op` verifies every
+  parent exists in the same transaction as the insert, `put_head` verifies
+  every op the head names, `commit_sync_point` checks batched parents and
+  head tips (SQLite and memory stores). A write based on replaced history
+  fails with `UnknownParent` (`VaultChangedUnderneath` at the CLI/FFI/wasm/
+  desktop edges) and writes nothing, so no present or future caller can
+  forget the check. All seven production writers (CLI add_login and share
+  add, desktop share_add_member, core-ffi commit_op and import_store_into,
+  core-wasm commit_op and import_store_inner) are routed through it;
+  race-tested with a real second writer. By design not guarded: the
+  core-internal atomic replace primitives `replace_rebuilt_ops`
+  (sync-engine clock-held rebuild) and `commit_removal` (K3 member removal,
+  OFF).
+- **Restore without an openable vault (2026-12-30c B4, D-0621):** when the
+  present vault file is missing or cannot be opened at all,
+  `restore_backup_without_vault` restores a verified backup with only the
+  backup file name + master password + Secret Key — no unlocked session, no
+  openable vault. It verifies the WHOLE backup on a working copy before
+  anything changes (integrity, schema, account match against the config,
+  credential unwrap, full history with the derived account key), refuses
+  when the present vault can still be opened (`PresentVaultOpenable` — the
+  normal restore keeps stronger guarantees) and when the present file has a
+  newer schema, keeps a byte-for-byte copy of any existing file named in the
+  result, removes stale `-wal`/`-shm`/`-journal`, and installs by atomic
+  rename. Because the present vault could not be read, newest-ness is
+  UNPROVABLE — the result states it (`newest_proven: false`) and applies the
+  known server-head rules. `init` refuses when the config already names an
+  account (`AccountExists`, desktop and CLI) — creating a second account
+  would orphan the existing vault.
+- **Refresh failure after a finished restore (2026-12-30c B5, D-0622):** once
+  the overwrite and the post-verify have succeeded, the live vault IS the
+  restored backup; if refreshing the in-memory session then fails, the
+  restore returns `RestoredUnlockAgain` ("the vault was restored from the
+  backup, but the session could not be refreshed; please unlock again") and
+  locks the session — never a generic error that reads as "the restore
+  failed".
 - **Server head across restore (B4):** the newest known server head
   (`pinned_head`, §6.9) survives the restore, kept separate from the local
   head; pins that cannot be ordered (a possible fork) refuse the restore. After
@@ -1733,7 +1784,8 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
 - **Guard (B5, D-0614):** `require_verified_backup` is the one function the
   later sync code must call before the first sync or any local-vault
   replacement; it re-verifies the recorded backup file standalone against its
-  record AND requires the backup to contain every op now in the live vault,
+  record (including the recorded orphan-op ids, D-0619) AND requires the
+  backup to contain every op now in the live vault,
   otherwise `NewBackupNeeded`.
 - **Full disk (B9):** a write that cannot grow the database (SQLITE_FULL) maps
   to the clear error `StorageFull` in both the backup and the restore; the
