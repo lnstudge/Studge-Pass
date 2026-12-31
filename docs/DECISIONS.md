@@ -1669,3 +1669,73 @@ with the approved SPEC; the founder approves them by merging PR #47.
   key); trying each known key until one opens (rejected: ambiguous errors that
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
+
+## D-0609 — Desktop copy: the Rust side owns the OS clipboard and clears it hash-compared (S3 C1)
+
+- **Decision:** item-field copies no longer cross into the webview.
+  `copy_item` decrypts the field, writes it to the OS clipboard from the
+  Rust side (arboard), and returns no plaintext. Per copy the app arms a
+  random 32-byte key (OsRng via `studge_core::crypto::random`) plus the
+  BLAKE3 keyed hash of the copied text; a countdown thread (the configured
+  `clipboard_seconds`) clears the clipboard only if its current text still
+  hashes to the same value under that key, compared in constant time
+  (subtle `ct_eq`) — the same pattern as the CLI's `clear_clipboard.rs`.
+  A newer copy supersedes older timers (epoch counter), and lock plus quit
+  (window CloseRequested / RunEvent::ExitRequested) clear best-effort with
+  the same compare, so a later copy by the user — in Studge or in any other
+  app — is never wiped. React state keeps only the field name and the
+  countdown, never the value.
+- **Why:** the UI promised "clipboard clears in 30s" but only React state
+  was cleared; the password stayed on the OS clipboard indefinitely (S3
+  review finding, true on main). A keyed hash means the recognition key is
+  never stored next to a usable verifier, and the constant-time compare
+  follows AGENTS.md rule 5.
+- **Options considered:** clearing from JS at countdown end (rejected: the
+  webview cannot reliably read the clipboard back to compare, and a blind
+  `writeText("")` would wipe a later user copy); a detached helper process
+  like the CLI (rejected: an in-process thread is simpler and testable);
+  clearing unconditionally on lock/quit (rejected: would destroy a copy the
+  user made elsewhere after ours).
+- **Status:** Approved by founder (S3 work order 2026-12-30, part C1).
+  Code: 979dea6.
+
+## D-0610 — Secret clipboard writes are marked so history and cloud sync skip them (S3 C2)
+
+- **Decision:** every secret write through the desktop clipboard guard marks
+  the clip so clipboard history and cloud synchronization skip it, using
+  each platform's documented or de-facto mechanism via arboard's safe
+  builder API:
+  - **Windows:** the registered formats `CanIncludeInClipboardHistory` and
+    `CanUploadToCloudClipboard`, each set to the serialized 0 DWORD
+    (RegisterClipboardFormat + SetClipboardData). Documented by Microsoft:
+    https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+    ("Clipboard Formats"). Enforced by the Windows shell: the clip does not
+    enter Win+V history and is not synced to the user's other devices. The
+    same page documents `ExcludeClipboardContentFromMonitorProcessing`
+    (also hides the clip from monitoring software); not set today —
+    possible strengthening, founder to decide.
+  - **macOS:** `org.nspasteboard.ConcealedType` (nspasteboard.org community
+    standard, the mechanism Apple's own Passwords app uses) via arboard's
+    `SetExtApple::exclude_from_history`. Honest limit: honored by
+    well-behaved third-party managers, NOT enforced by the OS against
+    arbitrary software; arboard does not set
+    `NSPasteboard ... .currentHostOnly`, so Universal Clipboard (Handoff)
+    sync is not excluded today — open follow-up.
+  - **Linux:** the `x-kde-passwordManagerHint` MIME type via arboard's
+    `SetExtLinux::exclude_from_history` — the most widely adopted
+    convention, honored by participating clipboard managers (KDE and
+    others). Honest limit: not OS-enforced; X11 has no protocol-level
+    mechanism at all, and managers that ignore the hint still capture the
+    clip. The hash-compared timed clear (D-0609) remains the only
+    guaranteed mitigation there.
+- **Why:** a timed clear removes the CURRENT clip but cannot retract what a
+  history manager or cloud sync already captured; marking at write time is
+  the only way to keep the secret out of those stores in the first place.
+- **Options considered:** Windows-only marking (rejected: arboard offers
+  the macOS/Linux conventions too, at no cost); also setting
+  `ExcludeClipboardContentFromMonitorProcessing` on Windows (deferred:
+  beyond the work order's named formats; recorded here for the founder).
+- **Status:** Approved by founder (S3 work order 2026-12-30, part C2).
+  Verified on Windows by a real-clipboard test asserting both registered
+  formats are present with the 0 DWORD after a secret write and absent
+  after a plain write (clipboard.rs ignored test, run locally).

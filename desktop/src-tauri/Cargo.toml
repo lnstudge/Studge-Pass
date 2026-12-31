@@ -42,3 +42,9 @@ test-keystore = []
 
 [dev-dependencies]
 tempfile = "3.23.0"
+
+# S3 C2 test-only: verify the Windows history/cloud exclusion formats are
+# really set on a secret write (safe wrappers; already in the tree via
+# arboard, pinned to the same version).
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+clipboard-win = "5.4.3"

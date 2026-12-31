@@ -7,6 +7,11 @@
 //! ONLY if its current text still hashes to the same value (constant-time
 //! compare), so a later copy by the user (here or in another app) is never
 //! wiped. The plaintext never crosses into the webview on the copy path.
+//!
+//! C2: secret writes are also MARKED so clipboard history and cloud sync
+//! skip them where the platform offers a mechanism (Windows registered
+//! formats, macOS ConcealedType, Linux x-kde-passwordManagerHint) — see
+//! `OsClipboard::set_secret_text` and docs/DECISIONS.md D-0610.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,6 +62,57 @@ impl Clipboard for OsClipboard {
 
     fn clear(&mut self) -> Result<(), String> {
         self.inner.clear().map_err(|e| e.to_string())
+    }
+
+    /// S3 C2: mark the clip so clipboard history and cloud sync skip it.
+    ///
+    /// - Windows: the OS-documented registered formats
+    ///   `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard`,
+    ///   each set to the serialized 0 DWORD (RegisterClipboardFormat +
+    ///   SetClipboardData via arboard's safe `SetExtWindows`; see
+    ///   https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats).
+    ///   Enforced by the Windows shell itself.
+    /// - macOS: the `org.nspasteboard.ConcealedType` community standard
+    ///   (nspasteboard.org) via `SetExtApple` — honored by well-behaved
+    ///   clipboard managers, not enforced by the OS for arbitrary software.
+    ///   Universal Clipboard (`NSPasteboard ... .currentHostOnly`) is NOT
+    ///   set by arboard — open follow-up.
+    /// - Linux: the `x-kde-passwordManagerHint` MIME type via
+    ///   `SetExtLinux` — the most widely adopted convention, honored by
+    ///   participating managers; X11 has no protocol-level mechanism.
+    fn set_secret_text(&mut self, text: &str) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            use arboard::SetExtWindows;
+            self.inner
+                .set()
+                .exclude_from_history()
+                .exclude_from_cloud()
+                .text(text)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use arboard::SetExtApple;
+            self.inner
+                .set()
+                .exclude_from_history()
+                .text(text)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::SetExtLinux;
+            self.inner
+                .set()
+                .exclude_from_history()
+                .text(text)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            self.set_text(text)
+        }
     }
 }
 
@@ -282,7 +338,16 @@ mod tests {
     }
 
     /// Serializes the real-OS-clipboard tests (one machine clipboard).
+    /// Poison-tolerant: one test's panic must not cascade into the others.
     static REAL_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Open the real clipboard with retries — OpenClipboard fails
+    /// transiently while another process (or a countdown thread) holds it,
+    /// which is exactly why arboard retries too.
+    #[cfg(target_os = "windows")]
+    fn with_real_clipboard(f: impl FnMut()) {
+        clipboard_win::with_clipboard_attempts(200, f).expect("open clipboard");
+    }
 
     #[test]
     fn guard_matches_only_the_copied_text() {
@@ -429,10 +494,66 @@ mod tests {
         assert_eq!(state.lock().unwrap().text, "user-text");
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "needs a real OS clipboard; run locally: cargo test -p studge-desktop real_os_clipboard -- --ignored"]
+    fn real_os_clipboard_secret_write_marks_history_and_cloud_exclusion() {
+        let _lock = REAL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cb = OsClipboard::new().expect("clipboard");
+        cb.set_secret_text("demo-only-password")
+            .expect("secret write");
+        let history =
+            clipboard_win::raw::register_format("CanIncludeInClipboardHistory").expect("format");
+        let cloud =
+            clipboard_win::raw::register_format("CanUploadToCloudClipboard").expect("format");
+        with_real_clipboard(|| {
+            assert!(
+                clipboard_win::raw::is_format_avail(history.get()),
+                "CanIncludeInClipboardHistory must be present on a secret write (MS clipboard-formats doc)"
+            );
+            assert!(
+                clipboard_win::raw::is_format_avail(cloud.get()),
+                "CanUploadToCloudClipboard must be present on a secret write"
+            );
+            // The documented exclusion value is a serialized DWORD of zero.
+            let mut buf = Vec::new();
+            clipboard_win::raw::get_vec(history.get(), &mut buf).expect("read history format");
+            assert_eq!(
+                buf.as_slice(),
+                &0u32.to_ne_bytes(),
+                "history exclusion must be the 0 DWORD"
+            );
+            let mut buf = Vec::new();
+            clipboard_win::raw::get_vec(cloud.get(), &mut buf).expect("read cloud format");
+            assert_eq!(
+                buf.as_slice(),
+                &0u32.to_ne_bytes(),
+                "cloud exclusion must be the 0 DWORD"
+            );
+        });
+        // A plain (non-secret) write must NOT carry the marks.
+        cb.set_text("plain-text").expect("plain write");
+        with_real_clipboard(|| {
+            assert!(
+                !clipboard_win::raw::is_format_avail(history.get()),
+                "plain writes must not be marked for history exclusion"
+            );
+            assert!(
+                !clipboard_win::raw::is_format_avail(cloud.get()),
+                "plain writes must not be marked for cloud exclusion"
+            );
+        });
+        let _ = cb.clear(); // leave the machine's clipboard clean
+    }
+
     #[test]
     #[ignore = "needs a real OS clipboard; run locally: cargo test -p studge-desktop real_os_clipboard -- --ignored"]
     fn real_os_clipboard_is_cleared_after_the_countdown() {
-        let _lock = REAL_CLIPBOARD_LOCK.lock().unwrap();
+        let _lock = REAL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
         let factory = os_clipboard_factory();
         copy_value(
@@ -458,7 +579,9 @@ mod tests {
     #[test]
     #[ignore = "needs a real OS clipboard; run locally: cargo test -p studge-desktop real_os_clipboard -- --ignored"]
     fn real_os_clipboard_keeps_a_later_user_copy() {
-        let _lock = REAL_CLIPBOARD_LOCK.lock().unwrap();
+        let _lock = REAL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
         let factory = os_clipboard_factory();
         copy_value(
@@ -480,7 +603,9 @@ mod tests {
     #[test]
     #[ignore = "needs a real OS clipboard; run locally: cargo test -p studge-desktop real_os_clipboard -- --ignored"]
     fn real_os_clipboard_clear_now_clears_our_copy_only() {
-        let _lock = REAL_CLIPBOARD_LOCK.lock().unwrap();
+        let _lock = REAL_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
         let factory = os_clipboard_factory();
         // Long countdown: the timer must not fire during this test.
