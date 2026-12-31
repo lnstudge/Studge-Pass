@@ -110,6 +110,13 @@ pub enum ApiError {
     /// the byte-for-byte copy that was kept.
     #[error("the present vault could not be opened, so the restore was refused; a byte-for-byte copy is kept as {0}")]
     PresentVaultUnreadable(String),
+    /// S3 B3 (2026-12-30c): the present vault could not be copied through
+    /// its own locked connection (too damaged), so the restore was refused
+    /// BEFORE anything was touched. No second-handle copy is attempted while
+    /// the lock is held — on POSIX, closing any handle to the file would
+    /// drop this process's fcntl locks on it.
+    #[error("the present vault is too damaged to copy, so the restore was refused before anything changed")]
+    PresentVaultUncopyable,
     /// S3 (B1): the vault changed while this write was being prepared (for
     /// example a restore replaced it) — the write was refused with a clear
     /// error, not silently lost.

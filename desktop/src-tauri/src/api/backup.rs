@@ -27,9 +27,12 @@
 //!   item-count and history-heads comparison with the live vault. The
 //!   restore's kept copy of the present vault is made the same way
 //!   (snapshot + flush + verify) BEFORE the present vault is touched; if
-//!   the present vault is too damaged for that, a byte-for-byte copy is
-//!   flushed and compared with the source and the result says so
-//!   ([`KeptCopyMethod::ByteCopy`]). Any failure is a clear error — never a
+//!   the present vault is too damaged for verification, the snapshot made
+//!   through the locked connection is kept and the result says its content
+//!   is NOT verified ([`KeptCopyMethod::SnapshotUnverified`], B3 of
+//!   2026-12-30c — the live file is never opened through a second handle
+//!   while the lock is held, because on POSIX that close would drop the
+//!   process's fcntl locks). Any failure is a clear error — never a
 //!   reported success.
 //! - B3: restore verifies first with the same checks on a working COPY (the
 //!   original backup file is never modified), keeps the present vault as a
@@ -102,6 +105,13 @@ pub enum KeptCopyMethod {
     /// SQLite snapshot + flush + full verification (integrity, schema,
     /// with-session checks).
     SnapshotVerified,
+    /// B3 (2026-12-30c): the snapshot was made through the locked connection
+    /// but its content failed verification — the present vault is damaged.
+    /// The file is kept as-is and the result says the content is NOT
+    /// verified. No second handle on the live file is opened while the lock
+    /// is held (on POSIX, closing any handle drops the process's fcntl
+    /// locks on that file).
+    SnapshotUnverified,
     /// The present vault was too damaged for a verified snapshot: a
     /// byte-for-byte copy was flushed and compared with the source instead.
     /// Its content is NOT verified — the result says so.
@@ -866,6 +876,13 @@ fn make_kept_copy(
         file.set_permissions(permissions)
             .map_err(|_| ApiError::Internal)?;
     }
+    // B3 (2026-12-30c): the copy is made THROUGH THE LOCKED CONNECTION
+    // (SQLite's online backup API). The live file is never opened through a
+    // second handle while the lock is held — on POSIX, closing any handle
+    // to a file drops ALL of the process's fcntl locks on that file, which
+    // would let a second process write during the restore (its write would
+    // then be lost). The -wal/-shm files are never touched either (the
+    // store uses SQLite's rollback journal, never WAL).
     let snapshot = (|| -> Result<(), ApiError> {
         let mut destination =
             rusqlite::Connection::open(keep_path).map_err(|_| ApiError::Internal)?;
@@ -875,7 +892,24 @@ fn make_kept_copy(
         drop(destination);
         result?;
         flush_file(keep_path)?;
-        // Verify the kept copy before the present vault is touched.
+        Ok(())
+    })();
+    if let Err(error) = snapshot {
+        // The present vault could not be copied through its own locked
+        // connection. Refuse BEFORE anything is touched: the present vault
+        // is unchanged and the user still has both files. We do NOT fall
+        // back to a std::fs byte copy here (B3: that would open and close
+        // the live file through a second handle and drop the lock). A full
+        // disk or a busy database keeps its own actionable error.
+        let _ = std::fs::remove_file(keep_path);
+        return Err(match error {
+            ApiError::StorageFull | ApiError::VaultBusy => error,
+            _ => ApiError::PresentVaultUncopyable,
+        });
+    }
+    // Verify the kept copy (a different file, opened read-only — safe)
+    // before the present vault is touched.
+    let verified = (|| -> Result<(), ApiError> {
         let kept = SqliteStore::open_read_only(keep_path)
             .map_err(|_| ApiError::BackupVerificationFailed)?;
         kept.integrity_check()
@@ -883,13 +917,13 @@ fn make_kept_copy(
         verify_store_with_session(&kept, session, account_key)?;
         Ok(())
     })();
-    match snapshot {
+    match verified {
         Ok(()) => Ok(KeptCopyMethod::SnapshotVerified),
-        Err(_) => {
-            let _ = std::fs::remove_file(keep_path);
-            byte_copy_kept(db_path, keep_path)?;
-            Ok(KeptCopyMethod::ByteCopy)
-        }
+        // The snapshot is a faithful copy of the damaged present vault.
+        // Keep it as recovery evidence and say plainly that its content is
+        // NOT verified (B3) — instead of opening the live file through a
+        // second handle to byte-copy it.
+        Err(_) => Ok(KeptCopyMethod::SnapshotUnverified),
     }
 }
 
@@ -2066,13 +2100,144 @@ mod tests {
         assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
     }
 
+    /// B3 (2026-12-30c): the same second-process guarantee when the PRESENT
+    /// vault is damaged. The damage is an op signed by a device the registry
+    /// does not know (parentless, so B2's orphan tolerance does not apply —
+    /// verification of the present vault still fails). Before the fix, the
+    /// kept-copy fallback opened the live file through std::fs while the
+    /// lock was held; on POSIX that close drops the process's fcntl locks
+    /// on the file and a second process could write during the restore (its
+    /// write was then lost). The fix never opens the live file through a
+    /// second handle in the locked window: the kept copy is the snapshot
+    /// made through the locked connection, reported as SnapshotUnverified.
+    #[test]
+    fn a_second_process_cannot_write_during_the_restore_of_a_damaged_vault() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        let (session, _ak) = session_and_key(&state).expect("session");
+
+        // Damage the present vault: a valid-CBOR op signed by a device the
+        // registry does not know, injected via raw SQL while no lock is held.
+        let foreign = {
+            let item_id = [0x97u8; 16];
+            let envelope = Op::seal_payload(
+                &session.vk,
+                &session.vault_id,
+                &item_id,
+                OpKind::Create,
+                b"foreign",
+            )
+            .expect("seal");
+            Op::new(
+                session.vault_id,
+                [0x96u8; 16],
+                vec![],
+                1,
+                [0x95u8; 16],
+                Timestamp::now().expect("now"),
+                OpKind::Create,
+                Some(item_id),
+                envelope,
+                studge_core::crypto::keys::vault_key_id(&session.vk, &session.vault_id),
+            )
+            .expect("op")
+            .sign(&SigningKeyPair::from_seed([0x94u8; 32]))
+            .expect("sign")
+        };
+        {
+            let conn = rusqlite::Connection::open(state.home.join("studge.db")).expect("open");
+            conn.execute(
+                "INSERT INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    session.vault_id.to_vec(),
+                    foreign.hash().expect("hash").to_vec(),
+                    1i64,
+                    foreign.to_cbor().expect("cbor")
+                ],
+            )
+            .expect("insert foreign op");
+        }
+
+        let home = state.home.clone();
+        let ready = home.join("sp-ready");
+        let start = home.join("sp-start");
+        let stop = home.join("sp-stop");
+        let report = home.join("sp-report");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .arg("api::backup::tests::b1_second_process_writer_child")
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("SP_CHILD_DB", home.join("studge.db"))
+            .env("SP_CHILD_READY", &ready)
+            .env("SP_CHILD_START", &start)
+            .env("SP_CHILD_STOP", &stop)
+            .env("SP_CHILD_REPORT", &report)
+            .spawn()
+            .expect("spawn child");
+        let restored = restore_inner(
+            &state,
+            &info.file_name,
+            None,
+            &mut || {
+                // Wait for the child to be ready, then open the window —
+                // all while the restore lock is held.
+                for _ in 0..1200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "the child signalled ready");
+                std::fs::write(&start, b"go").expect("start signal");
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::fs::write(&stop, b"stop").expect("stop signal");
+            },
+            SimFull::None,
+        )
+        .expect("restore completes with a damaged present vault");
+        // The kept copy is the snapshot made through the locked connection —
+        // never a std::fs byte copy of the live file (B3).
+        assert_eq!(
+            restored.kept_copy_method,
+            KeptCopyMethod::SnapshotUnverified,
+            "a damaged present vault keeps an UNVERIFIED snapshot, not a second-handle byte copy"
+        );
+        let status = child.wait().expect("wait child");
+        let report_text = std::fs::read_to_string(&report).expect("attempt report");
+        let mut parts = report_text.split_whitespace();
+        let refused: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("refused count");
+        let succeeded: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("succeeded count");
+        assert!(
+            status.success(),
+            "the second process must never write during the window (report: {report_text})"
+        );
+        assert!(
+            refused > 0,
+            "the child actually attempted writes during the window"
+        );
+        assert_eq!(succeeded, 0, "no second-process write succeeded");
+        // The restore itself succeeded and the vault is usable.
+        assert_eq!(restored.item_count, 2);
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
     // ── B2: the kept copy ──────────────────────────────────────────────────
 
-    /// B2: a present vault too damaged for a verified snapshot falls back to
-    /// a byte-for-byte copy (flushed and compared with the source), the
-    /// result says so, and the restore still succeeds.
+    /// B2/B3: a present vault too damaged for a verified snapshot still
+    /// restores: the kept copy is the snapshot made through the locked
+    /// connection (B3 — never a second-handle byte copy of the live file),
+    /// the result says the content is NOT verified, and the damaged bytes
+    /// are preserved in it.
     #[test]
-    fn a_damaged_present_vault_keeps_a_byte_copy_and_says_so() {
+    fn a_damaged_present_vault_keeps_an_unverified_snapshot_and_says_so() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
         let info = create_verified_backup(&state).expect("backup");
@@ -2101,18 +2266,21 @@ mod tests {
         corrupted_head[head_bytes.len() / 2] ^= 0xFF;
 
         let restored = restore_verified_backup(&state, &info.file_name).expect("restore");
-        assert_eq!(restored.kept_copy_method, KeptCopyMethod::ByteCopy);
-        // The kept file is a faithful byte copy of the damaged present
-        // vault: the corrupted head bytes are in it (the lock probe's own
-        // schema write means the file is not byte-identical to the
-        // pre-restore file, so compare content, not the whole file).
+        assert_eq!(
+            restored.kept_copy_method,
+            KeptCopyMethod::SnapshotUnverified,
+            "B3: the kept copy is the locked-connection snapshot, reported as unverified"
+        );
+        // The kept file carries the damaged present vault's content: the
+        // corrupted head bytes are in it (a snapshot rebuilds the pages, so
+        // compare content, not the whole file).
         let kept_bytes =
             std::fs::read(state.home.join(&restored.kept_present_vault_as)).expect("kept");
         assert!(
             kept_bytes
                 .windows(corrupted_head.len())
                 .any(|w| w == corrupted_head.as_slice()),
-            "the kept byte copy carries the damaged present vault's content"
+            "the kept snapshot carries the damaged present vault's content"
         );
         // …and it is exactly the damaged vault: it does NOT verify.
         {
@@ -2122,7 +2290,7 @@ mod tests {
                     .expect("open kept");
             assert!(
                 verify_store_with_session(&kept_store, &session, &account_key).is_err(),
-                "the kept byte copy is the damaged vault, not a verified one"
+                "the kept snapshot is the damaged vault, not a verified one"
             );
         }
         // The restored vault is healthy and usable.

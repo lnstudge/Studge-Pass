@@ -1823,9 +1823,9 @@ with the approved SPEC; the founder approves them by merging PR #47.
   `LostUnreadable` (B6): an unreadable pin in the PRESENT vault is reported as
   lost (taking precedence over a kept backup pin) instead of being silently
   treated as "none". `RestoreInfo.kept_copy_method` is `SnapshotVerified` /
-  `ByteCopy` (B2): when the present vault is too damaged for a verified
-  snapshot, the kept copy is a byte-for-byte copy, flushed and compared with
-  the source, and the result says so.
+  `SnapshotUnverified` / `ByteCopy` (B2, amended by D-0620): when the present
+  vault is too damaged for a verified snapshot, the kept copy's content is
+  unverified and the result says so.
 - **Why:** the founder's B2/B6 corrections — the user must be told when the
   rollback protection was lost and when the kept copy is unverified.
 - **Status:** Proposed (S3 draft PR).
@@ -1865,4 +1865,28 @@ with the approved SPEC; the founder approves them by merging PR #47.
   listed is the safe, explicit result: the bytes are preserved for forensics
   and later repair, and the user is told precisely which ops are not part of
   the verified history. Test: `backup_reports_orphan_ops_and_still_completes`.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0620 — The locked restore window never opens the live file through a second handle
+
+- **Decision:** while the restore holds SQLite's exclusive lock on the live
+  `studge.db`, no code path opens that file (or its `-wal`/`-shm`) through a
+  second handle — not `std::fs`, not a second connection. The kept copy of a
+  damaged present vault is the snapshot made through the locked connection
+  itself, reported as `KeptCopyMethod::SnapshotUnverified` (content not
+  verified, said so in the result). If the snapshot itself cannot be made
+  through the locked connection, the restore is REFUSED before anything is
+  touched (`PresentVaultUncopyable`; a full disk or busy database keeps its
+  own error). The byte-for-byte `std::fs` copy remains only where no lock is
+  held: the phase-2 early path (the present file cannot be opened at all,
+  D-0618) and the B4 no-openable-vault restore path.
+- **Why:** on POSIX, closing ANY handle to a file drops all of the process's
+  fcntl locks on that file. The old fallback (`byte_copy_kept` via
+  `std::fs::copy`/`read` while the connection held the lock) therefore
+  silently released the restore's lock in exactly the damaged-vault case —
+  the founder reproduced a second process writing during the restore on
+  Linux, its write then lost. Windows locks are handle-based and unaffected,
+  which is why the bug only showed on POSIX. Test:
+  `a_second_process_cannot_write_during_the_restore_of_a_damaged_vault`
+  (real second process, damaged present vault; fails before the fix).
 - **Status:** Proposed (S3 draft PR) — listed for the founder.
