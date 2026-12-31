@@ -4979,12 +4979,15 @@ name = "studge-desktop"
 version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
+ "arboard",
+ "blake3",
  "keyring-core",
  "linux-keyutils-keyring-store",
  "serde",
  "serde_json",
  "studge-core",
  "studge-sync-transports",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

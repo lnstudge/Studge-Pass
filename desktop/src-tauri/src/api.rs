@@ -7,7 +7,8 @@
 //! cleared on lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use studge_core::account::{create_account, unlock as unlock_account, UnlockedAccount};
@@ -31,6 +32,7 @@ use studge_core::vault::templates::template;
 use studge_sync_transports::HibpLookup;
 use zeroize::Zeroizing;
 
+use crate::clipboard;
 use crate::keystore;
 
 /// Errors surfaced to the frontend. Never contain secret material.
@@ -58,6 +60,9 @@ pub enum ApiError {
     ItemConflicted,
     #[error("internal error")]
     Internal,
+    /// S3 C1: the OS clipboard could not be written; nothing was copied.
+    #[error("the OS clipboard is unavailable; the value was not copied")]
+    ClipboardUnavailable,
     /// K8 (founder): member removal stays off — K6 showed a removed
     /// member's post-removal ops still verify and open (R-0120); the
     /// signed revocation record (R-0107/R-0120, S5/S9) is REQUIRED first.
@@ -92,6 +97,10 @@ pub fn home_dir() -> PathBuf {
 pub struct AppState {
     pub home: PathBuf,
     pub session: Mutex<Option<Session>>,
+    /// S3 C1: the latest clipboard copy's guard + epoch, and the clipboard
+    /// factory (the OS clipboard in production; a fake in tests).
+    pub clipboard: Arc<Mutex<clipboard::ClipboardSlot>>,
+    pub clipboard_factory: clipboard::ClipboardFactory,
 }
 
 /// An unlocked session: account key + decrypted items, zeroized on drop.
@@ -119,7 +128,8 @@ impl Drop for Session {
         // trees in core are wiped by cbor::WipedEntries on drop. Residual
         // copies, documented in THREAT_MODEL.md: the decrypted payload buffer
         // in the AEAD open path, and the plain JS strings the webview holds
-        // after reveal/copy until the frontend clears them.
+        // after reveal until the frontend clears them (copy no longer crosses
+        // IPC at all — S3 C1).
         self.items.clear();
     }
 }
@@ -129,6 +139,8 @@ impl AppState {
         Self {
             home,
             session: Mutex::new(None),
+            clipboard: Arc::new(Mutex::new(clipboard::ClipboardSlot::default())),
+            clipboard_factory: clipboard::os_clipboard_factory(),
         }
     }
 }
@@ -393,6 +405,9 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
 
 /// `lock`: drop the in-memory session (secrets are zeroized on drop).
 pub fn lock(state: &AppState) -> Status {
+    // S3 C1: a copied secret must not survive the lock. Best effort, and
+    // only while the clipboard still holds what we copied.
+    clipboard::clear_now(&state.clipboard, &state.clipboard_factory);
     let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let account_id = guard.as_ref().map(|s| s.account_id_hex.clone());
     guard.take();
@@ -407,6 +422,13 @@ pub fn lock(state: &AppState) -> Status {
         item_count: 0,
         rejected_ops: 0,
     }
+}
+
+/// Quit hook (window close / app exit, wired in lib.rs): the same
+/// best-effort clipboard clear as lock — a copied secret must not survive
+/// the app, but a later copy by the user is never wiped.
+pub fn clear_clipboard_on_exit(state: &AppState) {
+    clipboard::clear_now(&state.clipboard, &state.clipboard_factory);
 }
 
 /// `status`: secret-free.
@@ -468,10 +490,28 @@ pub fn reveal(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<S
     Ok(Zeroizing::new(value.to_string()))
 }
 
-/// `copy`: same as reveal — the frontend owns the clipboard and its 30 s
-/// auto-clear countdown (the webview has no direct clipboard access).
-pub fn copy(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<String>, ApiError> {
-    reveal(state, id_hex, field)
+/// `copy`: decrypts one field and writes it to the OS clipboard from the
+/// Rust side (S3 C1). The plaintext never crosses into JS — no value is
+/// returned. The Rust side owns the clipboard and clears it at the end of
+/// the countdown, on lock and on quit, but only while it still holds
+/// exactly what was copied (BLAKE3 keyed hash, constant-time compare), so
+/// a later copy by the user is never wiped. Mirrors the CLI's
+/// clear_clipboard.rs.
+pub fn copy(state: &AppState, id_hex: &str, field: &str) -> Result<(), ApiError> {
+    let value = reveal(state, id_hex, field)?;
+    clipboard::copy_value(
+        &state.clipboard,
+        &value,
+        clipboard_delay(state),
+        &state.clipboard_factory,
+    )
+}
+
+/// The countdown length for a copy: the configured clipboard seconds,
+/// defaulting to 30 when unset or zero (same rule as the frontend).
+fn clipboard_delay(state: &AppState) -> Duration {
+    let secs = get_settings(state).clipboard_seconds;
+    Duration::from_secs(u64::from(if secs == 0 { 30 } else { secs }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2307,7 +2347,10 @@ mod tests {
         use super::*;
         use std::sync::Mutex;
 
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        /// Process-global STUDGE_HOME lock, shared with the sibling
+        /// clipboard_copy mod (pub(super) so both keystore test mods
+        /// serialize on the same env var).
+        pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
         /// Run-time-built test password (CodeQL: no credential literals).
         fn pw() -> String {
@@ -2449,6 +2492,203 @@ mod tests {
                 .find(|c| c.item_id == login_id)
                 .expect("conflict still open");
             assert_eq!(conflict.versions.len(), 2);
+        }
+    }
+
+    /// S3 C1: the copy flow writes the OS clipboard from the Rust side and
+    /// clears it, hash-compared, at the end of the countdown / on lock.
+    /// Runs against a fake clipboard factory injected into AppState; the
+    /// real-OS proof lives in clipboard.rs (ignored tests, run locally).
+    #[cfg(feature = "test-keystore")]
+    mod clipboard_copy {
+        use super::*;
+        use crate::clipboard::{Clipboard, ClipboardFactory};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        /// Same process-global STUDGE_HOME lock as the conflict_guard mod.
+        use super::conflict_guard::ENV_LOCK;
+
+        /// Run-time-built test password (CodeQL: no credential literals).
+        fn pw() -> String {
+            ["pw"; 6].join("-")
+        }
+
+        fn demo_pw(n: u32) -> String {
+            [pw(), n.to_string()].join("-")
+        }
+
+        fn login_input(title: &str, password: &str) -> ItemInput {
+            ItemInput {
+                kind: "login".to_string(),
+                fields: vec![
+                    ("title".to_string(), title.to_string()),
+                    ("username".to_string(), "user@demo.example".to_string()),
+                    ("password".to_string(), password.to_string()),
+                ],
+                urls: vec!["https://demo.example".to_string()],
+                tags: vec!["demo".to_string()],
+                favourite: false,
+            }
+        }
+
+        /// Shared fake clipboard state; every handle points at the same
+        /// state, like two arboard handles on one OS clipboard.
+        struct FakeState {
+            text: String,
+            clears: usize,
+            secret_writes: Vec<String>,
+        }
+
+        struct FakeClipboard {
+            state: Arc<StdMutex<FakeState>>,
+        }
+
+        impl Clipboard for FakeClipboard {
+            fn get_text(&mut self) -> Result<String, String> {
+                Ok(self.state.lock().unwrap().text.clone())
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), String> {
+                let mut s = self.state.lock().unwrap();
+                s.text = text.to_string();
+                Ok(())
+            }
+
+            fn clear(&mut self) -> Result<(), String> {
+                let mut s = self.state.lock().unwrap();
+                s.text.clear();
+                s.clears += 1;
+                Ok(())
+            }
+
+            fn set_secret_text(&mut self, text: &str) -> Result<(), String> {
+                let mut s = self.state.lock().unwrap();
+                s.text = text.to_string();
+                s.secret_writes.push(text.to_string());
+                Ok(())
+            }
+        }
+
+        fn fake_factory() -> (ClipboardFactory, Arc<StdMutex<FakeState>>) {
+            let state = Arc::new(StdMutex::new(FakeState {
+                text: String::new(),
+                clears: 0,
+                secret_writes: Vec::new(),
+            }));
+            let shared = Arc::clone(&state);
+            let factory: ClipboardFactory = Arc::new(move || {
+                Some(Box::new(FakeClipboard {
+                    state: Arc::clone(&shared),
+                }) as Box<dyn Clipboard>)
+            });
+            (factory, state)
+        }
+
+        /// An unlocked state with one login item, a fake clipboard, and a
+        /// 1-second clipboard countdown (merged into config.json after
+        /// init, which rewrites the file wholesale).
+        fn unlocked_state() -> (tempfile::TempDir, AppState, Arc<StdMutex<FakeState>>) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let mut state = AppState::new(home.clone());
+            let (factory, fake) = fake_factory();
+            state.clipboard_factory = factory;
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            let config_path = home.join("config.json");
+            let mut cfg: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&config_path).expect("config"))
+                    .expect("config json");
+            cfg["clipboard_seconds"] = serde_json::json!(1);
+            std::fs::write(&config_path, serde_json::to_vec(&cfg).expect("cfg bytes"))
+                .expect("config write");
+            (dir, state, fake)
+        }
+
+        #[test]
+        fn copy_puts_the_secret_on_the_clipboard_and_the_countdown_clears_it() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            let summary = add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+
+            // The command returns no plaintext (signature-level: ()).
+            copy(&state, &summary.id, "password").expect("copy");
+            {
+                let s = fake.lock().unwrap();
+                assert_eq!(s.text, demo_pw(1));
+                assert_eq!(
+                    s.secret_writes,
+                    vec![demo_pw(1)],
+                    "the copy must use the secret-write seam (C2 marking plugs in here)"
+                );
+            }
+            // The Rust-side countdown thread clears it after ~1 s.
+            std::thread::sleep(Duration::from_millis(2500));
+            let s = fake.lock().unwrap();
+            assert_eq!(s.text, "", "the countdown must clear the clipboard");
+            assert_eq!(s.clears, 1);
+        }
+
+        #[test]
+        fn copy_never_wipes_a_later_user_copy() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            let summary = add_item(&state, login_input("A", &demo_pw(2))).expect("add");
+            copy(&state, &summary.id, "password").expect("copy");
+            // The user copies something else (in another app) before the
+            // countdown ends.
+            fake.lock().unwrap().text = "user-copied-this".to_string();
+            std::thread::sleep(Duration::from_millis(2500));
+            let s = fake.lock().unwrap();
+            assert_eq!(s.text, "user-copied-this");
+            assert_eq!(s.clears, 0);
+        }
+
+        #[test]
+        fn lock_clears_the_clipboard_only_while_it_holds_our_copy() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            let summary = add_item(&state, login_input("A", &demo_pw(3))).expect("add");
+
+            // Case 1: still ours at lock time -> cleared immediately.
+            copy(&state, &summary.id, "password").expect("copy");
+            lock(&state);
+            assert_eq!(fake.lock().unwrap().text, "");
+
+            // Case 2: the user copied something else in between -> kept.
+            unlock(&state, &pw()).expect("re-unlock");
+            copy(&state, &summary.id, "password").expect("copy");
+            fake.lock().unwrap().text = "user-copied-this".to_string();
+            lock(&state);
+            let s = fake.lock().unwrap();
+            assert_eq!(s.text, "user-copied-this");
+        }
+
+        #[test]
+        fn clipboard_delay_reads_the_setting_and_defaults_to_30() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home.clone());
+            // No config: default 30 s.
+            assert_eq!(clipboard_delay(&state), Duration::from_secs(30));
+            // Configured value wins.
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({ "clipboard_seconds": 5 }).to_string(),
+            )
+            .expect("config");
+            assert_eq!(clipboard_delay(&state), Duration::from_secs(5));
+            // Zero falls back to 30 (same rule as the frontend).
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({ "clipboard_seconds": 0 }).to_string(),
+            )
+            .expect("config");
+            assert_eq!(clipboard_delay(&state), Duration::from_secs(30));
         }
     }
 

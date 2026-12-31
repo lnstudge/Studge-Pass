@@ -1,8 +1,11 @@
 //! Tauri command wrappers — thin shells over the testable functions in
-//! [`crate::api`]. Secrets cross into JS only via `reveal_item`/`copy_item`/
+//! [`crate::api`]. Secrets cross into JS only via `reveal_item`/
 //! `totp_code`/`generate_password`, and only as plain JS strings (the
 //! Zeroizing copies are dropped here; the webview holds the residual copy
 //! until the frontend clears it — R-0702/R-0704 in THREAT_MODEL.md).
+//! `copy_item` returns no plaintext at all (S3 C1): the Rust side writes
+//! the OS clipboard itself and clears it, hash-compared, at the end of the
+//! countdown, on lock and on quit.
 
 use tauri::State;
 use zeroize::Zeroizing;
@@ -65,17 +68,18 @@ pub async fn reveal_item(
         .map_err(map_err)
 }
 
-/// Same as reveal; the frontend owns the clipboard and its auto-clear
-/// countdown. Same residual JS copy as `reveal_item`.
+/// Copies one decrypted field to the OS clipboard from the Rust side
+/// (S3 C1). No plaintext is returned: the webview never touches the
+/// clipboard. The Rust side clears it at the end of the countdown, on lock
+/// and on quit, only while it still holds what was copied (keyed-hash
+/// compare, cli clear_clipboard.rs pattern).
 #[tauri::command]
 pub async fn copy_item(
     state: State<'_, AppState>,
     id: String,
     field: String,
-) -> Result<String, String> {
-    api::copy(&state, &id, &field)
-        .map(|v| v.to_string())
-        .map_err(map_err)
+) -> Result<(), String> {
+    api::copy(&state, &id, &field).map_err(map_err)
 }
 
 #[tauri::command]

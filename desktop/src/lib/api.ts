@@ -246,9 +246,12 @@ export async function revealItem(id: string, field: string): Promise<string> {
   return invoke<string>("reveal_item", { id, field });
 }
 
-export async function copyItem(id: string, field: string): Promise<string> {
+/// Copies one decrypted field to the OS clipboard via the Rust side (S3 C1).
+/// No plaintext is returned: the Rust side owns the clipboard and clears it
+/// (hash-compared) at the end of the countdown, on lock and on quit.
+export async function copyItem(id: string, field: string): Promise<void> {
   if (!isTauri()) throw new Error("not running inside Tauri");
-  return invoke<string>("copy_item", { id, field });
+  return invoke<void>("copy_item", { id, field });
 }
 
 export async function itemView(id: string): Promise<ItemView> {
