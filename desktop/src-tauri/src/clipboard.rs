@@ -11,7 +11,7 @@
 //! C2: secret writes are also MARKED so clipboard history and cloud sync
 //! skip them where the platform offers a mechanism (Windows registered
 //! formats, macOS ConcealedType, Linux x-kde-passwordManagerHint) — see
-//! `OsClipboard::set_secret_text` and docs/DECISIONS.md D-0610.
+//! `OsClipboard::set_secret_text` and docs/DECISIONS.md D-0625.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1670,7 +1670,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
 
-## D-0609 — Desktop copy: the Rust side owns the OS clipboard and clears it hash-compared (S3 C1)
+## D-0624 — Desktop copy: the Rust side owns the OS clipboard and clears it hash-compared (S3 C1)
 
 - **Decision:** item-field copies no longer cross into the webview.
   `copy_item` decrypts the field, writes it to the OS clipboard from the
@@ -1699,7 +1699,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
 - **Status:** Approved by founder (S3 work order 2026-12-30, part C1).
   Code: 979dea6.
 
-## D-0610 — Secret clipboard writes are marked so history and cloud sync skip them (S3 C2)
+## D-0625 — Secret clipboard writes are marked so history and cloud sync skip them (S3 C2)
 
 - **Decision:** every secret write through the desktop clipboard guard marks
   the clip so clipboard history and cloud synchronization skip it, using
@@ -1726,7 +1726,7 @@ with the approved SPEC; the founder approves them by merging PR #47.
     convention, honored by participating clipboard managers (KDE and
     others). Honest limit: not OS-enforced; X11 has no protocol-level
     mechanism at all, and managers that ignore the hint still capture the
-    clip. The hash-compared timed clear (D-0609) remains the only
+    clip. The hash-compared timed clear (D-0624) remains the only
     guaranteed mitigation there.
 - **Why:** a timed clear removes the CURRENT clip but cannot retract what a
   history manager or cloud sync already captured; marking at write time is
