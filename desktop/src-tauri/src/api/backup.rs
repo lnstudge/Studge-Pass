@@ -134,6 +134,30 @@ pub struct RestoreInfo {
     pub orphan_ops: Vec<String>,
 }
 
+/// B4 (2026-12-30c): secret-free result of a restore that needed no
+/// openable vault (backup file + master password + Secret Key).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreWithoutVaultInfo {
+    pub restored_from: String,
+    /// Byte copy of the pre-existing vault file, when one existed (B4: kept
+    /// first and named in the result; never auto-deleted).
+    pub kept_present_vault_as: Option<String>,
+    pub item_count: usize,
+    /// B2: orphan op ids in the restored content (hash hex only).
+    #[serde(default)]
+    pub orphan_ops: Vec<String>,
+    /// B4: the present vault could not be read, so the backup cannot be
+    /// proven to be the newest — always false on this path, stated plainly.
+    pub newest_proven: bool,
+    /// The known server-head rules still apply: the present pin is
+    /// unreadable when a (damaged) file existed, so a kept pin comes from
+    /// the backup only.
+    pub server_head: ServerHeadStatus,
+    /// Any unlocked session was dropped before the file was replaced; the
+    /// user must unlock again.
+    pub session_dropped: bool,
+}
+
 /// The verification record written into the store's meta table after a
 /// backup passes every B2 check (and after a restore re-verifies the file it
 /// restored from). It lets the B5 guard re-verify the file standalone later
@@ -303,6 +327,18 @@ fn verify_store_with_session(
     let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
+    verify_store_with_keys(store, aid, session.vault_id, account_key)
+}
+
+/// B4 (2026-12-30c): the same verification with explicit ids, so the
+/// no-openable-vault restore path can verify a backup with the account key
+/// derived from the master password + Secret Key (no session needed).
+fn verify_store_with_keys(
+    store: &SqliteStore,
+    aid: [u8; 16],
+    vault_id: [u8; 16],
+    account_key: &AccountKey,
+) -> Result<VerifiedVault, ApiError> {
     let bundle = store
         .get_bundle(&aid)
         .map_err(|_| ApiError::BackupVerificationFailed)?
@@ -312,11 +348,11 @@ fn verify_store_with_session(
     if store
         .vault_ids_present()
         .map_err(|_| ApiError::BackupVerificationFailed)?
-        != vec![session.vault_id]
+        != vec![vault_id]
     {
         return Err(ApiError::BackupAccountMismatch);
     }
-    let (dag, rejected, _) = load_dag(store, session.vault_id, &devices)?;
+    let (dag, rejected, _) = load_dag(store, vault_id, &devices)?;
     // B2 (2026-12-30c): an op whose parents are missing from the store (an
     // orphan — the shape pre-guard writers left after a restore) is reported
     // by id and does NOT fail the verification: the backup completes and the
@@ -327,7 +363,7 @@ fn verify_store_with_session(
     let mut orphan_ops: Vec<OpHash> = Vec::new();
     if !rejected.is_empty() {
         let ops = store
-            .list_ops(&session.vault_id)
+            .list_ops(&vault_id)
             .map_err(|_| ApiError::BackupVerificationFailed)?;
         let mut all: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
         let mut parents_of: std::collections::BTreeMap<OpHash, Vec<OpHash>> =
@@ -347,22 +383,17 @@ fn verify_store_with_session(
         }
         orphan_ops.sort();
     }
-    let ring = studge_core::oplog::load_vault_keyring_readonly(
-        store,
-        account_key,
-        &session.vault_id,
-        &dag,
-    )
-    .map_err(|_| ApiError::BackupVerificationFailed)?;
+    let ring = studge_core::oplog::load_vault_keyring_readonly(store, account_key, &vault_id, &dag)
+        .map_err(|_| ApiError::BackupVerificationFailed)?;
     let materialised = materialise(&dag, &ring).map_err(|_| ApiError::BackupVerificationFailed)?;
     let local_head = match store
-        .get_head(&session.vault_id)
+        .get_head(&vault_id)
         .map_err(|_| ApiError::BackupVerificationFailed)?
     {
         Some(head) => {
             head.verify(&devices)
                 .map_err(|_| ApiError::BackupVerificationFailed)?;
-            if head.vault_id() != &session.vault_id {
+            if head.vault_id() != &vault_id {
                 return Err(ApiError::BackupVerificationFailed);
             }
             for tip in head.heads() {
@@ -569,6 +600,17 @@ fn read_pinned_head(store: &SqliteStore, session: &Session, account_key: &Accoun
         Some(aid) => aid,
         None => return PinRead::Unreadable,
     };
+    read_pinned_head_with(store, aid, session.vault_id, account_key)
+}
+
+/// B4 (2026-12-30c): the same pinned-head read with explicit ids (no
+/// session needed).
+fn read_pinned_head_with(
+    store: &SqliteStore,
+    aid: [u8; 16],
+    vault_id: [u8; 16],
+    account_key: &AccountKey,
+) -> PinRead {
     let bundle = match store.get_bundle(&aid) {
         Ok(Some(bundle)) => bundle,
         Ok(None) => return PinRead::Absent,
@@ -578,7 +620,7 @@ fn read_pinned_head(store: &SqliteStore, session: &Session, account_key: &Accoun
         Ok(devices) => devices,
         Err(_) => return PinRead::Unreadable,
     };
-    let record = match store.get_sync_state(&session.vault_id) {
+    let record = match store.get_sync_state(&vault_id) {
         Ok(Some(record)) => record,
         Ok(None) => return PinRead::Absent,
         Err(_) => return PinRead::Unreadable,
@@ -587,7 +629,7 @@ fn read_pinned_head(store: &SqliteStore, session: &Session, account_key: &Accoun
         Some(head) => head,
         None => return PinRead::Absent,
     };
-    if head.verify(&devices).is_err() || head.vault_id() != &session.vault_id {
+    if head.verify(&devices).is_err() || head.vault_id() != &vault_id {
         return PinRead::Unreadable;
     }
     PinRead::Present(head)
@@ -658,6 +700,189 @@ fn server_head_status(present: &PinRead, merged: &Option<VaultHead>) -> ServerHe
 /// [`ApiError::RollbackFailed`] naming the kept file (B3).
 pub fn restore_verified_backup(state: &AppState, file_name: &str) -> Result<RestoreInfo, ApiError> {
     restore_inner(state, file_name, None, &mut || {}, SimFull::None)
+}
+
+/// B4 (2026-12-30c): restore a verified backup when the present vault file
+/// is missing or cannot be opened at all. Needs NO openable vault: the
+/// backup file + master password + Secret Key are enough. The whole backup
+/// is verified on a working copy BEFORE anything changes; the backup must
+/// belong to the account named in the config. If a file exists, a byte copy
+/// of it is kept first and named in the result. The present vault cannot be
+/// read, so newest-ness is unprovable — the result says so.
+pub fn restore_backup_without_vault(
+    state: &AppState,
+    file_name: &str,
+    password: &str,
+    secret_key_hex: &str,
+) -> Result<RestoreWithoutVaultInfo, ApiError> {
+    restore_without_vault_inner(state, file_name, password, secret_key_hex, None)
+}
+
+fn restore_without_vault_inner(
+    state: &AppState,
+    file_name: &str,
+    password: &str,
+    secret_key_hex: &str,
+    fail_at_step: Option<usize>,
+) -> Result<RestoreWithoutVaultInfo, ApiError> {
+    let cfg = read_config(&state.home)?;
+    let account_id_hex = cfg
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError::NoAccount)?
+        .to_string();
+    let vault_hex = cfg
+        .get("vault_id")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError::NoAccount)?;
+    let aid: [u8; 16] = hex_decode(&account_id_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let vid: [u8; 16] = hex_decode(vault_hex)?
+        .try_into()
+        .map_err(|_| ApiError::Internal)?;
+    let backup = backup_path(&state.home, file_name)?;
+    fail_point(fail_at_step, 1)?;
+
+    // Classify the present vault file BEFORE anything else. This path exists
+    // for files that are missing or cannot be opened; an openable present
+    // vault belongs to the normal (unlocked) restore, which keeps stronger
+    // guarantees (verified kept copy, pin merge, writer lockout).
+    let db_path = state.home.join("studge.db");
+    let mut present_existed = false;
+    if db_path.is_file() {
+        present_existed = true;
+        // Test-open a COPY — never the live file: opening it read-write
+        // could migrate it, and B3 keeps second handles away from it.
+        let probe_path = state.home.join(unique_name(".studge-probe-", ".tmp")?);
+        let classification = match std::fs::copy(&db_path, &probe_path) {
+            Ok(_) => match SqliteStore::open(&probe_path) {
+                Ok(_) => Err(ApiError::PresentVaultOpenable),
+                Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
+                    Err(ApiError::VaultFileNewerSchema)
+                }
+                // Unopenable (garbage or truncated): this path's case.
+                Err(_) => Ok(()),
+            },
+            Err(_) => Err(ApiError::Internal),
+        };
+        let _ = std::fs::remove_file(&probe_path);
+        classification?;
+    }
+    fail_point(fail_at_step, 2)?;
+
+    // Phase 1 — verify the WHOLE backup on a working copy before changing
+    // anything. The original backup file is never modified.
+    let work_path = state.home.join(unique_name(".studge-restore-", ".tmp")?);
+    let phase1 = (|| -> Result<(VerifiedVault, PinRead), ApiError> {
+        std::fs::copy(&backup, &work_path).map_err(|_| ApiError::Internal)?;
+        fail_point(fail_at_step, 3)?;
+        let working = match SqliteStore::open(&work_path) {
+            Ok(store) => store,
+            Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
+                return Err(ApiError::BackupSchemaUnsupported)
+            }
+            Err(_) => return Err(ApiError::BackupVerificationFailed),
+        };
+        fail_point(fail_at_step, 4)?;
+        working
+            .integrity_check()
+            .map_err(|_| ApiError::BackupVerificationFailed)?;
+        // Account match: the bundle must be stored under the CONFIG's account
+        // id and unwrap with the given master password + Secret Key.
+        let bundle = working
+            .get_bundle(&aid)
+            .map_err(|_| ApiError::BackupVerificationFailed)?
+            .ok_or(ApiError::BackupAccountMismatch)?;
+        if bundle.account_id() != &aid {
+            return Err(ApiError::BackupAccountMismatch);
+        }
+        let secret_key =
+            SecretKey::decode(secret_key_hex).map_err(|_| ApiError::WrongCredentials)?;
+        let account = studge_core::account::unlock(password, &secret_key, &bundle)
+            .map_err(|_| ApiError::WrongCredentials)?;
+        let account_key = AccountKey::from_bytes(account.account_key_bytes());
+        fail_point(fail_at_step, 5)?;
+        // Full verification with the derived key: same vault, every op
+        // verifies, every vault key unwraps, every item decrypts, the signed
+        // local head verifies (orphans are reported, B2).
+        let verified = verify_store_with_keys(&working, aid, vid, &account_key)?;
+        fail_point(fail_at_step, 6)?;
+        let backup_pin = read_pinned_head_with(&working, aid, vid, &account_key);
+        drop(working);
+        flush_file(&work_path)?;
+        Ok((verified, backup_pin))
+    })();
+    let (verified, backup_pin) = match phase1 {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = std::fs::remove_file(&work_path);
+            return Err(error);
+        }
+    };
+    fail_point(fail_at_step, 7)?;
+
+    // Phase 2 — install. This path holds no lock (the present vault is
+    // missing or unopenable), so std::fs is safe here; B3's second-handle
+    // rule applies only while a lock is held.
+    let install = (|| -> Result<(Option<String>, bool), ApiError> {
+        // Drop any session first: the vault file is about to be replaced and
+        // a live session would desync from it. Secrets are zeroized on drop.
+        let session_dropped = {
+            let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+            guard.take().is_some()
+        };
+        // Keep a byte copy of any existing file FIRST, named in the result.
+        let mut kept: Option<String> = None;
+        if present_existed {
+            let keep_name = unique_name("studge.db.pre-restore-", "")?;
+            byte_copy_kept(&db_path, &state.home.join(&keep_name))?;
+            kept = Some(keep_name);
+        }
+        fail_point(fail_at_step, 8)?;
+        // Stale journal files belong to the old file; leaving them would
+        // corrupt the next open of the replaced database.
+        let _ = std::fs::remove_file(state.home.join("studge.db-wal"));
+        let _ = std::fs::remove_file(state.home.join("studge.db-shm"));
+        let _ = std::fs::remove_file(state.home.join("studge.db-journal"));
+        // Atomic install: rename the verified working copy over studge.db.
+        std::fs::rename(&work_path, &db_path).map_err(|_| ApiError::Internal)?;
+        fail_point(fail_at_step, 9)?;
+        Ok((kept, session_dropped))
+    })();
+    let (kept, session_dropped) = match install {
+        Ok(done) => done,
+        Err(error) => {
+            // Before the rename the working copy may still exist; remove it.
+            let _ = std::fs::remove_file(&work_path);
+            return Err(error);
+        }
+    };
+
+    // The present vault could not be read, so newest-ness is unprovable —
+    // the result states it. The known server-head rules still apply: a
+    // present pin is unreadable when a (damaged) file existed; a kept pin
+    // comes from the backup only.
+    let present_pin = if present_existed {
+        PinRead::Unreadable
+    } else {
+        PinRead::Absent
+    };
+    let merged = match &backup_pin {
+        PinRead::Present(head) => Some(head.clone()),
+        _ => None,
+    };
+    let server_head = server_head_status(&present_pin, &merged);
+
+    Ok(RestoreWithoutVaultInfo {
+        restored_from: file_name.to_string(),
+        kept_present_vault_as: kept,
+        item_count: verified.item_count,
+        orphan_ops: verified.orphan_ops.iter().map(|h| hex(h)).collect(),
+        newest_proven: false,
+        server_head,
+        session_dropped,
+    })
 }
 
 fn restore_inner(
@@ -1098,17 +1323,24 @@ mod tests {
     /// A fresh home with an initialised, unlocked account, the recovery kit
     /// confirmed and one login item per title added.
     fn unlocked_home(titles: &[&str]) -> (tempfile::TempDir, AppState) {
+        let (dir, state, _sk) = unlocked_home_with_kit(titles);
+        (dir, state)
+    }
+
+    /// Like [`unlocked_home`] but also returns the one-time Secret Key from
+    /// init (needed by the B4 no-openable-vault restore path tests).
+    fn unlocked_home_with_kit(titles: &[&str]) -> (tempfile::TempDir, AppState, String) {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
         std::env::set_var("STUDGE_HOME", &home);
         let state = AppState::new(home);
-        init(&state, &pw()).expect("init");
+        let init_info = init(&state, &pw()).expect("init");
         unlock(&state, &pw()).expect("unlock");
         recovery_kit_confirm(&state).expect("confirm kit");
         for (i, title) in titles.iter().enumerate() {
             add_item(&state, login_input(title, &format!("{}-{i}", pw()))).expect("add item");
         }
-        (dir, state)
+        (dir, state, init_info.secret_key)
     }
 
     fn vault_id_of(state: &AppState) -> [u8; 16] {
@@ -1547,6 +1779,313 @@ mod tests {
         let info2 = create_verified_backup(&state).expect("second backup");
         assert_eq!(info2.orphan_ops, vec![hex(&orphan_hash)]);
         assert_eq!(list(&state).expect("list").len(), 2);
+    }
+
+    // ── B4 (2026-12-30c): the no-openable-vault restore path ──────────────
+
+    /// B4: with the vault file MISSING, the backup + master password +
+    /// Secret Key restore it; the result states newest-ness is unproven and
+    /// that any session was dropped; unlock afterwards reads the items.
+    #[test]
+    fn restore_without_vault_recovers_a_missing_vault_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
+
+        let restored =
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        assert_eq!(restored.restored_from, info.file_name);
+        assert_eq!(restored.kept_present_vault_as, None, "no file existed");
+        assert!(!restored.newest_proven, "newest-ness is unprovable");
+        assert!(restored.session_dropped, "the session was dropped");
+        assert_eq!(restored.item_count, 2);
+
+        // Unlock afterwards reads the restored items.
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
+    /// B4: with a GARBAGE vault file, the restore keeps a byte copy of it
+    /// (named in the result), states newest-ness is unproven and the present
+    /// pin unreadable, and unlock works afterwards.
+    #[test]
+    fn restore_without_vault_keeps_a_byte_copy_of_a_garbage_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let garbage = b"this is not a sqlite database at all";
+        std::fs::write(state.home.join("studge.db"), garbage).expect("garbage");
+
+        let restored =
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        let kept = restored
+            .kept_present_vault_as
+            .clone()
+            .expect("a byte copy of the garbage file is kept");
+        assert!(!restored.newest_proven);
+        assert!(
+            matches!(restored.server_head, ServerHeadStatus::LostUnreadable),
+            "the present pin is unreadable: {restored:?}"
+        );
+        assert_eq!(
+            std::fs::read(state.home.join(&kept)).expect("kept bytes"),
+            garbage.to_vec(),
+            "the kept copy is byte-for-byte the garbage file"
+        );
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    /// B4: a TRUNCATED present file is unopenable, so the path proceeds and
+    /// keeps a byte copy; unlock on the damaged file gives the clear
+    /// VaultFileUnreadable error, never Internal.
+    #[test]
+    fn restore_without_vault_handles_a_truncated_present_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let db_path = state.home.join("studge.db");
+        let len = std::fs::metadata(&db_path).expect("meta").len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db_path)
+            .expect("open")
+            .set_len(len / 2)
+            .expect("truncate");
+
+        // Unlock on the damaged file: a clear error, not Internal.
+        assert_eq!(
+            unlock(&state, &pw()),
+            Err(ApiError::VaultFileUnreadable),
+            "a damaged vault file must give a clear error, not Internal"
+        );
+
+        let restored =
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        assert!(restored.kept_present_vault_as.is_some());
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    /// B4: a wrong master password is refused with WrongCredentials and
+    /// NOTHING changes — the present file is untouched and no kept copy is
+    /// made (verification happens before any change).
+    #[test]
+    fn restore_without_vault_refuses_a_wrong_password() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let garbage = b"garbage present vault";
+        std::fs::write(state.home.join("studge.db"), garbage).expect("garbage");
+        let wrong_pw = format!("{}-wrong", pw());
+
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &wrong_pw, &sk),
+            Err(ApiError::WrongCredentials)
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("studge.db")).expect("read"),
+            garbage.to_vec(),
+            "the present file is untouched"
+        );
+        assert!(
+            std::fs::read_dir(&state.home)
+                .expect("dir")
+                .filter_map(|e| e.ok())
+                .all(|e| !e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("studge.db.pre-restore-")),
+            "no kept copy was made before verification passed"
+        );
+    }
+
+    /// B4: a wrong Secret Key is refused the same way.
+    #[test]
+    fn restore_without_vault_refuses_a_wrong_secret_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
+        // A well-formed but wrong Secret Key: decode succeeds, unwrap fails.
+        let wrong_sk = SecretKey::generate().expect("sk").encode();
+
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &wrong_sk),
+            Err(ApiError::WrongCredentials)
+        );
+        assert!(
+            !state.home.join("studge.db").is_file(),
+            "nothing was installed"
+        );
+        let _ = sk;
+    }
+
+    /// B4: a backup of ANOTHER account is refused with BackupAccountMismatch
+    /// and the present file is untouched.
+    #[test]
+    fn restore_without_vault_refuses_another_accounts_backup() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir_a, state_a, sk_a) = unlocked_home_with_kit(&["Alpha"]);
+        std::fs::remove_file(state_a.home.join("studge.db")).expect("remove vault a");
+        // A second account in a second home (STUDGE_HOME switches; the lock
+        // serializes tests, and we switch it back before using home A).
+        let (_dir_b, state_b, _sk_b) = unlocked_home_with_kit(&["Beta"]);
+        let info_b = create_verified_backup(&state_b).expect("backup b");
+        std::fs::copy(
+            state_b.home.join(&info_b.file_name),
+            state_a.home.join(&info_b.file_name),
+        )
+        .expect("copy b backup into a home");
+        std::env::set_var("STUDGE_HOME", &state_a.home);
+
+        assert_eq!(
+            restore_backup_without_vault(&state_a, &info_b.file_name, &pw(), &sk_a),
+            Err(ApiError::BackupAccountMismatch)
+        );
+        assert!(
+            !state_a.home.join("studge.db").is_file(),
+            "nothing was installed"
+        );
+    }
+
+    /// B4: a changed backup file (one flipped byte) is refused and the
+    /// present file is untouched.
+    #[test]
+    fn restore_without_vault_refuses_a_changed_backup_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
+        let path = state.home.join(&info.file_name);
+        let mut bytes = std::fs::read(&path).expect("read backup");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, &bytes).expect("write back");
+
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk),
+            Err(ApiError::BackupVerificationFailed)
+        );
+        assert!(!state.home.join("studge.db").is_file(), "nothing installed");
+    }
+
+    /// B4: the path refuses when the present vault file can still be opened
+    /// — the normal (unlocked) restore is the right tool there.
+    #[test]
+    fn restore_without_vault_refuses_an_openable_present_vault() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        let before = std::fs::read(state.home.join("studge.db")).expect("read");
+
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk),
+            Err(ApiError::PresentVaultOpenable)
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("studge.db")).expect("read"),
+            before,
+            "the openable present vault is untouched"
+        );
+    }
+
+    /// B4: power loss at every step leaves a consistent state — either the
+    /// old state fully intact or the new vault fully in place, never a
+    /// partial file — and a clean run afterwards succeeds.
+    #[test]
+    fn restore_without_vault_power_loss_at_each_step_leaves_a_consistent_state() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for step in 1..=9usize {
+            let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+            let info = create_verified_backup(&state).expect("backup");
+            lock(&state);
+            std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
+
+            let result =
+                restore_without_vault_inner(&state, &info.file_name, &pw(), &sk, Some(step));
+            assert!(result.is_err(), "step {step} must fail when injected");
+            let db_path = state.home.join("studge.db");
+            if step <= 8 {
+                // Before the rename: the vault file is still missing.
+                assert!(
+                    !db_path.is_file(),
+                    "step {step}: no partial vault file may exist"
+                );
+            } else {
+                // After the rename: the new vault is complete and verifies.
+                let store = SqliteStore::open_read_only(&db_path).expect("open installed");
+                store.integrity_check().expect("integrity");
+                assert!(
+                    store.count_ops(&vault_id_of(&state)).expect("count") > 0,
+                    "step {step}: the installed vault is complete"
+                );
+            }
+        }
+        // A clean run afterwards succeeds.
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
+        restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("clean restore");
+        unlock(&state, &pw()).expect("unlock");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    /// B4: unlock on a vault file written by a NEWER version gives the clear
+    /// VaultFileNewerSchema error, not Internal.
+    #[test]
+    fn unlock_gives_a_clear_error_for_a_newer_schema_vault_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, _sk) = unlocked_home_with_kit(&["Alpha"]);
+        lock(&state);
+        {
+            let conn = rusqlite::Connection::open(state.home.join("studge.db")).expect("open");
+            conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                rusqlite::params![
+                    99u32.to_be_bytes().to_vec(),
+                    studge_core::storage::META_SCHEMA_VERSION
+                ],
+            )
+            .expect("bump schema");
+        }
+        assert_eq!(
+            unlock(&state, &pw()),
+            Err(ApiError::VaultFileNewerSchema),
+            "a newer-schema vault file must give a clear error, not Internal"
+        );
+    }
+
+    /// B4: init refuses when the config already names an account — creating
+    /// a new account would orphan the existing vault. The config and the
+    /// store stay untouched, and the original account still unlocks.
+    #[test]
+    fn init_refuses_when_the_config_already_names_an_account() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        lock(&state);
+        let cfg_before = std::fs::read(state.home.join("config.json")).expect("cfg");
+
+        assert!(
+            matches!(init(&state, &pw()), Err(ApiError::AccountExists)),
+            "init must refuse when the config already names an account"
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("config.json")).expect("cfg"),
+            cfg_before,
+            "the config is untouched"
+        );
+        // The original account still unlocks with its own credentials.
+        unlock(&state, &pw()).expect("unlock original");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+        let _ = sk;
     }
 
     /// B3/B6: an older-schema backup upgrades on restore; a newer-schema one

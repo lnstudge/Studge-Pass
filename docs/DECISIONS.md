@@ -1842,6 +1842,14 @@ with the approved SPEC; the founder approves them by merging PR #47.
   connection to the live database; without one, atomicity against concurrent
   savers cannot be proven, so refusing (with the bytes preserved) is the
   safest undoable choice. Listed for the founder.
+- **Amended by D-0621 (B4, 2026-12-30c):** refusing is no longer the only
+  outcome for a missing or unopenable present vault — the new
+  `restore_backup_without_vault` path restores a fully verified backup with
+  only the backup file + master password + Secret Key. The normal (unlocked)
+  restore keeps this refusal (it needs the lock). The `VaultFileMissing`
+  text no longer names "create a new account": `init` refuses when the
+  config already names an account (`AccountExists`), so that way out does
+  not exist.
 - **Status:** Proposed (S3 draft PR) — listed for the founder.
 
 ## D-0619 — A vault with orphan ops still backs up: the orphans are reported by id, never dropped or deleted
@@ -1889,4 +1897,48 @@ with the approved SPEC; the founder approves them by merging PR #47.
   which is why the bug only showed on POSIX. Test:
   `a_second_process_cannot_write_during_the_restore_of_a_damaged_vault`
   (real second process, damaged present vault; fails before the fix).
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0621 — A verified backup restores without any openable vault; newest-ness is unprovable and the result says so
+
+- **Decision:** a new backend restore path (`restore_backup_without_vault`,
+  desktop) needs NO openable vault: the backup file name + master password +
+  Secret Key are enough. It refuses when the config names no account
+  (`NoAccount`); when the present vault file can still be opened
+  (`PresentVaultOpenable` — unlock and use the normal restore, which keeps
+  stronger guarantees: verified kept copy, pin merge, writer lockout); and
+  when the present file was written by a newer schema
+  (`VaultFileNewerSchema`, no downgrade path). Otherwise it verifies the
+  WHOLE backup on a working copy BEFORE anything changes: integrity, schema,
+  account match (the backup's bundle must be stored under the config's
+  account id and unwrap with the given credentials — a wrong password or
+  Secret Key is `WrongCredentials`, another account's backup is
+  `BackupAccountMismatch`), then full history verification with the derived
+  account key (the same checks as the normal restore, orphans reported per
+  D-0619). Only then does it install: any session is dropped (secrets
+  zeroized on drop), a byte-for-byte copy of any existing file is kept FIRST
+  and named in the result, stale `-wal`/`-shm`/`-journal` files are removed,
+  and the verified working copy is atomically renamed over `studge.db`. No
+  lock is held on this path (the present vault is missing or unopenable), so
+  the `std::fs` copy is safe here — D-0620's second-handle rule applies only
+  while a lock is held. Because the present vault could not be read,
+  newest-ness is UNPROVABLE: `RestoreWithoutVaultInfo.newest_proven` is
+  false and the server-head status follows the known rules (a present pin is
+  `Unreadable` when a damaged file existed; a kept pin comes from the backup
+  only). `unlock` never creates an empty vault (`VaultFileMissing`) and maps
+  open failures to clear errors (`VaultFileNewerSchema` / `VaultBusy` /
+  `VaultFileUnreadable`, never a bare `Internal`); `init` refuses when the
+  config already names an account (`AccountExists`), on desktop and CLI.
+  Error texts name only ways out that really exist.
+- **Why:** the founder reproduced being locked out of a damaged vault with no
+  way to restore — D-0618's refusal left no path at all once `unlock` itself
+  fails on the damaged file. Failing closed on an openable present vault
+  keeps the stronger normal-restore guarantees the default; the byte copy
+  preserves the damaged file as forensic evidence; stating newest-ness as
+  unprovable avoids claiming a guarantee this path cannot keep. Tests:
+  `restore_without_vault_*` (missing file, garbage file, truncated file,
+  wrong password, wrong Secret Key, another account's backup, changed backup
+  file, openable present vault, power loss at each of 9 steps),
+  `unlock_gives_a_clear_error_for_a_newer_schema_vault_file`,
+  `init_refuses_when_the_config_already_names_an_account` (desktop + CLI).
 - **Status:** Proposed (S3 draft PR) — listed for the founder.

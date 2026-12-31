@@ -95,7 +95,10 @@ pub enum ApiError {
     StorageFull,
     /// S3 (B3): the config names an account but the vault file is gone.
     /// Unlock must never silently create a new empty database instead.
-    #[error("the vault file is missing; restore a backup or create a new account")]
+    /// Names only a way out that really exists (B4: init refuses when the
+    /// config already names an account, so "create a new account" is not
+    /// one — restoring a backup is).
+    #[error("the vault file is missing; restore a backup to recover the vault")]
     VaultFileMissing,
     /// S3 (B4): the recorded backup no longer contains every op now in the
     /// live vault — a new backup is needed before the guarded operation.
@@ -117,6 +120,25 @@ pub enum ApiError {
     /// drop this process's fcntl locks on it.
     #[error("the present vault is too damaged to copy, so the restore was refused before anything changed")]
     PresentVaultUncopyable,
+    /// S3 B4 (2026-12-30c): the no-openable-vault restore path refuses when
+    /// the present vault file can still be opened — the normal (unlocked)
+    /// restore is the right tool there and keeps stronger guarantees.
+    #[error(
+        "the present vault file can still be opened; unlock and use the normal restore instead"
+    )]
+    PresentVaultOpenable,
+    /// S3 B4: the present vault file was written by a newer version of Studge
+    /// Pass and cannot be opened by this build (no downgrade path).
+    #[error("the present vault file was written by a newer version of Studge Pass and cannot be opened by this build")]
+    VaultFileNewerSchema,
+    /// S3 B4: the vault file exists but is damaged and cannot be opened.
+    /// Names only a way out that really exists (the B4 restore path).
+    #[error("the vault file is damaged and cannot be opened; restore a backup")]
+    VaultFileUnreadable,
+    /// S3 B4: init refuses when the config already names an account —
+    /// creating a new account would orphan the existing vault.
+    #[error("an account already exists on this computer; unlock it, or restore a backup of it")]
+    AccountExists,
     /// S3 (B1): the vault changed while this write was being prepared (for
     /// example a restore replaced it) — the write was refused with a clear
     /// error, not silently lost.
@@ -256,6 +278,17 @@ fn write_config(home: &Path, cfg: &serde_json::Value) -> Result<(), ApiError> {
     std::fs::write(home.join("config.json"), bytes).map_err(|_| ApiError::Internal)
 }
 
+/// S3 (B4): opening the configured vault file must never surface a bare
+/// Internal — say what happened and name only ways out that really exist.
+fn open_present_vault(db_path: &Path) -> Result<SqliteStore, ApiError> {
+    SqliteStore::open(db_path).map_err(|error| match error {
+        studge_core::CoreError::UnsupportedSchemaVersion => ApiError::VaultFileNewerSchema,
+        studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
+        studge_core::CoreError::StorageFull => ApiError::StorageFull,
+        _ => ApiError::VaultFileUnreadable,
+    })
+}
+
 /// Every local account id (hex) that can be found: the config file plus every
 /// account record in the local store. Best effort — an unreadable source
 /// simply contributes nothing.
@@ -304,6 +337,17 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
         return Err(ApiError::WrongCredentials);
     }
     std::fs::create_dir_all(&state.home).map_err(|_| ApiError::Internal)?;
+    // S3 (B4): never create a second account over a configured one — that
+    // would orphan the existing vault. Fail-closed: an unreadable config
+    // also refuses (read_config errors) rather than assuming no account.
+    let existing = read_config(&state.home)?;
+    if existing
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .is_some()
+    {
+        return Err(ApiError::AccountExists);
+    }
     let (mut bundle, secret_key, kit) = create_account(password)?;
     let device_seed: [u8; 32] =
         studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
@@ -407,7 +451,7 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     if !db_path.is_file() {
         return Err(ApiError::VaultFileMissing);
     }
-    let mut store = SqliteStore::open(&db_path).map_err(ApiError::from)?;
+    let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
         .map_err(ApiError::from)?
@@ -665,7 +709,7 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
     if !db_path.is_file() {
         return Err(ApiError::VaultFileMissing);
     }
-    let mut store = SqliteStore::open(&db_path).map_err(ApiError::from)?;
+    let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
         .map_err(ApiError::from)?

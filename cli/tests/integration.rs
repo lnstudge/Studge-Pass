@@ -278,3 +278,61 @@ fn empty_password_unlock_is_error() {
         .failure()
         .stderr(predicates::str::contains("empty password"));
 }
+
+#[test]
+fn init_refuses_when_the_config_already_names_an_account() {
+    let dir = home();
+    let sk = init_and_unlock(&dir);
+    let cfg_before = fs::read(dir.path().join("config.json")).unwrap();
+    // A second init must refuse: creating a new account would orphan the
+    // existing vault (S3 B4, 2026-12-30c).
+    studge()
+        .env("STUDGE_HOME", dir.path())
+        .args(["init", "--password-stdin"])
+        .write_stdin("pw123\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("already exists"));
+    assert_eq!(
+        fs::read(dir.path().join("config.json")).unwrap(),
+        cfg_before,
+        "the config is untouched"
+    );
+    // The original account still unlocks with its own credentials.
+    studge()
+        .env("STUDGE_HOME", dir.path())
+        .args(["lock"])
+        .assert()
+        .success();
+    studge()
+        .env("STUDGE_HOME", dir.path())
+        .args(["unlock", "--password-stdin"])
+        .write_stdin(format!("pw123\n{sk}\n"))
+        .assert()
+        .success();
+}
+
+#[test]
+fn unlock_never_creates_an_empty_vault_file() {
+    let dir = home();
+    let sk = init_and_unlock(&dir);
+    studge()
+        .env("STUDGE_HOME", dir.path())
+        .args(["lock"])
+        .assert()
+        .success();
+    fs::remove_file(dir.path().join("studge.db")).unwrap();
+    // The config names an account, so a missing vault file is data loss:
+    // unlock must refuse clearly and must NOT create a new empty database.
+    studge()
+        .env("STUDGE_HOME", dir.path())
+        .args(["unlock", "--password-stdin"])
+        .write_stdin(format!("pw123\n{sk}\n"))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("vault file is missing"));
+    assert!(
+        !dir.path().join("studge.db").exists(),
+        "unlock must never create an empty vault file"
+    );
+}
