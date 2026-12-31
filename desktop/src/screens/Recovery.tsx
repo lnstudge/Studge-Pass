@@ -420,7 +420,7 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
                 {t("recovery.codeBanner")}
               </Banner>
               <p className="sd-confirm-code">{request.confirmation_code}</p>
-              <CopyButton value={request.confirmation_code} label={t("common.copy")} clearOnExpire />
+              <CopyButton value={request.confirmation_code} label={t("common.copy")} copyValue={api.copySecretText} />
               <Field label={t("recovery.requestBlob")}>
                 <Input readOnly value={request.request} />
               </Field>
@@ -428,7 +428,7 @@ export function Recovery({ onError }: { onError: (message: string) => void }) {
               <Field label={t("recovery.requestSeed")} hint={t("recovery.requestSeedHint")}>
                 <Input readOnly value={request.request_seed} />
               </Field>
-              <CopyButton value={request.request_seed} label={t("common.copy")} />
+              <CopyButton value={request.request_seed} label={t("common.copy")} copyValue={api.copySecretText} />
             </div>
           )}
           <Field label={t("recovery.finishRequest")}>

@@ -28,6 +28,7 @@ pub fn run() {
             commands::list_items,
             commands::reveal_item,
             commands::copy_item,
+            commands::copy_secret_text,
             commands::item_view,
             commands::add_item,
             commands::update_item,

@@ -63,6 +63,9 @@ vi.mock("../src/lib/api", () => ({
   // nothing. Resolving the secret either way keeps this file runnable
   // against both shapes so the pre-fix failure is observable.
   copyItem: vi.fn().mockResolvedValue(SECRET),
+  // S3 C3: secret strings the webview already holds (generated password,
+  // recovery codes/seeds, invite/safety codes) copy through this command.
+  copySecretText: vi.fn().mockResolvedValue(undefined),
   lock: vi.fn().mockResolvedValue({ configured: true, unlocked: false, account_id: null, item_count: 0 }),
   // LockoutGuardBanner mounts on the vault screen and polls this.
   recoveryStatus: vi.fn().mockResolvedValue({
@@ -77,6 +80,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App";
+import { Generator } from "../src/screens/Generator";
 import * as api from "../src/lib/api";
 import { initialState, reducer, CLIPBOARD_SECONDS } from "../src/lib/state";
 
@@ -105,6 +109,7 @@ async function flush() {
 beforeEach(() => {
   writeText.mockClear();
   vi.mocked(api.copyItem).mockClear();
+  vi.mocked(api.copySecretText).mockClear();
 });
 
 afterEach(() => {
@@ -162,5 +167,39 @@ describe("copy flow (C1)", () => {
     // The countdown still runs down to zero and clears the display state.
     for (let i = 0; i < CLIPBOARD_SECONDS; i++) s = reducer(s, { type: "tick" });
     expect(s.clipboard).toBeNull();
+  });
+
+  it("the generator copy routes through the Rust clipboard guard (S3 C3)", async () => {
+    const { root, container } = mount(
+      createElement(Generator, { onGenerate: async () => SECRET }),
+    );
+    try {
+      const genButton = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "generator.regenerate",
+      );
+      expect(genButton).toBeDefined();
+      await act(async () => {
+        genButton!.click();
+      });
+      await flush();
+      // The password shows in a PasswordField input (value, not text).
+      const pwInput = [...container.querySelectorAll("input")].find((i) => i.value === SECRET);
+      expect(pwInput, "generated password input").toBeDefined();
+      const copyButton = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "generator.copy",
+      );
+      expect(copyButton).toBeDefined();
+      await act(async () => {
+        copyButton!.click();
+      });
+      await flush();
+      // S3 C3: the generated password is a secret — its copy must go
+      // through the Rust-side guard (marked write + hash-compared clear),
+      // never through the webview's own clipboard write.
+      expect(api.copySecretText).toHaveBeenCalledWith(SECRET);
+      expect(writeText).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+    }
   });
 });

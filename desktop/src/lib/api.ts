@@ -254,6 +254,15 @@ export async function copyItem(id: string, field: string): Promise<void> {
   return invoke<void>("copy_item", { id, field });
 }
 
+/** S3 C3: copies a secret string the webview already holds (generated
+ *  password, recovery confirmation code or request seed, invite/safety
+ *  code) through the Rust-side clipboard guard — marked write (C2) and
+ *  hash-compared clear at countdown end, on lock and on quit (C1). */
+export async function copySecretText(text: string): Promise<void> {
+  if (!isTauri()) throw new Error("not running inside Tauri");
+  return invoke<void>("copy_secret_text", { text });
+}
+
 export async function itemView(id: string): Promise<ItemView> {
   if (!isTauri()) throw new Error("not running inside Tauri");
   return invoke<ItemView>("item_view", { id });

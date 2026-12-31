@@ -1722,8 +1722,13 @@ re-wraps the AK; there is no downgrade path and no “try both” behaviour.
 
 - All key material lives in `Zeroizing`/`SecretBox`; `Debug` is implemented
   manually and redacts.
-- Secrets are never serialised into errors, logs, telemetry, crash reports or
-  the clipboard history.
+- Secrets are never serialised into errors, logs, telemetry or crash
+  reports. Clipboard copies are cleared hash-compared after the countdown,
+  on lock and on quit (desktop D-0624; extension popup compare-then-clear
+  D-0626, residual R-1318) and marked so history/cloud skip them where the
+  platform offers a mechanism (Windows registered formats — OS-enforced;
+  macOS ConcealedType / Linux x-kde-passwordManagerHint — manager-honored,
+  D-0625); managers that ignore the marking can still retain the clip.
 - Comparisons of tags, tokens and hashes use `subtle::ConstantTimeEq`.
 - Buffers are zeroized on lock, on error and on drop.
 

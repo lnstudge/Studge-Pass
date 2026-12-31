@@ -435,9 +435,14 @@ function ItemDetail({
           Show username
         </Button>
         {revealed?.field === "password" ? (
+          // S3 C3: a revealed password is a secret — clearOnExpire clears
+          // the OS clipboard at countdown end, compare-then-clear (read
+          // back first), so a later user copy is never wiped. Needs the
+          // clipboardRead permission (manifest.base.json).
           <CopyButton
             value={revealed.value}
             label="Copy password"
+            clearOnExpire
             onExpire={onClearRevealed}
           />
         ) : (
@@ -520,7 +525,9 @@ function Generator({ onBack }: { onBack: () => void }) {
       {value && (
         <div className="sd-row" style={{ gap: 8 }}>
           <code style={{ wordBreak: "break-all" }}>{value}</code>
-          <CopyButton value={value} label="Copy" onExpire={() => setValue(null)} />
+          {/* S3 C3: a generated password is a secret — compare-then-clear
+              at countdown end (clearOnExpire), like the password copy. */}
+          <CopyButton value={value} label="Copy" clearOnExpire onExpire={() => setValue(null)} />
         </div>
       )}
       {error && <Banner variant="critical" title={error} />}

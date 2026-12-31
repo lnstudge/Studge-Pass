@@ -82,6 +82,17 @@ pub async fn copy_item(
     api::copy(&state, &id, &field).map_err(map_err)
 }
 
+/// S3 C3: copies a secret string the webview already holds (generated
+/// password, recovery confirmation code or request seed, invite/safety
+/// code) through the same clipboard guard as `copy_item` — marked write
+/// (C2) and hash-compared clear at countdown end, lock and quit (C1).
+/// Returns no plaintext; the parameter is zeroized on drop.
+#[tauri::command]
+pub async fn copy_secret_text(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let text = Zeroizing::new(text);
+    api::copy_secret_text(&state, &text).map_err(map_err)
+}
+
 #[tauri::command]
 pub async fn item_view(state: State<'_, AppState>, id: String) -> Result<ItemView, String> {
     api::item_view(&state, &id).map_err(map_err)

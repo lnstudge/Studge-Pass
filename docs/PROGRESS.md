@@ -1793,3 +1793,79 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   `KT_LOG_PUBLIC_KEY` constant in `core/src/kt.rs` with its public key so
   clients verify STH signatures against the real log (D-1105, R-1101).
 
+
+## S3 work order part C — desktop/extension clipboard clearing (branch fix/desktop-clipboard-clear, draft PR #153)
+
+- **Status:** In review (draft PR #153, branch from main 5546a4c)
+- **Dates:** 2026-12-30 → 2026-12-31
+- **Decisions:** D-0624 (Rust-owned hash-compared clear), D-0625 (history/cloud marking), D-0626 (every secret copy button clears, compare-then-clear) · **Risks:** R-0702 + clipboard row + R-1115 corrected, R-1318 added
+
+### What changed
+
+- **C1 — the OS clipboard is actually cleared now.** Before, `doCopy` wrote
+  the secret with `navigator.clipboard.writeText` and the 30 s countdown
+  only cleared React state — the password stayed on the clipboard
+  indefinitely. Now the Rust side (`desktop/src-tauri/src/clipboard.rs`,
+  mirroring the CLI's `clear_clipboard.rs`) writes the secret itself,
+  returns no plaintext to JS, and clears the clipboard at the countdown
+  end, on lock and on quit — only while it still holds exactly what was
+  copied (random 32-byte key + BLAKE3 keyed hash, subtle constant-time
+  compare; epoch supersedes older timers), so a later user copy is never
+  wiped.
+- **C2 — secret writes are marked so history/cloud skip them.** Windows:
+  registered formats `CanIncludeInClipboardHistory` /
+  `CanUploadToCloudClipboard` (0 DWORD, OS-enforced; MS doc
+  https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats).
+  macOS: `org.nspasteboard.ConcealedType` (manager-honored, not
+  OS-enforced; Universal Clipboard not excluded — open follow-up). Linux:
+  `x-kde-passwordManagerHint` (manager-honored; X11 has no mechanism).
+- **C3 — every secret copy button audited and fixed.** Desktop: generator
+  password, recovery confirmation code + request seed, invite/safety codes
+  route through the new `copy_secret_text` command (same guard) via
+  CopyButton's `copyValue` prop. Extension popup: "Copy password" and
+  generator "Copy" gained `clearOnExpire`; `manifest.base.json` adds
+  `clipboardRead`. `CopyButton.clearOnExpire` is now compare-then-clear
+  (read back, wipe only if unchanged) — the old blind `writeText("")`
+  could wipe a later user copy. Ciphertext blobs and links keep no-clear
+  buttons (not secrets; accepted residual).
+
+### How to try it
+
+- Desktop: copy a password — the banner counts down; at zero the OS
+  clipboard is empty (paste somewhere to check). Copy, then copy something
+  else in another app before the countdown ends: the other app's text
+  survives. Lock or quit mid-countdown: the clipboard is cleared if it
+  still holds our copy. On Windows, Win+V history shows no Studge clip.
+- Tests: `cargo test -p studge-desktop --features test-keystore` (clipboard
+  guard unit + api tests); the real-OS-clipboard proofs are `#[ignore]`d —
+  run locally with
+  `cargo test -p studge-desktop --features test-keystore real_os_clipboard -- --ignored --test-threads=1`.
+  TS: `pnpm vitest run` in `desktop/`, `design/`, `extension/`.
+
+### Test results (local, GNU toolchain)
+
+- Red-first evidence captured for every fix (logs on the dev machine
+  D:/dev/tmp/c1-*, c2-*, c3-*): the App-level vitest failed pre-fix with
+  `writeText` called with the secret; the CopyButton compare-then-clear
+  tests failed pre-fix with the blind `writeText("")` wiping a later user
+  copy; the Windows format test failed pre-fix with the registered format
+  absent; the extension popup tests failed pre-fix with no clear at all.
+- Post-fix: cargo fmt clean, clippy `-D warnings` clean, full
+  `cargo test -p studge-desktop --features test-keystore` green
+  (lib 25 + flows 10 + shell 6), 4 real-OS-clipboard tests pass on
+  Windows, desktop vitest 29/29, design 122/122, extension 31/31, tsc +
+  eslint clean in all three packages.
+
+### Known gaps and open questions
+
+- Extension popup: the clear only runs while the popup is open (R-1318);
+  MV3 workers have no Clipboard API.
+- macOS Universal Clipboard (`.currentHostOnly`) is not set by arboard —
+  follow-up; macOS/Linux markings are manager-honored, not OS-enforced.
+- Windows `ExcludeClipboardContentFromMonitorProcessing` (same MS page)
+  not set — possible strengthening, founder to decide (noted in D-0625).
+- Hard kill between copy and clear leaves the clip until replaced (no
+  userspace timer survives that) — accepted residual in the S3 part C
+  self-attack review.
+- Displayed secrets (generated password, recovery codes/seeds) still live
+  in JS state while shown (R-0702 residual, by design).

@@ -147,7 +147,13 @@ export function Share({
               </Button>
             </div>
             {invite && (
-              <InviteCard link={invite.link} code={invite.code} role={invite.role as "editor" | "viewer"} expiresAt={invite.expires_at} />
+              <InviteCard
+                link={invite.link}
+                code={invite.code}
+                role={invite.role as "editor" | "viewer"}
+                expiresAt={invite.expires_at}
+                copyValue={api.copySecretText}
+              />
             )}
           </div>
         </Card>
@@ -246,7 +252,7 @@ export function Share({
                     {t("share.safety.show")}
                   </Button>
                 </div>
-                {safetyCode && <SafetyCodePanel code={safetyCode} otherLabel={t("share.safety.otherPerson")} />}
+                {safetyCode && <SafetyCodePanel code={safetyCode} otherLabel={t("share.safety.otherPerson")} copyValue={api.copySecretText} />}
                 <label className="sd-row">
                   <input
                     type="checkbox"

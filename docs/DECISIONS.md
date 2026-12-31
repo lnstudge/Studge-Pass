@@ -1739,3 +1739,38 @@ with the approved SPEC; the founder approves them by merging PR #47.
   Verified on Windows by a real-clipboard test asserting both registered
   formats are present with the 0 DWORD after a secret write and absent
   after a plain write (clipboard.rs ignored test, run locally).
+
+## D-0626 — Every secret copy button clears the OS clipboard, compare-then-clear (S3 C3)
+
+- **Decision:** every button that copies a secret clears the OS clipboard,
+  and no clear ever wipes a later user copy:
+  - `CopyButton.clearOnExpire` (design system, used by the extension popup
+    and Storybook) is now compare-then-clear: at countdown end it reads the
+    clipboard back and wipes only if the text still equals the copied value;
+    a refused read or a different text means no clear. The extension
+    popup's "Copy password" and generator "Copy" gained `clearOnExpire`,
+    and `manifest.base.json` adds the `clipboardRead` permission the
+    read-back needs.
+  - On the desktop, secret copies that are not item fields (generated
+    password, recovery confirmation code and request seed, invite/safety
+    codes) route through the new `copy_secret_text` command — the same
+    Rust-side guard as `copy_item` (marked write D-0625, hash-compared
+    clear D-0624) — via CopyButton's new `copyValue` prop, drilled through
+    `SafetyCodePanel`/`InviteCard`. The webview never writes the OS
+    clipboard for secrets.
+  - Ciphertext blobs (recovery envelopes/shares, share acceptance, KT
+    payloads) and links are NOT secrets and keep their no-clear copy
+    buttons — accepted residual, recorded in the Phase 12 self-attack
+    item 10 correction.
+- **Why:** the C3 audit found the same C1 mistake on every other secret
+  copy button: the extension popup copied passwords with no clear at all,
+  the desktop generator and request seed likewise, and the existing
+  `clearOnExpire` cleared blindly (`writeText("")`), which would wipe a
+  copy the user made in between. Compare-then-clear (or the Rust hash
+  compare) is the only clear that cannot destroy user data.
+- **Options considered:** blind clear everywhere (rejected: destroys later
+  user copies); routing extension copies through the background worker
+  (rejected: MV3 service workers have no Clipboard API); clearing on popup
+  close (rejected: unload handlers cannot reliably perform async clipboard
+  reads/writes — recorded as residual R-1318 instead).
+- **Status:** Approved by founder (S3 work order 2026-12-30, part C3).

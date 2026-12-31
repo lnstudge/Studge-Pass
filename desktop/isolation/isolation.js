@@ -18,6 +18,7 @@
     "list_items",
     "reveal_item",
     "copy_item",
+    "copy_secret_text",
     "item_view",
     "add_item",
     "update_item",

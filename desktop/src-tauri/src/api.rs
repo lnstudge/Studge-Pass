@@ -514,6 +514,21 @@ fn clipboard_delay(state: &AppState) -> Duration {
     Duration::from_secs(u64::from(if secs == 0 { 30 } else { secs }))
 }
 
+/// S3 C3: copy a secret string the webview already holds (generated
+/// password, recovery confirmation code or request seed, invite/safety
+/// code) through the same clipboard guard as `copy` — marked write (C2)
+/// and hash-compared clear at countdown end, on lock and on quit (C1).
+/// The text arrives from the webview because the screen already displays
+/// it; the Rust side zeroizes its copy and returns no plaintext.
+pub fn copy_secret_text(state: &AppState, text: &str) -> Result<(), ApiError> {
+    clipboard::copy_value(
+        &state.clipboard,
+        text,
+        clipboard_delay(state),
+        &state.clipboard_factory,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Phase 7 flows: item CRUD, generator, import, devices, settings, TOTP view.
 // Secrets still cross into JS only via reveal/copy/totp_code/generate.
@@ -2663,6 +2678,23 @@ mod tests {
             lock(&state);
             let s = fake.lock().unwrap();
             assert_eq!(s.text, "user-copied-this");
+        }
+
+        #[test]
+        fn copy_secret_text_arms_the_same_guard() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            // S3 C3: arbitrary secret strings (generated passwords, recovery
+            // codes/seeds, invite/safety codes) go through the same guard as
+            // item-field copies — marked write, hash-compared timed clear.
+            copy_secret_text(&state, "demo-only-password").expect("copy");
+            {
+                let s = fake.lock().unwrap();
+                assert_eq!(s.text, "demo-only-password");
+                assert_eq!(s.secret_writes, vec!["demo-only-password".to_string()]);
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(fake.lock().unwrap().text, "", "the countdown must clear it");
         }
 
         #[test]

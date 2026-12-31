@@ -6,14 +6,26 @@ import { cx } from "../lib/cx";
 export const COPY_SECONDS = 30;
 
 /** Copy-to-clipboard button with a visible countdown; calls onExpire when the
- *  countdown ends so the caller can wipe its copy of the secret. With
- *  `clearOnExpire` the OS clipboard is cleared too (writeText("")) — use it
- *  for secret values (codes, seeds), not for links or ciphertext blobs. */
+ *  countdown ends so the caller can wipe its copy of the secret.
+ *
+ *  Clipboard clearing (S3 C3): with `clearOnExpire` the OS clipboard is
+ *  cleared at countdown end ONLY if it still holds exactly the copied value
+ *  (read back and compared first) — a later copy by the user, here or in
+ *  another app, is never wiped; if the read is refused, nothing is cleared.
+ *  Use it for secret values (codes, seeds, passwords), not for links or
+ *  ciphertext blobs. With `copyValue` the write goes through the given
+ *  function instead of navigator.clipboard (the desktop app routes secret
+ *  copies through the Rust side, which owns the clipboard and its
+ *  hash-compared clear); the component then never touches
+ *  navigator.clipboard and never clears — the copy implementation owns
+ *  clearing. Honest limit: the countdown lives in this component, so if the
+ *  host UI unmounts first (e.g. the extension popup closes) no clear fires. */
 export function CopyButton({
   value,
   onCopied,
   onExpire,
   clearOnExpire = false,
+  copyValue,
   label = "Copy",
   className,
 }: {
@@ -21,6 +33,7 @@ export function CopyButton({
   onCopied?: () => void;
   onExpire?: () => void;
   clearOnExpire?: boolean;
+  copyValue?: (value: string) => Promise<void>;
   label?: string;
   className?: string;
 }) {
@@ -33,7 +46,11 @@ export function CopyButton({
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(value);
+      if (copyValue) {
+        await copyValue(value);
+      } else {
+        await navigator.clipboard.writeText(value);
+      }
     } catch {
       // Clipboard refused: nothing was copied, so no countdown starts.
       return;
@@ -46,10 +63,20 @@ export function CopyButton({
         if (s === null) return s;
         if (s <= 1) {
           if (timer.current) clearInterval(timer.current);
-          if (clearOnExpire) {
-            // Best-effort: the clipboard may be unavailable or the write
-            // refused; the DOM wipe via onExpire still happens either way.
-            void navigator.clipboard?.writeText("")?.catch(() => {});
+          if (clearOnExpire && !copyValue) {
+            // Compare-then-clear (S3 C3): wipe the OS clipboard only while
+            // it still holds exactly what we copied. A refused read or a
+            // different text means the user copied something else — leave
+            // it alone. Best-effort; the DOM wipe via onExpire happens
+            // either way.
+            void (async () => {
+              try {
+                const current = await navigator.clipboard.readText();
+                if (current === value) await navigator.clipboard.writeText("");
+              } catch {
+                // Read or clear refused: never wipe unknown content.
+              }
+            })();
           }
           onExpire?.();
           return null;
