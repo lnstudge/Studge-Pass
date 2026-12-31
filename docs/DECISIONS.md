@@ -1843,3 +1843,26 @@ with the approved SPEC; the founder approves them by merging PR #47.
   savers cannot be proven, so refusing (with the bytes preserved) is the
   safest undoable choice. Listed for the founder.
 - **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0619 — A vault with orphan ops still backs up: the orphans are reported by id, never dropped or deleted
+
+- **Decision:** an op whose parents are missing from the store (an orphan —
+  the shape pre-guard writers left after a restore, B1 of 2026-12-30c) no
+  longer fails backup verification. The backup COMPLETES; `BackupInfo`
+  (and `RestoreInfo`, and the verification record the B5 guard re-checks)
+  carry `orphan_ops`: the orphan op ids as hash hex only, never contents.
+  The orphan stays in the live vault and inside the backup file — it is
+  never dropped silently and never deleted. `op_count`/`item_count` count
+  only the verified history. Any OTHER rejection (bad signature, unknown
+  device, a parent that exists but was itself rejected) still fails the
+  verification with `BackupVerificationFailed`.
+- **Why:** with the B1 guard in the store, new orphans cannot be written;
+  but a vault damaged BEFORE the guard (or by file-level corruption) would
+  otherwise refuse every backup forever (`BackupVerificationFailed` on each
+  attempt, even after new items are added) — the founder reproduced exactly
+  that. Refusing forever blocks the user's only safety net; silently
+  dropping the op would hide damage. Completing the backup with the ids
+  listed is the safe, explicit result: the bytes are preserved for forensics
+  and later repair, and the user is told precisely which ops are not part of
+  the verified history. Test: `backup_reports_orphan_ops_and_still_completes`.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.

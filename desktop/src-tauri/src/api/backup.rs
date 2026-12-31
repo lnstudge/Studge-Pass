@@ -70,6 +70,12 @@ pub struct BackupInfo {
     pub created_at: String,
     pub item_count: usize,
     pub op_count: usize,
+    /// B2 (2026-12-30c): ops whose parents are missing from the vault (id
+    /// only — op hash hex, never contents). They are preserved in the file
+    /// and in the live vault, but are not part of the verified history; the
+    /// backup still completes and says so here instead of failing forever.
+    #[serde(default)]
+    pub orphan_ops: Vec<String>,
 }
 
 /// B6: what happened to the newest known server head (the pin) across a
@@ -113,6 +119,9 @@ pub struct RestoreInfo {
     pub item_count: usize,
     /// What happened to the newest known server head (B6).
     pub server_head: ServerHeadStatus,
+    /// B2: ops in the restored content whose parents are missing (id only).
+    #[serde(default)]
+    pub orphan_ops: Vec<String>,
 }
 
 /// The verification record written into the store's meta table after a
@@ -131,6 +140,9 @@ struct VerificationRecord {
     heads: Vec<String>,
     /// The signed local head's hash, hex, when present.
     local_head: Option<String>,
+    /// B2: orphan op ids (hash hex) reported at verification time.
+    #[serde(default)]
+    orphan_ops: Vec<String>,
 }
 
 /// The meta key prefix for the verification record of one vault.
@@ -250,6 +262,9 @@ struct VerifiedVault {
     heads: Vec<OpHash>,
     /// The signed local head's hash, when present.
     local_head: Option<OpHash>,
+    /// B2 (2026-12-30c): sorted ids of ops whose parents are missing from
+    /// the store (orphans) — reported, preserved, never silently dropped.
+    orphan_ops: Vec<OpHash>,
 }
 
 /// Verifies one store with the unlocked session's keys (the B2/B3 checks):
@@ -259,9 +274,13 @@ struct VerifiedVault {
 ///   cannot pass;
 /// - every vault id in the file must be the session's vault — a different
 ///   vault's file is refused;
-/// - every op must verify into the DAG (signatures, parents, Lamport) — any
-///   rejected op fails the verification, unlike a live load which surfaces
-///   and tolerates it;
+/// - every op must verify into the DAG (signatures, parents, Lamport) —
+///   any rejected op fails the verification, unlike a live load which
+///   surfaces and tolerates it. EXCEPTION (B2, 2026-12-30c): an op whose
+///   parents are missing from the store (an orphan) is collected into
+///   `VerifiedVault::orphan_ops` and reported by id instead of failing —
+///   the backup must not be blocked forever by damage a pre-guard writer
+///   left behind;
 /// - every vault key must unwrap and match its key id (read-only load: the
 ///   file being checked is never modified);
 /// - every item must decrypt (materialise);
@@ -288,8 +307,35 @@ fn verify_store_with_session(
         return Err(ApiError::BackupAccountMismatch);
     }
     let (dag, rejected, _) = load_dag(store, session.vault_id, &devices)?;
+    // B2 (2026-12-30c): an op whose parents are missing from the store (an
+    // orphan — the shape pre-guard writers left after a restore) is reported
+    // by id and does NOT fail the verification: the backup completes and the
+    // result lists the ids, and the op is preserved in the file and the live
+    // vault (never dropped, never deleted). Any OTHER rejection — bad
+    // signature, unknown device, a parent that exists but was itself
+    // rejected — still fails verification.
+    let mut orphan_ops: Vec<OpHash> = Vec::new();
     if !rejected.is_empty() {
-        return Err(ApiError::BackupVerificationFailed);
+        let ops = store
+            .list_ops(&session.vault_id)
+            .map_err(|_| ApiError::BackupVerificationFailed)?;
+        let mut all: std::collections::BTreeSet<OpHash> = std::collections::BTreeSet::new();
+        let mut parents_of: std::collections::BTreeMap<OpHash, Vec<OpHash>> =
+            std::collections::BTreeMap::new();
+        for op in &ops {
+            let hash = op.hash().map_err(|_| ApiError::BackupVerificationFailed)?;
+            all.insert(hash);
+            parents_of.insert(hash, op.op().parents().to_vec());
+        }
+        for hash in &rejected {
+            match parents_of.get(hash) {
+                Some(parents) if parents.iter().any(|p| !all.contains(p)) => {
+                    orphan_ops.push(*hash);
+                }
+                _ => return Err(ApiError::BackupVerificationFailed),
+            }
+        }
+        orphan_ops.sort();
     }
     let ring = studge_core::oplog::load_vault_keyring_readonly(
         store,
@@ -329,6 +375,7 @@ fn verify_store_with_session(
         lamport_max: dag.lamport_max(),
         heads,
         local_head,
+        orphan_ops,
     })
 }
 
@@ -378,6 +425,7 @@ fn record_for(file_name: &str, verified: &VerifiedVault) -> Result<VerificationR
         lamport_max: verified.lamport_max,
         heads: verified.heads.iter().map(|h| hex(h)).collect(),
         local_head: verified.local_head.map(|h| hex(&h)),
+        orphan_ops: verified.orphan_ops.iter().map(|h| hex(h)).collect(),
     })
 }
 
@@ -484,6 +532,7 @@ fn create_verified_backup_inner(
         created_at: record.created_at,
         item_count: record.item_count,
         op_count: record.op_count,
+        orphan_ops: record.orphan_ops.clone(),
     })
 }
 
@@ -778,6 +827,7 @@ fn restore_inner(
             kept_copy_method: kept_method,
             item_count: verified.item_count,
             server_head,
+            orphan_ops: verified.orphan_ops.iter().map(|h| hex(h)).collect(),
         })
     })();
 
@@ -948,11 +998,13 @@ pub fn require_verified_backup(state: &AppState) -> Result<(), ApiError> {
         let verified = verify_store_with_session(&working, &session, &account_key)?;
         let heads: Vec<String> = verified.heads.iter().map(|h| hex(h)).collect();
         let local_head = verified.local_head.map(|h| hex(&h));
+        let orphan_hex: Vec<String> = verified.orphan_ops.iter().map(|h| hex(h)).collect();
         if verified.item_count != record.item_count
             || verified.op_count != record.op_count
             || verified.lamport_max != record.lamport_max
             || heads != record.heads
             || local_head != record.local_head
+            || orphan_hex != record.orphan_ops
         {
             return Err(ApiError::BackupVerificationFailed);
         }
@@ -1370,6 +1422,97 @@ mod tests {
             Err(ApiError::BackupAccountMismatch)
         );
         assert_eq!(list(&state).expect("list").len(), 1);
+    }
+
+    /// B2 (2026-12-30c): a vault that already carries an orphan op (an op
+    /// whose parents are missing — the shape the pre-guard writers left
+    /// after a restore) must not block backups forever. The backup completes,
+    /// the orphan is reported by id only, and it is never dropped or deleted:
+    /// it stays in the live vault and inside the backup file.
+    #[test]
+    fn backup_reports_orphan_ops_and_still_completes() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha"]);
+        let (session, _ak) = session_and_key(&state).expect("session");
+
+        // Inject an orphan op into the LIVE vault: signed by this device
+        // (so the only thing wrong with it is the missing parent), sealed
+        // with the vault key, parent existing nowhere. Raw SQL, because the
+        // store guard (B1) now refuses exactly this write — the damage being
+        // simulated is what pre-guard writers left behind.
+        let orphan = {
+            let item_id = [0x99u8; 16];
+            let envelope = Op::seal_payload(
+                &session.vk,
+                &session.vault_id,
+                &item_id,
+                OpKind::Create,
+                b"orphan",
+            )
+            .expect("seal");
+            Op::new(
+                session.vault_id,
+                [0x98u8; 16],
+                vec![[0xEE; 32]],
+                99,
+                session.device_id,
+                Timestamp::now().expect("now"),
+                OpKind::Create,
+                Some(item_id),
+                envelope,
+                studge_core::crypto::keys::vault_key_id(&session.vk, &session.vault_id),
+            )
+            .expect("op")
+            .sign(&session.device_key())
+            .expect("sign")
+        };
+        let orphan_hash = orphan.hash().expect("hash");
+        {
+            let conn = rusqlite::Connection::open(state.home.join("studge.db")).expect("open");
+            conn.execute(
+                "INSERT INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    session.vault_id.to_vec(),
+                    orphan_hash.to_vec(),
+                    99i64,
+                    orphan.to_cbor().expect("cbor")
+                ],
+            )
+            .expect("insert orphan");
+        }
+
+        // The backup completes and reports the orphan by id (hash hex only).
+        let info = create_verified_backup(&state).expect("backup completes despite the orphan");
+        assert_eq!(
+            info.orphan_ops,
+            vec![hex(&orphan_hash)],
+            "the orphan op is reported by id"
+        );
+
+        // Never deleted from the live vault...
+        let live = SqliteStore::open(&state.home.join("studge.db")).expect("open live");
+        assert!(
+            live.get_op(&session.vault_id, &orphan_hash)
+                .expect("get")
+                .is_some(),
+            "the orphan stays in the live vault"
+        );
+        // ...and never dropped from the backup file either.
+        let backup =
+            SqliteStore::open_read_only(&state.home.join(&info.file_name)).expect("open backup");
+        assert!(
+            backup
+                .get_op(&session.vault_id, &orphan_hash)
+                .expect("get")
+                .is_some(),
+            "the orphan is preserved inside the backup file"
+        );
+
+        // Not blocked forever: a new item and a second backup still work.
+        add_item(&state, login_input("Beta", &format!("{}-1", pw()))).expect("add item");
+        let info2 = create_verified_backup(&state).expect("second backup");
+        assert_eq!(info2.orphan_ops, vec![hex(&orphan_hash)]);
+        assert_eq!(list(&state).expect("list").len(), 2);
     }
 
     /// B3/B6: an older-schema backup upgrades on restore; a newer-schema one
