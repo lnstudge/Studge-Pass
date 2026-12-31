@@ -51,6 +51,15 @@ pub trait LocalStore {
     fn schema_version(&self) -> CoreResult<u32>;
 
     /// Stores an op by hash. Re-storing the same op is a no-op.
+    ///
+    /// S3 B1 (2026-12-30c): the compare-and-swap guard lives INSIDE the
+    /// store — every parent of the op must already exist in this vault,
+    /// checked in the same transaction as the insert. An op prepared from
+    /// replaced history (a restore) is refused with
+    /// [`CoreError::UnknownParent`] and writes nothing, so no caller can
+    /// forget the check. Writers that also advance the head must use
+    /// [`LocalStore::commit_sync_point`] so op and head land in ONE
+    /// transaction.
     fn put_op(&mut self, op: &StoredOp) -> CoreResult<()>;
 
     /// Reads an op by hash.
@@ -63,6 +72,12 @@ pub trait LocalStore {
     fn count_ops(&self, vault_id: &[u8; 16]) -> CoreResult<usize>;
 
     /// Stores the latest verified head for a vault.
+    ///
+    /// S3 B1: same in-store guard as [`LocalStore::put_op`] — every op the
+    /// head names must exist in this vault, checked in the same transaction
+    /// as the write; a head prepared from replaced history is refused with
+    /// [`CoreError::UnknownParent`] and writes nothing. Re-storing the
+    /// identical head is a no-op.
     fn put_head(&mut self, head: &VaultHead) -> CoreResult<()>;
 
     /// The latest stored head for a vault.
@@ -141,6 +156,12 @@ pub trait LocalStore {
     /// Writes ops, the local head, the sync state record and newly accepted
     /// op hashes in ONE transaction (S2-C.1): a crash between the writes
     /// leaves either all of them or none of them on disk.
+    ///
+    /// S3 B1: the compare-and-swap guard runs inside that transaction,
+    /// before any write — every parent of every op, and every op the head
+    /// names, must exist in the store or in this batch, otherwise the whole
+    /// write is refused with [`CoreError::UnknownParent`] and nothing is
+    /// written.
     ///
     /// `head` is the LOCAL head; the server head lives in `record`.
     fn commit_sync_point(

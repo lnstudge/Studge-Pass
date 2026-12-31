@@ -392,12 +392,14 @@ pub fn add(vault: String, member: String, role: String, member_fingerprint: Stri
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut store = app.open_store()?;
-    store.put_op(&op).map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!(
-        "membership op {} appended (epoch {})",
-        hex_encode(op.op().op_id()),
-        new_epoch
-    );
+    let op_id_hex = hex_encode(op.op().op_id());
+    // S3 B1 (2026-12-30c): the guarded one-transaction commit — a write
+    // prepared from replaced history is refused with a clear error and
+    // writes nothing.
+    store
+        .commit_sync_point(&vault_id, &[op], None, None, &[])
+        .map_err(vault_util::map_store_err)?;
+    println!("membership op {} appended (epoch {})", op_id_hex, new_epoch);
     Ok(())
 }
 

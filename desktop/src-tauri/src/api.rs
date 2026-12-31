@@ -1640,6 +1640,22 @@ pub fn share_add_member(
     role: String,
     member_fingerprint_hex: String,
 ) -> Result<ShareOverview, ApiError> {
+    share_add_member_inner(state, member_hex, role, member_fingerprint_hex, &mut || {})
+}
+
+/// The share-add write with a hook that runs after the op is prepared and
+/// before it is written. Production passes a no-op; the B1 stale-write race
+/// test uses the hook to replace the vault's history in exactly that window
+/// (the window the store's compare-and-swap guard exists for). The hook is
+/// the same test pattern as the restore's `on_critical_point`.
+#[allow(clippy::too_many_arguments)]
+fn share_add_member_inner(
+    state: &AppState,
+    member_hex: String,
+    role: String,
+    member_fingerprint_hex: String,
+    before_write: &mut dyn FnMut(),
+) -> Result<ShareOverview, ApiError> {
     let member_id: [u8; 16] = hex_decode(&member_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -1703,7 +1719,19 @@ pub fn share_add_member(
             new_epoch,
             &session.device_key(),
         )?;
-        store.put_op(&op).map_err(|_| ApiError::Internal)?;
+        before_write();
+        // S3 B1 (2026-12-30c): the guarded one-transaction commit — a write
+        // prepared from replaced history is refused (UnknownParent maps to
+        // VaultChangedUnderneath) and writes nothing.
+        store
+            .commit_sync_point(
+                &session.vault_id,
+                std::slice::from_ref(&op),
+                None,
+                None,
+                &[],
+            )
+            .map_err(ApiError::from)?;
         // Apply the op we just built so the returned overview is current.
         apply_membership_op(&mut view, &op, &session.vk, &ctx.identity.public_bytes())?;
         Ok(overview(&view))
@@ -2377,6 +2405,87 @@ pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B1 (work order 2026-12-30c): the stale-write race on the desktop
+    /// share-add path. An op prepared before a restore replaced the vault's
+    /// history must not be written afterwards: refused with a clear error,
+    /// nothing written — never an orphan op that is in neither the active
+    /// vault nor any kept copy. Needs the test-keystore feature (CI runs
+    /// `cargo test -p studge-desktop --features test-keystore`).
+    #[cfg(feature = "test-keystore")]
+    mod b1_stale_write {
+        use super::super::TEST_ENV_LOCK as ENV_LOCK;
+        use super::*;
+
+        /// Run-time-built test password (CodeQL: no credential literals).
+        fn pw() -> String {
+            ["pw"; 6].join("-")
+        }
+
+        fn demo_pw(n: u32) -> String {
+            [pw(), n.to_string()].join("-")
+        }
+
+        fn login_input(title: &str, password: &str) -> ItemInput {
+            ItemInput {
+                kind: "login".to_string(),
+                fields: vec![
+                    ("title".to_string(), title.to_string()),
+                    ("username".to_string(), "user@demo.example".to_string()),
+                    ("password".to_string(), password.to_string()),
+                ],
+                urls: vec!["https://demo.example".to_string()],
+                tags: vec!["demo".to_string()],
+                favourite: false,
+            }
+        }
+
+        #[test]
+        fn share_add_refuses_a_write_based_on_replaced_history() {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home.clone());
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+            let (session, _) = open_vault(&state).expect("open vault");
+            let vault_id = session.vault_id;
+
+            let member_id = [0x61u8; 16];
+            let fingerprint = [0x62u8; 32];
+            let db_path = home.join("studge.db");
+            let result = share_add_member_inner(
+                &state,
+                hex(&member_id),
+                "viewer".to_string(),
+                hex(&fingerprint),
+                &mut || {
+                    // The restore, in the exact window between the op's
+                    // preparation and its write: the history the op was
+                    // based on is replaced (ops and heads gone).
+                    let conn = rusqlite::Connection::open(&db_path).expect("open");
+                    conn.execute_batch("DELETE FROM ops; DELETE FROM heads;")
+                        .expect("replace history");
+                },
+            );
+            assert!(
+                matches!(result, Err(ApiError::VaultChangedUnderneath)),
+                "a write based on replaced history must be refused with VaultChangedUnderneath"
+            );
+            let store = SqliteStore::open(&db_path).expect("open store");
+            assert_eq!(
+                store.count_ops(&vault_id).expect("count"),
+                0,
+                "the refused write must not leave an op behind"
+            );
+            assert!(
+                store.get_head(&vault_id).expect("head").is_none(),
+                "the refused write must not leave a head behind"
+            );
+        }
+    }
 
     /// A2 (founder): guard tests for update/delete on a conflicted item.
     /// The guards themselves date from 1.5; these are their first

@@ -463,7 +463,37 @@ impl LocalStore for SqliteStore {
     fn put_op(&mut self, op: &StoredOp) -> CoreResult<()> {
         let hash = op.hash()?;
         let body = op.to_cbor()?;
-        self.connection
+        // S3 B1 (2026-12-30c): the compare-and-swap guard lives INSIDE the
+        // store, in the same transaction as the insert, so no caller — present
+        // or future — can write an op based on replaced history (a restore).
+        // Every parent must already exist in this vault; a violation writes
+        // nothing and returns UnknownParent. Re-storing the same op stays a
+        // no-op (trait contract), checked before the parent guard.
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
+        let existing: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT body FROM ops WHERE vault_id = ?1 AND hash = ?2",
+                params![op.op().vault_id().to_vec(), hash.to_vec()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_storage_err)?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        for parent in op.op().parents() {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ops WHERE vault_id = ?1 AND hash = ?2)",
+                    params![op.op().vault_id().to_vec(), parent.to_vec()],
+                    |row| row.get(0),
+                )
+                .map_err(map_storage_err)?;
+            if !exists {
+                return Err(CoreError::UnknownParent);
+            }
+        }
+        transaction
             .execute(
                 "INSERT OR REPLACE INTO ops (vault_id, hash, lamport, body) VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -474,6 +504,7 @@ impl LocalStore for SqliteStore {
                 ],
             )
             .map_err(map_storage_err)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -522,12 +553,43 @@ impl LocalStore for SqliteStore {
     }
 
     fn put_head(&mut self, head: &VaultHead) -> CoreResult<()> {
-        self.connection
+        let body = head.to_cbor()?;
+        // S3 B1: same in-store guard for heads — a head may only name ops
+        // that exist in this vault, checked in the same transaction as the
+        // write. A head prepared from replaced history is refused with
+        // UnknownParent and writes nothing. Re-storing the identical head
+        // stays a no-op.
+        let transaction = self.connection.transaction().map_err(map_storage_err)?;
+        let existing: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT body FROM heads WHERE vault_id = ?1",
+                params![head.vault_id().to_vec()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_storage_err)?;
+        if existing.as_deref() == Some(body.as_slice()) {
+            return Ok(());
+        }
+        for tip in head.heads() {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ops WHERE vault_id = ?1 AND hash = ?2)",
+                    params![head.vault_id().to_vec(), tip.to_vec()],
+                    |row| row.get(0),
+                )
+                .map_err(map_storage_err)?;
+            if !exists {
+                return Err(CoreError::UnknownParent);
+            }
+        }
+        transaction
             .execute(
                 "INSERT OR REPLACE INTO heads (vault_id, body) VALUES (?1, ?2)",
-                params![head.vault_id().to_vec(), head.to_cbor()?],
+                params![head.vault_id().to_vec(), body],
             )
             .map_err(map_storage_err)?;
+        transaction.commit().map_err(map_storage_err)?;
         Ok(())
     }
 
@@ -823,6 +885,26 @@ impl LocalStore for SqliteStore {
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM ops WHERE vault_id = ?1 AND hash = ?2)",
                         params![vault_id.to_vec(), parent.to_vec()],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_storage_err)?;
+                if !exists {
+                    return Err(CoreError::UnknownParent);
+                }
+            }
+        }
+        // S3 B1 (2026-12-30c): the head may only name ops in the store or
+        // this batch — a head prepared from replaced history is refused the
+        // same way, before any write.
+        if let Some(head) = head {
+            for tip in head.heads() {
+                if batch.contains(tip) {
+                    continue;
+                }
+                let exists: bool = transaction
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ops WHERE vault_id = ?1 AND hash = ?2)",
+                        params![vault_id.to_vec(), tip.to_vec()],
                         |row| row.get(0),
                     )
                     .map_err(map_storage_err)?;
@@ -2244,6 +2326,142 @@ mod tests {
                 .expect("hash-ordered batch commits");
             assert_eq!(store.count_ops(&VAULT).expect("count"), 3);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// B1 (2026-12-30c): the guard lives INSIDE the store, so no caller can
+    /// write an op based on replaced history — put_op itself refuses an op
+    /// whose parents are missing, in the same transaction as the insert.
+    #[test]
+    fn put_op_refuses_an_op_whose_parents_are_missing() {
+        let path = temp_path("put-op-guard");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let make = |op_id: u8, parents: Vec<OpHash>, lamport: u64| {
+            let payload = Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, b"x").expect("seal");
+            Op::new(
+                VAULT,
+                [op_id; 16],
+                parents,
+                lamport,
+                DEVICE,
+                at("2026-11-05T10:06:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        let mut store = SqliteStore::open(&path).expect("open");
+        let first = demo_op(&device, &vk);
+        store.put_op(&first).expect("put first");
+
+        // An op whose parent exists nowhere: refused, nothing written.
+        let stale = make(7, vec![[0xEE; 32]], 2);
+        let err = store.put_op(&stale).expect_err("stale op must be refused");
+        assert_eq!(err, CoreError::UnknownParent);
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+
+        // An op whose parent IS present: accepted.
+        let first_hash = first.hash().expect("hash");
+        let child = make(8, vec![first_hash], 2);
+        store.put_op(&child).expect("child with present parent");
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 2);
+
+        // Re-storing the same op is still a no-op (trait contract), even
+        // though its parent has since been removed from the store.
+        store
+            .connection()
+            .execute(
+                "DELETE FROM ops WHERE hash = ?1",
+                params![first_hash.to_vec()],
+            )
+            .expect("delete parent");
+        store.put_op(&child).expect("idempotent re-store");
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// B1: put_head itself refuses a head that names ops missing from the
+    /// vault — a head written from replaced history writes nothing.
+    #[test]
+    fn put_head_refuses_a_head_naming_missing_ops() {
+        let path = temp_path("put-head-guard");
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let mut store = SqliteStore::open(&path).expect("open");
+        let first = demo_op(&device, &vk);
+        store.put_op(&first).expect("put first");
+        let first_hash = first.hash().expect("hash");
+
+        // A head naming an op that exists: accepted.
+        let good = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![first_hash],
+            1,
+            1,
+            at("2026-11-05T10:07:00Z"),
+        )
+        .expect("head");
+        store.put_head(&good).expect("good head");
+
+        // A head naming an op that is NOT in the store: refused, and the
+        // previous head is untouched.
+        let stale = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![[0xEE; 32]],
+            2,
+            2,
+            at("2026-11-05T10:08:00Z"),
+        )
+        .expect("head");
+        let err = store
+            .put_head(&stale)
+            .expect_err("stale head must be refused");
+        assert_eq!(err, CoreError::UnknownParent);
+        let stored = store.get_head(&VAULT).expect("get").expect("head");
+        assert_eq!(stored.hash().expect("hash"), good.hash().expect("hash"));
+
+        // commit_sync_point refuses a stale head too, writing nothing.
+        let child_payload =
+            Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, b"y").expect("seal");
+        let child = Op::new(
+            VAULT,
+            [9u8; 16],
+            vec![first_hash],
+            2,
+            DEVICE,
+            at("2026-11-05T10:06:00Z"),
+            OpKind::Update,
+            Some(ITEM),
+            child_payload,
+            crate::crypto::keys::vault_key_id(&vk, &VAULT),
+        )
+        .expect("op")
+        .sign(&device)
+        .expect("sign");
+        let stale_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![[0xEE; 32]],
+            3,
+            3,
+            at("2026-11-05T10:09:00Z"),
+        )
+        .expect("head");
+        let err = store
+            .commit_sync_point(&VAULT, &[child], Some(&stale_head), None, &[])
+            .expect_err("stale head must be refused");
+        assert_eq!(err, CoreError::UnknownParent);
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 1, "no op written");
         let _ = std::fs::remove_file(&path);
     }
 }

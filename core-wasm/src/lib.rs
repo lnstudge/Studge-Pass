@@ -96,6 +96,10 @@ enum WasmError {
     ItemConflicted,
     /// 1.7: an op failed DAG verification — never stored, never silent.
     OpRejected,
+    /// S3 B1 (2026-12-30c): the write was prepared from history that has
+    /// since been replaced (a restore) — the store guard refused it and
+    /// wrote nothing.
+    VaultChangedUnderneath,
     Internal,
     InternalWith(String),
 }
@@ -115,6 +119,9 @@ impl From<WasmError> for JsError {
                 "item has unresolved conflicting versions; resolve the conflict first"
             }
             WasmError::OpRejected => "an op failed verification and was not stored",
+            WasmError::VaultChangedUnderneath => {
+                "the vault changed while this write was being prepared; retry the action"
+            }
             WasmError::Internal => "internal error",
             WasmError::InternalWith(m) => return JsError::new(&format!("internal error: {m}")),
         })
@@ -125,7 +132,10 @@ impl From<studge_core::CoreError> for WasmError {
     fn from(e: studge_core::CoreError) -> Self {
         // CoreError's Display never contains secret material; it is safe
         // (and useful) to surface for debugging in the extension console.
-        WasmError::InternalWith(format!("{e}"))
+        match e {
+            studge_core::CoreError::UnknownParent => WasmError::VaultChangedUnderneath,
+            other => WasmError::InternalWith(format!("{other}")),
+        }
     }
 }
 
@@ -410,16 +420,46 @@ fn export_store_inner() -> WResult<String> {
 
 /// Restore a store snapshot written by a previous export.
 fn import_store_inner(json: &str) -> WResult<()> {
+    with_app(|app| import_store_into_app(app, json))
+}
+
+/// The import into an already-held app (the test-only race driver calls
+/// this directly, the way core-ffi's import_store_into works).
+fn import_store_into_app(app: &mut App, json: &str) -> WResult<()> {
     let snap: StoreSnapshot = serde_json::from_str(json).map_err(|_| WasmError::Internal)?;
-    with_app(|app| {
+    {
         let mut store = MemoryStore::new();
-        for (vid_hex, cbor_hex) in &snap.ops {
-            let vid: [u8; 16] = hex_decode(vid_hex)?
-                .try_into()
-                .map_err(|_| WasmError::Internal)?;
+        // S3 B1 (2026-12-30c): ops and heads are written per vault through
+        // the guarded one-transaction commit — a snapshot whose ops
+        // reference missing parents (an orphan) or whose head names missing
+        // ops is refused with UnknownParent, and the live store is only
+        // swapped on success, so a refused import changes nothing.
+        let mut ops_by_vault: std::collections::BTreeMap<[u8; 16], Vec<StoredOp>> =
+            std::collections::BTreeMap::new();
+        for (_vid_hex, cbor_hex) in &snap.ops {
             let op = StoredOp::from_cbor(&hex_decode(cbor_hex)?).map_err(WasmError::from)?;
-            let _ = vid;
-            store.put_op(&op).map_err(WasmError::from)?;
+            ops_by_vault
+                .entry(*op.op().vault_id())
+                .or_default()
+                .push(op);
+        }
+        let mut heads_by_vault: std::collections::BTreeMap<[u8; 16], VaultHead> =
+            std::collections::BTreeMap::new();
+        for (_vid_hex, cbor_hex) in &snap.heads {
+            let head = VaultHead::from_cbor(&hex_decode(cbor_hex)?).map_err(WasmError::from)?;
+            heads_by_vault.insert(*head.vault_id(), head);
+        }
+        for (vault_id, ops) in &ops_by_vault {
+            store
+                .commit_sync_point(vault_id, ops, heads_by_vault.get(vault_id), None, &[])
+                .map_err(WasmError::from)?;
+        }
+        // A head whose vault has no ops in the snapshot still needs its row
+        // — put_head's own guard refuses it if its ops are missing.
+        for (vault_id, head) in &heads_by_vault {
+            if !ops_by_vault.contains_key(vault_id) {
+                store.put_head(head).map_err(WasmError::from)?;
+            }
         }
         for (vid_hex, hash_hex) in &snap.accepted {
             let vid: [u8; 16] = hex_decode(vid_hex)?
@@ -441,13 +481,6 @@ fn import_store_inner(json: &str) -> WResult<()> {
             store
                 .put_sync_state(&vid, &record)
                 .map_err(WasmError::from)?;
-        }
-        for (vid_hex, cbor_hex) in &snap.heads {
-            let _vid: [u8; 16] = hex_decode(vid_hex)?
-                .try_into()
-                .map_err(|_| WasmError::Internal)?;
-            let head = VaultHead::from_cbor(&hex_decode(cbor_hex)?).map_err(WasmError::from)?;
-            store.put_head(&head).map_err(WasmError::from)?;
         }
         for (_aid_hex, cbor_hex) in &snap.bundles {
             let bundle = studge_core::account::AccountBundle::from_cbor(&hex_decode(cbor_hex)?)
@@ -487,7 +520,7 @@ fn import_store_inner(json: &str) -> WResult<()> {
         app.store = store;
         app.session = None;
         Ok(())
-    })
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -896,11 +929,7 @@ fn commit_op(
     ctx.dag
         .add(stored.clone(), &ctx.devices)
         .map_err(|_| WasmError::OpRejected)?;
-    app.store.put_op(&stored).map_err(WasmError::from)?;
     let hash = stored.hash().map_err(WasmError::from)?;
-    app.store
-        .mark_op_accepted(&ctx.vault_id, &hash)
-        .map_err(WasmError::from)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
@@ -911,7 +940,12 @@ fn commit_op(
         now,
     )
     .map_err(WasmError::from)?;
-    app.store.put_head(&head).map_err(WasmError::from)?;
+    // S3 B1 (2026-12-30c): op, acceptance mark and head in ONE guarded
+    // transaction — a write prepared from replaced history is refused with
+    // a clear error and writes nothing.
+    app.store
+        .commit_sync_point(&ctx.vault_id, &[stored], Some(&head), None, &[hash])
+        .map_err(WasmError::from)?;
     refresh_items(app, ctx)
 }
 
@@ -3227,6 +3261,60 @@ mod tests {
             hibp_cache_put_inner(r#"[{"prefix":"xyz","suffixes":[],"fetched_at_unix":1}]"#)
                 .is_err()
         );
+    }
+
+    /// B1 (2026-12-30c): an op prepared before a restore replaced the
+    /// store's history must not be written afterwards — the guarded commit
+    /// refuses it with a clear error and writes nothing, never an orphan op.
+    #[test]
+    fn commit_op_refuses_a_write_based_on_replaced_history() {
+        let init = init_inner(&demo_value()).expect("init");
+        unlock_inner(&demo_value(), &init.secret_key).expect("unlock");
+        set_device_seed_inner(&init.device_seed).expect("seed");
+        add_item_inner(&login_input("A", &demo_value())).expect("add A");
+        let snap_h1 = export_store_inner().expect("export h1");
+        add_item_inner(&login_input("B", &demo_value())).expect("add B");
+
+        with_app(|app| {
+            // Prepared BEFORE the restore: the vault context holds the DAG
+            // of the current history H2 (items A + B).
+            let (session, mut ctx) = open_vault(app)?;
+            let vault_id = ctx.vault_id;
+            let stale_parents = ctx.dag.heads();
+            assert!(!stale_parents.is_empty(), "H2 has heads");
+
+            // The restore: the store content is replaced with the older
+            // snapshot H1 (item A only).
+            import_store_into_app(app, &snap_h1)?;
+            let before = app.store.count_ops(&vault_id).map_err(WasmError::from)?;
+            assert!(
+                stale_parents.iter().any(|p| {
+                    app.store
+                        .get_op(&vault_id, p)
+                        .map(|o| o.is_none())
+                        .unwrap_or(false)
+                }),
+                "at least one prepared parent is gone from the replaced history"
+            );
+
+            // The write prepared before the restore, attempted after it.
+            let item_id = [0x77; 16];
+            let item = build_item(&login_input("C", &demo_value()), vault_id, item_id)?;
+            let payload = item.to_payload_bytes().map_err(WasmError::from)?;
+            let result = commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload);
+
+            assert!(
+                result.is_err(),
+                "a write based on replaced history must be refused, got {result:?}"
+            );
+            assert_eq!(
+                app.store.count_ops(&vault_id).map_err(WasmError::from)?,
+                before,
+                "the refused write must not leave an op behind"
+            );
+            Ok(())
+        })
+        .expect("with_app");
     }
 }
 

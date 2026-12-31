@@ -4894,6 +4894,7 @@ dependencies = [
  "linux-keyutils-keyring-store",
  "predicates",
  "rpassword",
+ "rusqlite",
  "serde",
  "serde_json",
  "studge-core",
