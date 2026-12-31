@@ -1942,3 +1942,25 @@ with the approved SPEC; the founder approves them by merging PR #47.
   `unlock_gives_a_clear_error_for_a_newer_schema_vault_file`,
   `init_refuses_when_the_config_already_names_an_account` (desktop + CLI).
 - **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0622 — A session-refresh failure after a finished restore reports "restored, please unlock again" and locks the session
+
+- **Decision:** in the normal restore, once the overwrite and the
+  post-verify have succeeded, the live vault IS the restored backup. If
+  refreshing the in-memory session from the locked connection then fails,
+  the restore does NOT return the generic refresh error (which reads as
+  "the restore failed" and would invite a retry into a worse state). It
+  returns `RestoredUnlockAgain` ("the vault was restored from the backup,
+  but the session could not be refreshed; please unlock again") and LOCKS
+  the session (`state.session = None`; secrets are zeroized on drop) so no
+  stale in-memory state survives against the replaced file. The kept copy
+  of the pre-restore vault remains on disk as always.
+- **Why:** a refresh failure after a finished restore was previously
+  reported as a generic error while the vault content had in fact been
+  replaced, and the stale session stayed in memory — the user was told the
+  restore failed when it had succeeded. Test:
+  `restore_reports_restored_unlock_again_when_the_session_refresh_fails`
+  (fail-point step 13; seen failing pre-fix with the generic `Internal`
+  error, passing post-fix; asserts the new error, the locked session, and
+  that the live vault is the restored backup).
+- **Status:** Proposed (S3 draft PR) — listed for the founder.

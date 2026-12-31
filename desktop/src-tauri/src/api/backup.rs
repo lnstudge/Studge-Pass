@@ -1054,7 +1054,17 @@ fn restore_inner(
 
         // Refresh the in-memory session from the locked connection (no
         // second connection can open the file while the lock is held).
-        refresh_session_from_store(state, &live, &session, &account_key)?;
+        // B5 (2026-12-30c): the overwrite and the post-verify already
+        // SUCCEEDED here — the live vault IS the restored backup. If the
+        // session refresh fails now, say what really happened and lock the
+        // session (the user must unlock again against the restored vault)
+        // instead of a generic error that reads as "the restore failed" and
+        // leaves the stale session in place.
+        if refresh_session_from_store(state, &live, &session, &account_key, fail_at_step).is_err() {
+            let mut guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+            *guard = None;
+            return Err(ApiError::RestoredUnlockAgain);
+        }
 
         Ok(RestoreInfo {
             restored_from: file_name.to_string(),
@@ -1185,7 +1195,10 @@ fn refresh_session_from_store(
     store: &SqliteStore,
     session: &Session,
     account_key: &AccountKey,
+    fail_at_step: Option<usize>,
 ) -> Result<(), ApiError> {
+    // Step 13 (test hook): a failure of the session refresh itself.
+    fail_point(fail_at_step, 13)?;
     let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -2297,7 +2310,10 @@ mod tests {
 
     /// B3/B6: a failure injected at every restore step leaves the present
     /// vault usable — it still opens, unlocks and holds all its items.
-    /// Steps after the overwrite exercise the rollback path.
+    /// Steps after the overwrite exercise the rollback path. Step 13 (the
+    /// session refresh after a FINISHED restore) has different semantics —
+    /// the restore completed — and is covered by
+    /// restore_reports_restored_unlock_again_when_the_session_refresh_fails.
     #[test]
     fn a_failure_at_every_restore_step_leaves_the_present_vault_usable() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2326,6 +2342,37 @@ mod tests {
                 "step {step}: the present vault re-unlocks with all items"
             );
         }
+    }
+
+    /// B5 (2026-12-30c): when the session refresh fails AFTER the restore
+    /// finished (overwrite + post-verify succeeded), the error says the
+    /// vault WAS restored and asks for a new unlock — and the session is
+    /// locked. Pre-fix this returned the generic refresh error and left the
+    /// stale session in place, reading as "the restore failed".
+    #[test]
+    fn restore_reports_restored_unlock_again_when_the_session_refresh_fails() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state) = unlocked_home(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        add_item(&state, login_input("Gamma", &pw())).expect("add gamma");
+        // Step 13 = the session refresh after the finished restore.
+        let result = restore_inner(&state, &info.file_name, Some(13), &mut || {}, SimFull::None);
+        match result {
+            Err(ApiError::RestoredUnlockAgain) => {}
+            other => panic!("expected RestoredUnlockAgain, got {other:?}"),
+        }
+        // The session is locked ...
+        assert!(
+            state
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "the session must be locked after a failed refresh"
+        );
+        // ... and the live vault IS the restored backup (Gamma is gone).
+        unlock(&state, &pw()).expect("unlock against the restored vault");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
     }
 
     /// B3: names that are not plain backup files of this folder are refused

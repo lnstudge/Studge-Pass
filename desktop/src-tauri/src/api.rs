@@ -144,6 +144,15 @@ pub enum ApiError {
     /// error, not silently lost.
     #[error("the vault changed while this write was being prepared; retry the action")]
     VaultChangedUnderneath,
+    /// S3 B5 (2026-12-30c): the restore FINISHED — the overwrite and the
+    /// post-verify succeeded, the live vault IS the restored backup — but
+    /// refreshing the in-memory session failed. The session is locked; the
+    /// user must unlock again against the restored vault. Never a generic
+    /// error that reads as "the restore failed".
+    #[error(
+        "the vault was restored from the backup, but the session could not be refreshed; please unlock again"
+    )]
+    RestoredUnlockAgain,
 }
 
 impl From<studge_core::CoreError> for ApiError {
