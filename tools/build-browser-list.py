@@ -103,6 +103,11 @@ KEEP = {
     "com.alohamobile.browser": "Aloha Browser (legacy package)",
     "com.cloudmosa.puffinSecureBrowser": "Puffin Secure Browser",
     "com.aeriumbrowser.android": "Aerium Browser",
+    # A1 (2026-12-31): com.amazon.cloud9 is the package name of Amazon's
+    # Silk browser (APKMirror/APKPure list "Silk Browser" by Amazon Mobile
+    # LLC under this package; Google Play: play.google.com/store/apps/details
+    # ?id=com.amazon.cloud9). It was wrongly excluded as "AWS Cloud9 IDE".
+    "com.amazon.cloud9": "Amazon Silk browser",
 }
 
 # package_name -> (category, reason) for everything left out.
@@ -125,20 +130,21 @@ DROP = {
     "com.microsoft.rdc.androidx": ("not-a-browser", "Microsoft Remote Desktop client"),
     "com.fido.fido2client": ("not-a-browser", "FIDO2 credential client, not a browser"),
     "com.oplus.credential": ("not-a-browser", "OPPO/OnePlus credential service, not a browser"),
-    "com.amazon.cloud9": ("not-a-browser", "AWS Cloud9 cloud IDE client; not a web browser"),
-    # Unsure whether it is a real user-facing web browser -> left out per
-    # the founder's if-unsure rule.
-    "org.mozilla.reference.browser": ("unsure", "Mozilla reference/demo browser app, not a shipping user browser"),
-    "com.zoho.primeum.stable": ("unsure", "unsure what this Zoho app is"),
-    "com.wsapp.browser": ("unsure", "unsure what this app is"),
-    "io.github.jqssun.helium": ("unsure", "unsure whether this is a user-facing web browser"),
-    "com.browser.red": ("unsure", "unsure what this app is"),
-    "com.keepbrowser": ("unsure", "unsure what this app is"),
-    "com.mushgach.browser": ("unsure", "unsure what this app is"),
-    "com.netskope.browser": ("unsure", "enterprise security vendor; unsure it is a user-facing web browser"),
-    "com.norton.neo": ("unsure", "unsure whether this is a user-facing web browser"),
-    "org.barebrowser": ("unsure", "unsure whether this is a user-facing web browser"),
-    "com.ddu.browser.oversea": ("unsure", "obscure regional browser; unsure -> left out per rule"),
+    # A1 research 2026-12-31: what each entry actually is. Entries that
+    # appear to be real user-facing browsers are NOT added without a founder
+    # decision — they stay out per the if-unsure rule and are listed for
+    # review in docs/privileged-browsers.md.
+    "org.mozilla.reference.browser": ("not-verified", "Mozilla Reference Browser: developer reference implementation / technology preview (mozilla-mobile/reference-browser), not a shipping consumer browser"),
+    "com.zoho.primeum.stable": ("not-verified", "Ulaa Browser by Zoho: real consumer browser on Google Play; not added without founder review"),
+    "com.wsapp.browser": ("not-verified", "WS Browser: Fast & Lightweight (Devwsapp): small browser on Google Play; not added without founder review"),
+    "io.github.jqssun.helium": ("not-verified", "Helium Browser (renamed Titanium Browser) by jqssun: community open-source Vanadium/Chromium build; not added without founder review"),
+    "com.browser.red": ("not-verified", "package now lists 'Private Browser: Incognito App' on Google Play; the original Red Browser was removed from Play in Dec 2023 — provenance unclear"),
+    "com.keepbrowser": ("not-verified", "Keep Browser: Tree Tabs (RSA TECHNOLOGIES): real browser on Google Play; not added without founder review"),
+    "com.mushgach.browser": ("not-verified", "The Supervisor Browser: kosher filtered browser for the ultra-Orthodox Jewish public; niche regional browser, not added without founder review"),
+    "com.netskope.browser": ("not-verified", "Netskope Enterprise Browser: corporate policy-enforced browser distributed via EMM/MDM; enterprise-managed, not added without founder review"),
+    "com.norton.neo": ("not-verified", "Norton Neo Secure Browser + VPN (Gen Digital): real consumer browser on Google Play; not added without founder review"),
+    "org.barebrowser": ("not-verified", "Bare: small open-source de-Googled Chromium build for Android; not added without founder review"),
+    "com.ddu.browser.oversea": ("not-verified", "DDU Browser: international build of Baidu's DU Browser; regional browser, not added without founder review"),
 }
 
 
