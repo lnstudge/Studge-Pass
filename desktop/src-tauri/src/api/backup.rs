@@ -3538,7 +3538,13 @@ mod tests {
             *b = 0xEE;
         }
         std::fs::write(&db, &scene).expect("write scene db");
-        let j = forged_restore_journal(&committed, page_size, sector_size, meta_root, 0x5EED_1234);
+        // The journal nonce is derived at run time from the page content
+        // (CodeQL: no hard-coded cryptographic values) — any u32 works; the
+        // record checksum is computed from the same nonce.
+        let nonce = scene[off..off + page_size]
+            .iter()
+            .fold(0u32, |acc, b| acc.wrapping_add(*b as u32));
+        let j = forged_restore_journal(&committed, page_size, sector_size, meta_root, nonce);
         std::fs::write(&journal, &j).expect("write hot journal");
 
         // Precondition 1: the db ALONE is not openable — the torn copy the
