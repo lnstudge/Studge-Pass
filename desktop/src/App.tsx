@@ -51,16 +51,19 @@ export default function App() {
     const session = stateRef.current.session;
     api.getSettings()
       .then((s) => {
-        dispatch({ type: "settings", settings: s });
-        initI18n(s.language);
-        applyTheme(s.theme);
+        dispatch({ type: "settings", settings: s, session });
+        // Side effects only while the answer still belongs to this session.
+        if (stateRef.current.session === session) {
+          initI18n(s.language);
+          applyTheme(s.theme);
+        }
       })
       .catch(() => initI18n("en"));
     api.status()
       .then((s) => dispatch({ type: "status", configured: s.configured, unlocked: s.unlocked, session }))
       .catch(() => dispatch({ type: "status", configured: false, unlocked: false, session }));
     api.templates()
-      .then((kinds) => dispatch({ type: "kinds", kinds }))
+      .then((kinds) => dispatch({ type: "kinds", kinds, session }))
       .catch(() => {});
   }, []);
 
@@ -92,7 +95,7 @@ export default function App() {
       const items = await api.listItems();
       dispatch({ type: "unlocked", items, session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -118,7 +121,7 @@ export default function App() {
       await navigator.clipboard.writeText(value);
       dispatch({ type: "copied", itemId: id, value, field, session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -129,7 +132,7 @@ export default function App() {
       const value = await api.revealItem(id, field);
       dispatch({ type: "revealed", itemId: id, field, value, session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -139,7 +142,7 @@ export default function App() {
       const view = await api.itemView(id);
       dispatch({ type: "select", id, view, session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -153,9 +156,9 @@ export default function App() {
       }
       const items = await api.listItems();
       dispatch({ type: "items", items, session });
-      dispatch({ type: "navigate", screen: "vault" });
+      dispatch({ type: "navigate", screen: "vault", session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -167,51 +170,58 @@ export default function App() {
       await api.deleteItem(state.selectedId);
       const items = await api.listItems();
       dispatch({ type: "items", items, session });
-      dispatch({ type: "navigate", screen: "vault" });
+      dispatch({ type: "navigate", screen: "vault", session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
   const openHealth = async () => {
+    const session = stateRef.current.session;
     dispatch({ type: "navigate", screen: "health" });
-    dispatch({ type: "health", view: null, loading: true });
+    dispatch({ type: "health", view: null, loading: true, session });
     try {
       const view = await api.healthReport();
-      dispatch({ type: "health", view, loading: false });
+      dispatch({ type: "health", view, loading: false, session });
     } catch (e) {
-      dispatch({ type: "health", view: null, loading: false });
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "health", view: null, loading: false, session });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
   const openShare = async () => {
+    const session = stateRef.current.session;
     try {
-      dispatch({ type: "shareOverview", overview: await api.shareOverview() });
-      dispatch({ type: "navigate", screen: "share" });
+      dispatch({ type: "shareOverview", overview: await api.shareOverview(), session });
+      dispatch({ type: "navigate", screen: "share", session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
   const openDevices = async () => {
+    const session = stateRef.current.session;
     try {
-      dispatch({ type: "devices", devices: await api.listDevices() });
-      dispatch({ type: "navigate", screen: "devices" });
+      dispatch({ type: "devices", devices: await api.listDevices(), session });
+      dispatch({ type: "navigate", screen: "devices", session });
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
   const saveSettings = async (s: api.Settings) => {
+    const session = stateRef.current.session;
     try {
       await api.setSettings(s);
-      dispatch({ type: "settings", settings: s });
-      applyTheme(s.theme);
-      const language = resolveLanguage(s.language);
-      if (language !== i18n.language) setLanguage(language);
+      dispatch({ type: "settings", settings: s, session });
+      // Side effects only while the answer still belongs to this session.
+      if (stateRef.current.session === session) {
+        applyTheme(s.theme);
+        const language = resolveLanguage(s.language);
+        if (language !== i18n.language) setLanguage(language);
+      }
     } catch (e) {
-      dispatch({ type: "error", message: String(e) });
+      dispatch({ type: "error", message: String(e), session });
     }
   };
 
@@ -238,12 +248,15 @@ export default function App() {
   );
 
   // Locked: onboarding / unlock stay a calm centred column, no frame.
+  // Part L1 (2027-01-01b): the form shown depends only on `configured`, never
+  // on `screen` — even if a late answer ever slipped past the reducer guard,
+  // the unlock form is always there while the vault is locked and configured.
   if (!state.unlocked) {
     return (
       <main className="sd-page sd-shell">
         <header className="sd-page-header">{logo}</header>
         {state.error && <Banner variant="critical" title={state.error} />}
-        {state.screen === "onboarding" && (
+        {!state.configured ? (
           <Onboarding
             onDone={() =>
               dispatch({
@@ -254,8 +267,7 @@ export default function App() {
               })
             }
           />
-        )}
-        {state.screen === "unlock" && (
+        ) : (
           <Unlock password={password} setPassword={setPassword} onUnlock={doUnlock} />
         )}
       </main>
@@ -349,7 +361,7 @@ export default function App() {
               const code = await api.totpCode(id);
               dispatch({ type: "totp", itemId: id, value: code, session });
             } catch (e) {
-              dispatch({ type: "error", message: String(e) });
+              dispatch({ type: "error", message: String(e), session });
             }
           }}
           onEdit={() => dispatch({ type: "editor", itemId: state.itemView!.id })}
@@ -380,7 +392,7 @@ export default function App() {
             onImport={async (format, content) => {
               const session = stateRef.current.session;
               const result = await api.importItems(format, content);
-              dispatch({ type: "importResult", result });
+              dispatch({ type: "importResult", result, session });
               const items = await api.listItems();
               dispatch({ type: "items", items, session });
               return result;
@@ -392,12 +404,15 @@ export default function App() {
         {state.screen === "share" && state.shareOverview && (
           <Share
             overview={state.shareOverview}
-            onChanged={(o) => dispatch({ type: "shareOverview", overview: o })}
-            onError={(message) => dispatch({ type: "error", message })}
+            // The session of the render that mounted this screen: an answer
+            // from a share operation that outlives a lock carries the old
+            // session and is ignored by the reducer.
+            onChanged={(o) => dispatch({ type: "shareOverview", overview: o, session: state.session })}
+            onError={(message) => dispatch({ type: "error", message, session: state.session })}
           />
         )}
         {state.screen === "recovery" && (
-          <Recovery onError={(message) => dispatch({ type: "error", message })} />
+          <Recovery onError={(message) => dispatch({ type: "error", message, session: state.session })} />
         )}
         {state.screen === "health" && (
           <>

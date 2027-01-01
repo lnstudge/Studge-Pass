@@ -24,6 +24,17 @@ function unlockedWithA(): UiState {
   return s;
 }
 
+/** Configured and unlocked (session 1) — the state every real flow starts
+from: a vault can only be unlocked when an account is configured. */
+function unlockedConfigured(): UiState {
+  let s = reducer(initialState, { type: "status", configured: true, unlocked: false, session: 0 });
+  s = reducer(s, { type: "unlocked", items: [], session: 0 });
+  expect(s.session).toBe(1);
+  expect(s.unlocked).toBe(true);
+  expect(s.configured).toBe(true);
+  return s;
+}
+
 /** Ask to reveal a field, the way App.tsx does (request, then answer). */
 function reveal(s: UiState, itemId: string, field: string, value: string, session = 1): UiState {
   s = reducer(s, { type: "revealRequest", itemId, field, session });
@@ -94,8 +105,11 @@ describe("phase 7 flows", () => {
   });
 
   it("navigate switches screens and clears error/importResult", () => {
-    let s: UiState = reducer(initialState, { type: "error", message: "boom" });
-    s = reducer(s, { type: "importResult", result: { imported: 2, skipped: 0 } });
+    // Unlocked and configured: while locked the one-place guard (Part L1,
+    // PROMPT-2027-01-01b) allows only the onboarding and unlock screens.
+    let s: UiState = unlockedConfigured();
+    s = reducer(s, { type: "error", message: "boom", session: 1 });
+    s = reducer(s, { type: "importResult", result: { imported: 2, skipped: 0 }, session: 1 });
     s = reducer(s, { type: "navigate", screen: "settings" });
     expect(s.screen).toBe("settings");
     expect(s.error).toBeNull();
@@ -114,6 +128,7 @@ describe("phase 7 flows", () => {
   it("copied uses the configured clipboard seconds", () => {
     const withSettings = reducer(initialState, {
       type: "settings",
+      session: 0,
       settings: { auto_lock_minutes: 5, clipboard_seconds: 10, theme: "system", language: "en", hibp_enabled: false },
     });
     let s = reducer(withSettings, { type: "unlocked", items: [], session: 0 });
@@ -226,7 +241,8 @@ describe("Part L1 — late answers are tied to item, field and session", () => {
   });
 
   it("a late select answer after lock does not leave the lock screen", () => {
-    let s = reducer(initialState, { type: "unlocked", items: [], session: 0 });
+    let s = reducer(initialState, { type: "status", configured: true, unlocked: false, session: 0 });
+    s = reducer(s, { type: "unlocked", items: [], session: 0 });
     s = reducer(s, { type: "locked" });
     s = reducer(s, { type: "select", id: viewA.id, view: viewA, session: 1 });
     expect(s.screen).toBe("unlock");
@@ -327,5 +343,140 @@ describe("Part L2 — revealed secrets are per field", () => {
     let s = unlockedWithA();
     s = reducer(s, { type: "revealRequest", itemId: viewB.id, field: "password", session: 1 });
     expect(s.revealPending).toBeNull();
+  });
+});
+
+// Part L1 (PROMPT-2027-01-01b): the lock screen could go blank because the
+// late "navigate" and "shareOverview" answers were not tied to the unlock
+// session. Every answer below failed against the pre-fix reducer (evidence
+// in the commit message): late answers moved the screen away from the lock
+// screen, refilled private data after a lock, or showed an error on it.
+describe("Part L1 (2027-01-01b) — the lock screen cannot go blank", () => {
+  const overview = {
+    key_epoch: 1,
+    members: [{ account_id: "canary-account", role: "owner", key_fingerprint: "fp" }],
+  };
+  const devices = [{ id: "devcanary", created_at: "2027-01-01T00:00:00Z", revoked: false, current: true }];
+  const health = {
+    report: { score: 1, empty: false, items: [], actions: [], roots: [], counts: {} },
+    hibp: "off",
+  };
+  const darkSettings = {
+    auto_lock_minutes: 5,
+    clipboard_seconds: 10,
+    theme: "dark",
+    language: "en",
+    hibp_enabled: false,
+  };
+  const kinds = [{ kind: "login", fields: [], urls: true, custom: false }];
+
+  it("while locked, no action can move the app off the unlock screen", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "locked" }); // session 2
+    const screens = [
+      "vault", "detail", "editor", "generator", "import",
+      "devices", "settings", "health", "share", "recovery",
+    ] as const;
+    for (const screen of screens) {
+      expect(reducer(s, { type: "navigate", screen }).screen).toBe("unlock");
+    }
+    // Not even an answer carrying the current session may move it.
+    expect(reducer(s, { type: "shareOverview", overview, session: 2 }).screen).toBe("unlock");
+    // Unconfigured: only the onboarding screen is allowed.
+    const fresh = reducer(initialState, { type: "navigate", screen: "settings" });
+    expect(fresh.screen).toBe("onboarding");
+  });
+
+  it("lock clears shareOverview, devices, health, importResult, query and the editor selection", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "shareOverview", overview, session: 1 });
+    s = reducer(s, { type: "devices", devices, session: 1 });
+    s = reducer(s, { type: "health", view: null, loading: true, session: 1 });
+    s = reducer(s, { type: "health", view: health, session: 1 });
+    s = reducer(s, { type: "importResult", result: { imported: 2, skipped: 0 }, session: 1 });
+    s = reducer(s, { type: "query", query: "github" });
+    s = reducer(s, { type: "activeIndex", index: 3 });
+    s = reducer(s, { type: "select", id: viewA.id, view: viewA, session: 1 });
+    s = reducer(s, { type: "locked" });
+    expect(s.shareOverview).toBeNull();
+    expect(s.devices).toEqual([]);
+    expect(s.health).toBeNull();
+    expect(s.healthLoading).toBe(false);
+    expect(s.importResult).toBeNull();
+    expect(s.query).toBe("");
+    expect(s.activeIndex).toBe(0);
+    expect(s.itemView).toBeNull();
+    expect(s.selectedId).toBeNull();
+  });
+
+  it("a late shareOverview answer after lock is ignored, even with the current session", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "shareOverview", overview, session: 1 });
+    expect(s.shareOverview).toBeNull();
+    // Vault data never enters the state while locked, whatever the session.
+    s = reducer(s, { type: "shareOverview", overview, session: 2 });
+    expect(s.shareOverview).toBeNull();
+    expect(s.screen).toBe("unlock");
+  });
+
+  it("late devices, health and importResult answers after lock are ignored", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "devices", devices, session: 1 });
+    s = reducer(s, { type: "health", view: health, session: 1 });
+    s = reducer(s, { type: "importResult", result: { imported: 1, skipped: 0 }, session: 1 });
+    expect(s.devices).toEqual([]);
+    expect(s.health).toBeNull();
+    expect(s.importResult).toBeNull();
+  });
+
+  it("a late settings or kinds answer after lock is ignored; a current-session one still applies while locked (bootstrap)", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "settings", settings: darkSettings, session: 1 });
+    expect(s.settings.theme).not.toBe("dark");
+    s = reducer(s, { type: "kinds", kinds, session: 1 });
+    expect(s.kinds).toEqual([]);
+    // Bootstrap fetched settings before any lock: its answer carries the
+    // session that was current then and must still apply (theme on the lock
+    // screen), but it cannot move the screen.
+    s = reducer(s, { type: "settings", settings: darkSettings, session: 2 });
+    expect(s.settings.theme).toBe("dark");
+    expect(s.screen).toBe("unlock");
+    s = reducer(s, { type: "kinds", kinds, session: 2 });
+    expect(s.kinds).toHaveLength(1);
+    expect(s.screen).toBe("unlock");
+  });
+
+  it("a late error after lock is ignored; a current-session error (wrong password) still shows", () => {
+    let s = unlockedConfigured();
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "error", message: "late failure", session: 1 });
+    expect(s.error).toBeNull();
+    s = reducer(s, { type: "error", message: "wrong password", session: 2 });
+    expect(s.error).toBe("wrong password");
+    expect(s.screen).toBe("unlock");
+  });
+
+  it("a late navigate with a stale session is ignored after a re-unlock", () => {
+    let s = unlockedConfigured(); // session 1
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "unlocked", items: [], session: 2 }); // session 3
+    s = reducer(s, { type: "navigate", screen: "share", session: 1 });
+    expect(s.screen).toBe("vault");
+    // Sync menu clicks carry no session and still work while unlocked.
+    s = reducer(s, { type: "navigate", screen: "settings" });
+    expect(s.screen).toBe("settings");
+  });
+
+  it("a stale navigate cannot wipe a fresh error", () => {
+    let s = unlockedConfigured(); // session 1
+    s = reducer(s, { type: "locked" }); // session 2
+    s = reducer(s, { type: "unlocked", items: [], session: 2 }); // session 3
+    s = reducer(s, { type: "error", message: "fresh", session: 3 });
+    s = reducer(s, { type: "navigate", screen: "vault", session: 1 });
+    expect(s.error).toBe("fresh");
+    expect(s.screen).toBe("vault");
   });
 });

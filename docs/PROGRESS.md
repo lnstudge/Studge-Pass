@@ -1983,3 +1983,45 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2026-12-30c.md, PART L (L1-L6).
 - **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
   (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
   `a3_http.log`). User-facing steps: docs/android-setup.md §6.
+
+## Part L (PR #148, feat/desktop-layout) — lock screen cannot go blank (2027-01-02, PROMPT-2027-01-01b L1)
+
+Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART L step L1.
+
+- **Bug:** the late `navigate`, `shareOverview`, `devices`, `health`,
+  `importResult`, `settings`, `kinds` and `error` actions were not tied to
+  the unlock session. Opening Share and locking while the answer was in
+  flight left a blank page (only the logo, no password field) when the
+  answer arrived; the same with Devices, delete and save, and a failed late
+  answer showed an error banner on the lock screen.
+- **Fix (one place + session ties):** the exported `reducer` is now a wrapper
+  that forces the screen to `unlock` (configured) or `onboarding` whenever
+  the vault is locked — no action can move the app off the lock screen.
+  Every async answer carries the session it started in and is ignored when
+  stale: vault-data answers (`devices`, `health`, `importResult`,
+  `shareOverview`) additionally require the vault to be unlocked;
+  `settings`/`kinds`/`error` match the session so the bootstrap theme and a
+  wrong-password error still work while locked; `navigate` takes an optional
+  session (async flows pass it, sync menu clicks do not). Lock also clears
+  `shareOverview`, `devices`, `health`, `importResult`, `query` and the
+  active row. `App.tsx` always renders the unlock form when locked and
+  configured, independent of the screen value, and guards the theme/language
+  side effects of a settings answer by session.
+- **Tests (test-first):** 14 new tests failed against the pre-fix code (red
+  log `D:/dev/tmp/l1-red-full.txt`), all in the new L1 block, no old test
+  broke: 8 reducer tests in `desktop/tests/state.test.ts` (guard, lock
+  clears, late answers ignored, current-session bootstrap/wrong-password
+  still apply, stale navigate cannot wipe a fresh error) and 10 real-App
+  tests with delayed IPC in `desktop/tests/late-answers.test.tsx` covering
+  every side-menu screen (share, devices, save, delete, settings, health
+  resolve + reject, import, generator, recovery): start it, lock, let the
+  answer arrive — the password field must be there, no vault data on the
+  page, no error banner from a failed late answer. Three old reducer tests
+  had setups that built impossible states (unlocked while unconfigured,
+  importResult while locked); their setups now go through a configured
+  status first, assertions unchanged.
+- **Checks:** desktop vitest 85/85, `pnpm -r lint` green (4 projects),
+  per-package `pnpm test` green (preview 46, design 125, extension 32,
+  desktop 85; logs `D:/dev/tmp/l1-t-*.txt`). One full-suite run hit the 5 s
+  vitest timeout under machine load (known flake, also seen on the
+  repo-policy Rust scan); the same suites pass idle.

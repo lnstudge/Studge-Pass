@@ -57,7 +57,16 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import * as api from "../src/lib/api";
-import type { ItemView, Status } from "../src/lib/api";
+import type {
+  DeviceView,
+  HealthView,
+  ItemSummary,
+  ItemView,
+  RecoveryStatusView,
+  Settings,
+  ShareOverview,
+  Status,
+} from "../src/lib/api";
 import App from "../src/App";
 import { initI18n } from "../src/i18n";
 
@@ -363,6 +372,289 @@ describe("Part L2 — per-field reveal with the real App (red before the fix)", 
     click(container.querySelectorAll(".sd-vault-row")[0]); // Google
     await flush();
     expect(container.querySelector(".sd-frame-detail")?.textContent).not.toContain(DEMO_SECRET);
+    act(() => root.unmount());
+  });
+});
+
+// Part L1 (PROMPT-2027-01-01b): the lock screen could go blank — open Share,
+// lock while the answer is on the way, let it arrive: only the logo rendered,
+// no password field. Same for Devices, delete and (by reading the code) save,
+// because the late "navigate"/"shareOverview"/"devices"/"error" actions were
+// not tied to the unlock session. Every screen of the side menu is covered
+// below: start it, lock, let the answer arrive — the password field must be
+// there, no vault data on the page, no error banner from a failed late answer.
+// The share/devices/save/delete/settings-reject/health-reject tests failed
+// against the pre-fix App (evidence in the commit message).
+describe("Part L1 (2027-01-01b) — the lock screen cannot go blank (real App)", () => {
+  function navButton(label: string) {
+    return Array.from(container.querySelectorAll(".sd-side-menu-nav button")).find(
+      (b) => b.querySelector(".sd-side-menu-label")?.textContent === label,
+    );
+  }
+
+  function buttonByText(text: string, scope: ParentNode = container) {
+    return Array.from(scope.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
+  }
+
+  function mainScope(): ParentNode {
+    return container.querySelector(".sd-frame-main") ?? container;
+  }
+
+  function expectLockScreen() {
+    expect(container.querySelector("input"), "master password input on the lock screen").not.toBeNull();
+    expect(container.querySelector(".sd-frame"), "no app frame while locked").toBeNull();
+    expect(container.querySelector(".sd-side-menu"), "no side menu while locked").toBeNull();
+    expect(container.textContent).toContain("Unlock");
+  }
+
+  const VAULT_CANARIES = ["GitHub", "Google", "Wifi words", "Payment card", DEMO_SECRET, "@alexchen"];
+
+  function expectNoVaultData() {
+    for (const canary of VAULT_CANARIES) {
+      expect(container.textContent).not.toContain(canary);
+    }
+  }
+
+  it("share: lock while the overview is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<ShareOverview>();
+    mocked.shareOverview.mockImplementation(() => pending.promise);
+    click(navButton("Share") ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve({
+        key_epoch: 7,
+        members: [{ account_id: "accountcanary99", role: "owner", key_fingerprint: "fp" }],
+      });
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("accountcanary99");
+    expectNoVaultData();
+    act(() => root.unmount());
+  });
+
+  it("devices: lock while the list is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<DeviceView[]>();
+    mocked.listDevices.mockImplementation(() => pending.promise);
+    click(navButton("Devices") ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve([{ id: "devcanary1234", created_at: "2027-01-01T00:00:00Z", revoked: false, current: true }]);
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("devcanary1234");
+    expectNoVaultData();
+    act(() => root.unmount());
+  });
+
+  it("save: lock while the update is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<ItemSummary>();
+    mocked.updateItem.mockImplementation(() => pending.promise);
+    click(container.querySelectorAll(".sd-vault-row")[0]); // Google
+    await flush();
+    click(container.querySelector("[aria-label='Edit login']"));
+    await flush();
+    click(buttonByText("Save", mainScope()) ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve(demoItems[0]);
+      await pending.promise;
+    });
+    await flush();
+    // The late list refresh and the late navigate must both be ignored.
+    expectLockScreen();
+    expectNoVaultData();
+    act(() => root.unmount());
+  });
+
+  it("delete: lock while the deletion is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<void>();
+    mocked.deleteItem.mockImplementation(() => pending.promise);
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    click(container.querySelectorAll(".sd-vault-row")[0]); // Google
+    await flush();
+    click(buttonByText("Delete", container.querySelector(".sd-frame-detail") ?? container) ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expectNoVaultData();
+    confirmSpy.mockRestore();
+    act(() => root.unmount());
+  });
+
+  it("settings: a failed late save after lock shows no error on the lock screen", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<Settings>();
+    mocked.setSettings.mockImplementation(() => pending.promise);
+    click(navButton("Settings") ?? null);
+    await flush();
+    click(buttonByText("Save", mainScope()) ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.reject(new Error("demo late failure"));
+      await pending.promise.catch(() => {});
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.querySelector("[role='alert']"), "no error banner on the lock screen").toBeNull();
+    expect(container.textContent).not.toContain("demo late failure");
+    act(() => root.unmount());
+  });
+
+  it("health: lock while the report is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<HealthView>();
+    mocked.healthReport.mockImplementation(() => pending.promise);
+    click(navButton("Vault health") ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve({
+        report: {
+          score: 42,
+          empty: false,
+          items: [
+            {
+              item_id: "1",
+              kind: "login",
+              title: "GitHub",
+              weight: 1,
+              protection: 0,
+              protection_reason: "demo",
+              findings: [],
+              urls: [],
+            },
+          ],
+          actions: [],
+          roots: [],
+          counts: {},
+        },
+        hibp: "off",
+      });
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("GitHub");
+    expectNoVaultData();
+    act(() => root.unmount());
+  });
+
+  it("health: a failed late report after lock shows no error on the lock screen", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<HealthView>();
+    mocked.healthReport.mockImplementation(() => pending.promise);
+    click(navButton("Vault health") ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.reject(new Error("demo health failure"));
+      await pending.promise.catch(() => {});
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.querySelector("[role='alert']"), "no error banner on the lock screen").toBeNull();
+    expect(container.textContent).not.toContain("demo health failure");
+    act(() => root.unmount());
+  });
+
+  it("import: lock while the import is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<{ imported: number; skipped: number }>();
+    mocked.importItems.mockImplementation(() => pending.promise);
+    click(navButton("Import") ?? null);
+    await flush();
+    const fileInput = container.querySelector<HTMLInputElement>("#import-file");
+    expect(fileInput, "import file input").not.toBeNull();
+    const file = new File(["title,username\nDemo,x"], "demo.csv", { type: "text/csv" });
+    Object.defineProperty(file, "text", { value: async () => "title,username\nDemo,x" });
+    Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+    act(() => {
+      fileInput!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush(); // choose() reads the file text
+    click(buttonByText("Import", mainScope()) ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve({ imported: 1, skipped: 0 });
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("Imported");
+    expectNoVaultData();
+    act(() => root.unmount());
+  });
+
+  it("generator: lock while a generated password is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<string>();
+    mocked.generatePassword.mockImplementation(() => pending.promise);
+    click(navButton("Generator") ?? null);
+    await flush();
+    click(buttonByText("Regenerate", mainScope()) ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve("demo-only-generated-late");
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("demo-only-generated-late");
+    act(() => root.unmount());
+  });
+
+  it("recovery: lock while the status load is in flight, then the answer arrives", async () => {
+    await renderUnlockedApp();
+    const pending = deferred<RecoveryStatusView>();
+    mocked.recoveryStatus.mockImplementation(() => pending.promise);
+    click(navButton("Recovery") ?? null);
+    click(lockButton() ?? null);
+    await flush();
+    expectLockScreen();
+    await act(async () => {
+      pending.resolve({
+        guardian_set_armed: false,
+        recovery_epoch: 4242,
+        window_seconds: 0,
+        emergency_grants: 0,
+        kit_confirmed: false,
+        lockout_ways: 1,
+        lockout_warn: false,
+      });
+      await pending.promise;
+    });
+    await flush();
+    expectLockScreen();
+    expect(container.textContent).not.toContain("4242");
+    expectNoVaultData();
     act(() => root.unmount());
   });
 });

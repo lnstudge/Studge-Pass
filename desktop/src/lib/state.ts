@@ -123,25 +123,25 @@ export type Action =
   | { type: "totp"; itemId: string; value: string | null; session: number }
   | { type: "copied"; itemId: string; value: string; field: string; session: number }
   | { type: "tick" }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; session: number }
   | { type: "clearSecrets" }
-  | { type: "navigate"; screen: UiState["screen"] }
+  | { type: "navigate"; screen: UiState["screen"]; session?: number }
   | { type: "query"; query: string }
   | { type: "activeIndex"; index: number }
   | { type: "editor"; itemId: string | null }
-  | { type: "kinds"; kinds: KindView[] }
-  | { type: "devices"; devices: DeviceView[] }
-  | { type: "settings"; settings: Settings }
-  | { type: "importResult"; result: { imported: number; skipped: number } | null }
-  | { type: "health"; view: HealthView | null; loading?: boolean }
-  | { type: "shareOverview"; overview: ShareOverview };
+  | { type: "kinds"; kinds: KindView[]; session: number }
+  | { type: "devices"; devices: DeviceView[]; session: number }
+  | { type: "settings"; settings: Settings; session: number }
+  | { type: "importResult"; result: { imported: number; skipped: number } | null; session: number }
+  | { type: "health"; view: HealthView | null; loading?: boolean; session: number }
+  | { type: "shareOverview"; overview: ShareOverview; session: number };
 
 /** True when an async answer still belongs to the current unlock session. */
 function sessionCurrent(state: UiState, session: number): boolean {
   return state.unlocked && state.session === session;
 }
 
-export function reducer(state: UiState, action: Action): UiState {
+function reduceInner(state: UiState, action: Action): UiState {
   switch (action.type) {
     case "status":
       // A status answer captured before an unlock/lock is stale: applying it
@@ -169,7 +169,9 @@ export function reducer(state: UiState, action: Action): UiState {
       };
     case "locked":
       // Lock wipes every secret from React state and ends the session, so
-      // every in-flight answer becomes stale.
+      // every in-flight answer becomes stale. Screens that can hold private
+      // data (share, devices, health, import) and the search query are
+      // cleared too — they must not survive into the next session.
       return {
         ...state,
         unlocked: false,
@@ -182,6 +184,13 @@ export function reducer(state: UiState, action: Action): UiState {
         items: [],
         itemView: null,
         selectedId: null,
+        shareOverview: null,
+        devices: [],
+        health: null,
+        healthLoading: false,
+        importResult: null,
+        query: "",
+        activeIndex: 0,
       };
     case "items":
       // A late list answer must not refill the list after a lock.
@@ -252,10 +261,18 @@ export function reducer(state: UiState, action: Action): UiState {
         : { ...state, clipboard: { ...state.clipboard, secondsLeft } };
     }
     case "error":
+      // Tied to the unlock session: a late failure from before a lock must
+      // not show an error on the lock screen. An error with the current
+      // session (e.g. a wrong master password) still shows while locked.
+      if (action.session !== state.session) return state;
       return { ...state, error: action.message };
     case "clearSecrets":
       return { ...state, revealed: null, revealPending: null, totp: null, clipboard: null };
-    case "navigate":
+    case "navigate": {
+      // Async flows pass the session they started in; a stale one is ignored
+      // entirely (it must not move the screen or wipe a fresh error). Sync
+      // menu clicks carry no session.
+      if (action.session !== undefined && action.session !== state.session) return state;
       // Leaving a screen drops any revealed secret: revealed values and TOTP
       // codes are only ever shown on the details column, so they must not
       // survive navigation (defence in depth on top of lock/item-change).
@@ -268,6 +285,7 @@ export function reducer(state: UiState, action: Action): UiState {
         revealPending: null,
         totp: null,
       };
+    }
     case "query":
       return { ...state, query: action.query, activeIndex: 0 };
     case "activeIndex":
@@ -275,16 +293,43 @@ export function reducer(state: UiState, action: Action): UiState {
     case "editor":
       return { ...state, screen: "editor", selectedId: action.itemId, error: null };
     case "kinds":
+      // Not private data (item kind schemas) and needed while locked, so the
+      // check is the session match, not sessionCurrent — but a stale answer
+      // from before a lock is still ignored.
+      if (action.session !== state.session) return state;
       return { ...state, kinds: action.kinds };
     case "devices":
+      // Vault data: never applied while locked.
+      if (!sessionCurrent(state, action.session)) return state;
       return { ...state, devices: action.devices };
     case "settings":
+      // Not private data and needed while locked (theme, language), so the
+      // check is the session match; a stale answer is ignored.
+      if (action.session !== state.session) return state;
       return { ...state, settings: action.settings };
     case "importResult":
+      if (!sessionCurrent(state, action.session)) return state;
       return { ...state, importResult: action.result };
     case "health":
+      if (!sessionCurrent(state, action.session)) return state;
       return { ...state, health: action.view, healthLoading: action.loading ?? false };
     case "shareOverview":
+      if (!sessionCurrent(state, action.session)) return state;
       return { ...state, shareOverview: action.overview };
   }
+}
+
+/**
+ * Part L1 (PROMPT-2027-01-01b): one place that keeps the lock screen up.
+ * While the vault is locked, only the onboarding and unlock screens may
+ * show — no action, whatever it carries, can move the app away from the
+ * lock screen (a late answer used to leave a blank page with only the logo).
+ */
+export function reducer(state: UiState, action: Action): UiState {
+  const next = reduceInner(state, action);
+  if (!next.unlocked) {
+    const screen = next.configured ? "unlock" : "onboarding";
+    if (next.screen !== screen) return { ...next, screen };
+  }
+  return next;
 }
