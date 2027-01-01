@@ -14,7 +14,7 @@ forever: no paid tiers, no subscriptions, no feature counts.
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/status/progress-compact-dark.svg">
   <source media="(max-width: 600px)" srcset="docs/status/progress-compact-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/status/progress-dark.svg">
-  <img src="docs/status/progress-light.svg" width="880" alt="Studge Pass progress, estimated on 24 December 2026: 67% of the way to the free beta and 52% of the full product.">
+  <img src="docs/status/progress-light.svg" width="880" alt="Studge Pass progress, estimated on 30 December 2026: 71% of the way to the free beta and 55% of the full product.">
 </picture>
 
 <details>
@@ -27,8 +27,8 @@ forever: no paid tiers, no subscriptions, no feature counts.
 | Sharing and recovery | Built, hardening in progress |
 | Desktop app | Working, new design in progress |
 | Browser extension | Working, new design in progress |
-| Android app | Main features built, testing autofill |
-| Sync between devices | Step 1 of 9 done |
+| Android app | Main features and autofill built |
+| Sync between devices | Step 2 of 9 done |
 | New-device sign-in | Designed |
 | More sign-in and backup | Designed |
 | iPhone app | Not started |
