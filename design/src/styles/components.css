@@ -485,6 +485,19 @@
 }
 .sd-list .sd-vault-row { min-height: 64px; }
 
+/* Part L2 (2027-01-02, PROMPT-2027-01-01b): desktop variant — the rows sit
+   directly on the page background with the thin inset dividers between
+   them, as in the design export, so the white letter tiles stay visible
+   (before: the list was a raised card, white in light mode, and the white
+   tiles disappeared into it). The extension popup keeps the card look —
+   its design draws the rows inside a white card. */
+.sd-list--page {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
 /* The lime feature row: one per screen at most (the first favourite). The
    rings are decorative and fade out behind the text. */
 .sd-vault-row--feature, .sd-vault-row--feature:hover {

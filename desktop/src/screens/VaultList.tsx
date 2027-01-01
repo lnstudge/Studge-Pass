@@ -93,7 +93,10 @@ export function VaultList({
         )
       ) : (
         <div
-          className="sd-list"
+          /* Part L2: rows directly on the page background with thin lines
+             between them, as in the design — the white letter tiles stay
+             visible (the plain .sd-list card is white in light mode). */
+          className="sd-list sd-list--page"
           role="listbox"
           aria-label={t("vault.title")}
           onMouseLeave={() => onActiveIndex(-1)}

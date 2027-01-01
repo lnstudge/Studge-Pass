@@ -7,7 +7,7 @@ import { defineConfig, devices } from "@playwright/test";
 // contains the mocks (scripts/verify-no-mocks-in-release.mjs proves it).
 export default defineConfig({
   testDir: "./visual",
-  testMatch: "preview-shots.spec.ts",
+  testMatch: ["preview-shots.spec.ts", "list-tiles.spec.ts"],
   timeout: 90_000,
   workers: 1,
   reporter: [["list"]],

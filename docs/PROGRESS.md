@@ -2025,3 +2025,31 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART L step L1.
   desktop 85; logs `D:/dev/tmp/l1-t-*.txt`). One full-suite run hit the 5 s
   vitest timeout under machine load (known flake, also seen on the
   repo-policy Rust scan); the same suites pass idle.
+
+### L2 (2027-01-02) — letter tiles visible: rows on the page background
+
+- **Bug:** in light mode the vault list was a raised card (`--color-bg-raised`
+  = #ffffff), so the white letter tiles (`.sd-vault-row .sd-avatar`,
+  background #ffffff per the design) were invisible — white on white.
+- **Fix:** new `.sd-list--page` variant in `design/src/styles/components.css`
+  (no card padding/border/radius, transparent background — rows sit directly
+  on the page background with the existing thin inset dividers between
+  them), applied only by the desktop `VaultList`. The extension popup keeps
+  the plain `.sd-list` card: its design export draws the rows inside a white
+  card (verified against `extension/App__choose-a-login--light.png`), so the
+  popup is unchanged. Both themes now match the desktop design
+  (`desktop/VaultList__vault--light.png`): page background #f5f5f1 light /
+  #141517 dark behind the rows, white tiles.
+- **Test (test-first):** `desktop/visual/list-tiles.spec.ts` measures the
+  real App (mock IPC, demo data) in both themes: tile background #ffffff,
+  dark letters, the background behind the rows equals the page background,
+  tile distinguishable from it, 1px dividers between rows. Red pre-fix with
+  the exact bug measured (light: behind rows #ffffff — white on white;
+  dark: #202124 raised card; log `D:/dev/tmp/l2-red2.txt`), green after
+  (`D:/dev/tmp/l2-green.txt`). Wired into `playwright.preview.config.ts`
+  (testMatch) and excluded from the production-build config.
+- **Checks:** list-tiles 2/2, preview-shots 6/6, desktop vitest 85/85,
+  design vitest green, desktop + design lint (tsc/eslint) green. One
+  desktop vitest run hit 26× 5s timeouts while Playwright/chromium processes
+  were running concurrently (machine-load flake, same class as the
+  repo-policy scan timeout); re-run alone: 85/85.
