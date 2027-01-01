@@ -23,7 +23,8 @@ use crate::api::ApiError;
 
 /// The OS clipboard, injected so tests can substitute a fake (the same
 /// injected-trait pattern core uses for storage and transport).
-pub trait Clipboard {
+/// `Send` because the countdown thread uses the shared handle.
+pub trait Clipboard: Send {
     fn get_text(&mut self) -> Result<String, String>;
     fn set_text(&mut self, text: &str) -> Result<(), String>;
     /// Empty the clipboard. Default: write an empty string.
@@ -116,6 +117,16 @@ impl Clipboard for OsClipboard {
     }
 }
 
+/// Why a clear did not happen. The countdown retries only `Failed`
+/// (S3 C4: another program holds the clipboard for a moment); `NotOurs`
+/// must never be retried into wiping a copy the user made later.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClearOutcome {
+    Cleared,
+    NotOurs,
+    Failed,
+}
+
 /// What we wrote, and the key that recognizes it later. The key is
 /// zeroized on drop; the expected hash is keyed, so it is not usable
 /// without the key.
@@ -142,15 +153,18 @@ impl ClipboardGuard {
     }
 
     /// Clear the clipboard only if it still holds exactly what we copied.
-    /// Returns true when the clipboard was cleared.
-    pub fn clear_if_unchanged<C: Clipboard + ?Sized>(&self, clipboard: &mut C) -> bool {
-        let Ok(current) = clipboard.get_text() else {
-            return false;
+    pub fn clear_if_unchanged<C: Clipboard + ?Sized>(&self, clipboard: &mut C) -> ClearOutcome {
+        let current = match clipboard.get_text() {
+            Ok(current) => current,
+            Err(_) => return ClearOutcome::Failed,
         };
         if !self.matches(&current) {
-            return false;
+            return ClearOutcome::NotOurs;
         }
-        clipboard.clear().is_ok()
+        match clipboard.clear() {
+            Ok(()) => ClearOutcome::Cleared,
+            Err(_) => ClearOutcome::Failed,
+        }
     }
 }
 
@@ -182,104 +196,145 @@ impl ClipboardSlot {
 
     /// The timed clear: only when this copy is still the latest one and
     /// the clipboard still holds what it wrote.
-    pub fn clear_if_current<C: Clipboard + ?Sized>(&self, epoch: u64, clipboard: &mut C) -> bool {
+    pub fn clear_if_current<C: Clipboard + ?Sized>(
+        &self,
+        epoch: u64,
+        clipboard: &mut C,
+    ) -> ClearOutcome {
         if epoch != self.epoch {
-            return false;
+            return ClearOutcome::NotOurs;
         }
         match &self.guard {
             Some(guard) => guard.clear_if_unchanged(clipboard),
-            None => false,
+            None => ClearOutcome::NotOurs,
         }
     }
 
     /// Lock / quit: invalidate every pending timer and clear if the
     /// clipboard still holds the latest copy.
-    pub fn clear_now<C: Clipboard + ?Sized>(&mut self, clipboard: &mut C) -> bool {
+    pub fn clear_now<C: Clipboard + ?Sized>(&mut self, clipboard: &mut C) -> ClearOutcome {
         self.epoch = self.epoch.wrapping_add(1);
         match self.guard.take() {
             Some(guard) => guard.clear_if_unchanged(clipboard),
-            None => false,
+            None => ClearOutcome::NotOurs,
         }
     }
 }
 
-/// Factory for clipboard handles. The countdown thread builds its own
-/// handle inside the thread (like the CLI builds its arboard handle after
-/// sleeping), so no handle ever crosses a thread boundary.
-pub type ClipboardFactory = Arc<dyn Fn() -> Option<Box<dyn Clipboard>> + Send + Sync>;
+/// S3 C1 (2027-01-02): ONE clipboard handle for the life of the app,
+/// shared by copy, the countdown, lock and quit under one lock. On X11
+/// the owning program must stay alive — a handle dropped after the write
+/// loses the clip at once (the reported Linux bug) — and parallel opens
+/// can fail with ClipboardOccupied, so a fresh handle per operation (the
+/// old factory) was wrong. `None` means the OS clipboard was unavailable
+/// when the app started; every operation then reports
+/// ClipboardUnavailable instead of writing nothing silently.
+pub type SharedClipboard = Arc<Mutex<Option<Box<dyn Clipboard>>>>;
 
-/// The production factory: a fresh OS clipboard handle.
-pub fn os_clipboard_factory() -> ClipboardFactory {
-    Arc::new(|| {
+/// The production handle: the real OS clipboard, created once at startup
+/// and kept alive until the process exits.
+pub fn os_clipboard() -> SharedClipboard {
+    Arc::new(Mutex::new(
         OsClipboard::new()
             .ok()
-            .map(|c| Box::new(c) as Box<dyn Clipboard>)
-    })
+            .map(|c| Box::new(c) as Box<dyn Clipboard>),
+    ))
+}
+
+/// Run `f` with the shared handle. Lock order everywhere is
+/// session (api.rs) -> clipboard handle -> slot, so no two paths can
+/// deadlock.
+fn with_handle<R>(
+    cb: &SharedClipboard,
+    f: impl FnOnce(&mut dyn Clipboard) -> Result<R, ApiError>,
+) -> Result<R, ApiError> {
+    let mut guard = cb.lock().map_err(|_| ApiError::Internal)?;
+    let handle = guard.as_mut().ok_or(ApiError::ClipboardUnavailable)?;
+    f(&mut **handle)
 }
 
 /// Write `value` to the clipboard as a secret, arm the guard, and spawn the
 /// countdown thread that clears the clipboard after `delay` — only if the
 /// clipboard still holds this exact value and no newer copy superseded it.
+/// The write goes through the ONE shared handle (S3 C1), so on X11 the
+/// clip stays owned by this process after the function returns.
 pub fn copy_value(
     slot: &Arc<Mutex<ClipboardSlot>>,
     value: &str,
     delay: Duration,
-    factory: &ClipboardFactory,
+    cb: &SharedClipboard,
 ) -> Result<(), ApiError> {
-    let mut clipboard = factory().ok_or(ApiError::ClipboardUnavailable)?;
     let guard = ClipboardGuard::new(value)?;
-    clipboard
-        .set_secret_text(value)
-        .map_err(|_| ApiError::ClipboardUnavailable)?;
+    with_handle(cb, |clipboard| {
+        clipboard
+            .set_secret_text(value)
+            .map_err(|_| ApiError::ClipboardUnavailable)
+    })?;
     let epoch = {
         let mut slot = slot.lock().map_err(|_| ApiError::Internal)?;
         slot.arm(guard)
     };
-    spawn_countdown(Arc::clone(slot), epoch, delay, Arc::clone(factory));
+    spawn_countdown(Arc::clone(slot), epoch, delay, Arc::clone(cb));
     Ok(())
 }
 
+/// S3 C4: how often the countdown retries a failed read/clear and the
+/// pause between attempts — a few tries over a short period (~1.2 s).
+/// Product behaviour, not a test retry: another program can hold the
+/// clipboard open briefly, and giving up would leave the secret in place.
+const CLEAR_RETRY_ATTEMPTS: usize = 5;
+const CLEAR_RETRY_DELAY: Duration = Duration::from_millis(300);
+
 /// The countdown thread: sleep, then clear only if this copy is still the
-/// latest and the clipboard still holds its exact value. The clipboard
-/// handle is built inside the thread (the CLI does the same after its
-/// sleep), so no handle ever crosses a thread boundary.
+/// latest and the clipboard still holds its exact value, retrying a failed
+/// read/clear a few times over a short period (S3 C4). `NotOurs` (a newer
+/// copy or a later user copy) is never retried and never wiped.
 fn spawn_countdown(
     slot: Arc<Mutex<ClipboardSlot>>,
     epoch: u64,
     delay: Duration,
-    factory: ClipboardFactory,
+    cb: SharedClipboard,
 ) {
     std::thread::spawn(move || {
         std::thread::sleep(delay);
-        let Some(mut clipboard) = factory() else {
-            return;
-        };
-        if let Ok(slot) = slot.lock() {
-            slot.clear_if_current(epoch, &mut *clipboard);
+        for attempt in 0..CLEAR_RETRY_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(CLEAR_RETRY_DELAY);
+            }
+            let outcome = with_handle(&cb, |clipboard| {
+                let slot = slot.lock().map_err(|_| ApiError::Internal)?;
+                Ok(slot.clear_if_current(epoch, clipboard))
+            });
+            match outcome {
+                Ok(ClearOutcome::Cleared) | Ok(ClearOutcome::NotOurs) => return,
+                Ok(ClearOutcome::Failed) | Err(_) => continue,
+            }
         }
     });
 }
 
 /// Lock / quit: clear the clipboard if it still holds the latest copy.
 /// Best effort — a clipboard error must never block locking or quitting.
-pub fn clear_now(slot: &Arc<Mutex<ClipboardSlot>>, factory: &ClipboardFactory) {
-    let Some(mut clipboard) = factory() else {
-        return;
-    };
-    if let Ok(mut slot) = slot.lock() {
-        slot.clear_now(&mut *clipboard);
-    }
+pub fn clear_now(slot: &Arc<Mutex<ClipboardSlot>>, cb: &SharedClipboard) {
+    let _ = with_handle(cb, |clipboard| {
+        let mut slot = slot.lock().map_err(|_| ApiError::Internal)?;
+        Ok(slot.clear_now(clipboard))
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Shared fake clipboard state; every handle from the factory points
-    /// at the same state, like two arboard handles on one OS clipboard.
+    /// Shared fake clipboard state; the ONE shared handle points at it
+    /// (S3 C1: copy, countdown, lock and quit all use the same handle).
     struct FakeState {
         text: String,
         fail_reads: bool,
+        read_failures_left: usize,
+        clear_failures_left: usize,
+        reads: usize,
         writes: Vec<String>,
         clears: usize,
         secret_writes: Vec<String>,
@@ -291,8 +346,12 @@ mod tests {
 
     impl Clipboard for FakeClipboard {
         fn get_text(&mut self) -> Result<String, String> {
-            let s = self.state.lock().unwrap();
-            if s.fail_reads {
+            let mut s = self.state.lock().unwrap();
+            s.reads += 1;
+            if s.fail_reads || s.read_failures_left > 0 {
+                if s.read_failures_left > 0 {
+                    s.read_failures_left -= 1;
+                }
                 return Err("no clipboard".to_string());
             }
             Ok(s.text.clone())
@@ -307,6 +366,10 @@ mod tests {
 
         fn clear(&mut self) -> Result<(), String> {
             let mut s = self.state.lock().unwrap();
+            if s.clear_failures_left > 0 {
+                s.clear_failures_left -= 1;
+                return Err("clipboard busy".to_string());
+            }
             s.text.clear();
             s.clears += 1;
             Ok(())
@@ -320,21 +383,26 @@ mod tests {
         }
     }
 
-    fn fake(initial: &str) -> (ClipboardFactory, Arc<Mutex<FakeState>>) {
-        let state = Arc::new(Mutex::new(FakeState {
+    fn fake_state(initial: &str) -> Arc<Mutex<FakeState>> {
+        Arc::new(Mutex::new(FakeState {
             text: initial.to_string(),
             fail_reads: false,
+            read_failures_left: 0,
+            clear_failures_left: 0,
+            reads: 0,
             writes: Vec::new(),
             clears: 0,
             secret_writes: Vec::new(),
-        }));
-        let shared = Arc::clone(&state);
-        let factory: ClipboardFactory = Arc::new(move || {
-            Some(Box::new(FakeClipboard {
-                state: Arc::clone(&shared),
-            }) as Box<dyn Clipboard>)
-        });
-        (factory, state)
+        }))
+    }
+
+    /// One shared handle over the fake state, like the one OS handle.
+    fn fake(initial: &str) -> (SharedClipboard, Arc<Mutex<FakeState>>) {
+        let state = fake_state(initial);
+        let handle: SharedClipboard = Arc::new(Mutex::new(Some(Box::new(FakeClipboard {
+            state: Arc::clone(&state),
+        }))));
+        (handle, state)
     }
 
     /// Serializes the real-OS-clipboard tests (one machine clipboard).
@@ -362,18 +430,18 @@ mod tests {
     fn clear_if_unchanged_clears_only_while_the_clipboard_holds_our_copy() {
         let guard = ClipboardGuard::new("demo-only-password").expect("guard");
         // Still ours -> cleared.
-        let (factory, state) = fake("demo-only-password");
-        let mut cb = factory().expect("handle");
-        assert!(guard.clear_if_unchanged(&mut *cb));
+        let (cb, state) = fake("demo-only-password");
+        let outcome = with_handle(&cb, |c| Ok(guard.clear_if_unchanged(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Cleared);
         {
             let s = state.lock().unwrap();
             assert_eq!(s.text, "");
             assert_eq!(s.clears, 1);
         }
         // The user copied something else in between -> never wiped.
-        let (factory, state) = fake("user-copied-this");
-        let mut cb = factory().expect("handle");
-        assert!(!guard.clear_if_unchanged(&mut *cb));
+        let (cb, state) = fake("user-copied-this");
+        let outcome = with_handle(&cb, |c| Ok(guard.clear_if_unchanged(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
         let s = state.lock().unwrap();
         assert_eq!(s.text, "user-copied-this");
         assert_eq!(s.clears, 0);
@@ -381,12 +449,12 @@ mod tests {
     }
 
     #[test]
-    fn clear_if_unchanged_is_a_no_op_when_the_clipboard_cannot_be_read() {
+    fn clear_if_unchanged_reports_failed_when_the_clipboard_cannot_be_read() {
         let guard = ClipboardGuard::new("demo-only-password").expect("guard");
-        let (factory, state) = fake("demo-only-password");
+        let (cb, state) = fake("demo-only-password");
         state.lock().unwrap().fail_reads = true;
-        let mut cb = factory().expect("handle");
-        assert!(!guard.clear_if_unchanged(&mut *cb));
+        let outcome = with_handle(&cb, |c| Ok(guard.clear_if_unchanged(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Failed);
         assert_eq!(state.lock().unwrap().clears, 0);
     }
 
@@ -396,16 +464,16 @@ mod tests {
         let e1 = slot.arm(ClipboardGuard::new("first-secret").expect("guard"));
         let e2 = slot.arm(ClipboardGuard::new("second-secret").expect("guard"));
         assert_ne!(e1, e2);
-        // The first copy's timer fires late: epoch mismatch -> no clear,
+        // The first copy's timer fires late: epoch mismatch -> NotOurs,
         // even though the clipboard still holds the first secret.
-        let (factory, state) = fake("first-secret");
-        let mut cb = factory().expect("handle");
-        assert!(!slot.clear_if_current(e1, &mut *cb));
+        let (cb, state) = fake("first-secret");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_if_current(e1, c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
         assert_eq!(state.lock().unwrap().text, "first-secret");
         // The latest copy's timer clears its own value.
-        let (factory, state) = fake("second-secret");
-        let mut cb = factory().expect("handle");
-        assert!(slot.clear_if_current(e2, &mut *cb));
+        let (cb, state) = fake("second-secret");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_if_current(e2, c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Cleared);
         assert_eq!(state.lock().unwrap().text, "");
     }
 
@@ -413,33 +481,27 @@ mod tests {
     fn clear_now_invalidates_pending_timers_and_takes_the_guard() {
         let mut slot = ClipboardSlot::default();
         let e = slot.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
-        let (factory, state) = fake("demo-only-password");
-        let mut cb = factory().expect("handle");
-        assert!(slot.clear_now(&mut *cb));
+        let (cb, state) = fake("demo-only-password");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Cleared);
         assert_eq!(state.lock().unwrap().text, "");
         // A timer that was already running must not clear anything now.
-        let (factory, state) = fake("demo-only-password");
-        let mut cb = factory().expect("handle");
-        assert!(!slot.clear_if_current(e, &mut *cb));
+        let (cb, state) = fake("demo-only-password");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_if_current(e, c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
         assert_eq!(state.lock().unwrap().clears, 0);
         // Lock/quit with nothing copied: no-op.
-        let (factory, state) = fake("user-text");
-        let mut cb = factory().expect("handle");
-        assert!(!slot.clear_now(&mut *cb));
+        let (cb, state) = fake("user-text");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
         assert_eq!(state.lock().unwrap().text, "user-text");
     }
 
     #[test]
     fn copy_value_writes_the_secret_marks_it_and_the_countdown_thread_clears() {
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let (factory, state) = fake("");
-        copy_value(
-            &slot,
-            "demo-only-password",
-            Duration::from_millis(80),
-            &factory,
-        )
-        .expect("copy");
+        let (cb, state) = fake("");
+        copy_value(&slot, "demo-only-password", Duration::from_millis(80), &cb).expect("copy");
         {
             let s = state.lock().unwrap();
             assert_eq!(s.text, "demo-only-password");
@@ -459,14 +521,8 @@ mod tests {
     #[test]
     fn copy_value_never_wipes_a_later_user_copy() {
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let (factory, state) = fake("");
-        copy_value(
-            &slot,
-            "demo-only-password",
-            Duration::from_millis(80),
-            &factory,
-        )
-        .expect("copy");
+        let (cb, state) = fake("");
+        copy_value(&slot, "demo-only-password", Duration::from_millis(80), &cb).expect("copy");
         // The user copies something else (in another app) before the timer fires.
         state.lock().unwrap().text = "user-copied-this".to_string();
         std::thread::sleep(Duration::from_millis(600));
@@ -478,20 +534,146 @@ mod tests {
     #[test]
     fn copy_value_fails_cleanly_when_the_clipboard_is_unavailable() {
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let factory: ClipboardFactory = Arc::new(|| None);
+        let cb: SharedClipboard = Arc::new(Mutex::new(None));
         assert_eq!(
-            copy_value(
-                &slot,
-                "demo-only-password",
-                Duration::from_millis(10),
-                &factory
-            ),
+            copy_value(&slot, "demo-only-password", Duration::from_millis(10), &cb),
             Err(ApiError::ClipboardUnavailable)
         );
         // Nothing was armed: a later clear_now is a no-op.
-        let (factory2, state) = fake("user-text");
-        clear_now(&slot, &factory2);
+        let (cb2, state) = fake("user-text");
+        clear_now(&slot, &cb2);
         assert_eq!(state.lock().unwrap().text, "user-text");
+    }
+
+    /// S3 C1 (2027-01-02): copy, the countdown and lock/quit must all go
+    /// through ONE shared handle. Counting handle instances proves it: the
+    /// old per-operation factory created a fresh handle for every call,
+    /// which on X11 drops clipboard ownership the moment the write returns.
+    #[test]
+    fn copy_countdown_and_lock_all_use_one_shared_handle() {
+        static INSTANCES: AtomicUsize = AtomicUsize::new(0);
+        struct CountingClipboard {
+            state: Arc<Mutex<FakeState>>,
+        }
+        impl CountingClipboard {
+            fn new(state: Arc<Mutex<FakeState>>) -> Self {
+                INSTANCES.fetch_add(1, Ordering::SeqCst);
+                Self { state }
+            }
+        }
+        impl Clipboard for CountingClipboard {
+            fn get_text(&mut self) -> Result<String, String> {
+                Ok(self.state.lock().unwrap().text.clone())
+            }
+            fn set_text(&mut self, text: &str) -> Result<(), String> {
+                self.state.lock().unwrap().text = text.to_string();
+                Ok(())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                let mut s = self.state.lock().unwrap();
+                s.text.clear();
+                s.clears += 1;
+                Ok(())
+            }
+            fn set_secret_text(&mut self, text: &str) -> Result<(), String> {
+                self.state.lock().unwrap().text = text.to_string();
+                Ok(())
+            }
+        }
+        impl Drop for CountingClipboard {
+            fn drop(&mut self) {
+                INSTANCES.fetch_add(100, Ordering::SeqCst);
+            }
+        }
+        let state = fake_state("");
+        let cb: SharedClipboard = Arc::new(Mutex::new(Some(Box::new(CountingClipboard::new(
+            Arc::clone(&state),
+        )))));
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        copy_value(&slot, "demo-only-password", Duration::from_millis(60), &cb).expect("copy");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            state.lock().unwrap().clears,
+            1,
+            "the countdown cleared through the shared handle"
+        );
+        // A second copy cleared by lock/quit through the same handle (the
+        // first guard is gone, so the lock clear is the one that fires).
+        copy_value(&slot, "second-secret", Duration::from_secs(60), &cb).expect("copy");
+        clear_now(&slot, &cb);
+        // Exactly one instance was ever constructed (the shared handle) and
+        // it was never dropped: no per-operation handles, no dropped owner.
+        // (A drop would add 100; a per-operation handle would add more.)
+        assert_eq!(INSTANCES.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.lock().unwrap().clears,
+            2,
+            "countdown + lock both cleared through the one shared handle"
+        );
+    }
+
+    /// S3 C4: a failed read at the countdown end is retried for a short
+    /// period instead of giving up and leaving the secret in place.
+    #[test]
+    fn countdown_retries_a_failed_read_then_clears() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("");
+        state.lock().unwrap().read_failures_left = 2;
+        copy_value(&slot, "demo-only-password", Duration::from_millis(60), &cb).expect("copy");
+        // 60 ms delay + 2 failed attempts (300 ms apart) + the successful
+        // third attempt: well inside 2 s.
+        std::thread::sleep(Duration::from_millis(2000));
+        let s = state.lock().unwrap();
+        assert_eq!(s.text, "", "the retry must eventually clear the secret");
+        assert_eq!(s.clears, 1);
+        assert_eq!(s.reads, 3, "two failed reads then the successful one");
+    }
+
+    /// S3 C4: a failed clear (not just a failed read) is retried too.
+    #[test]
+    fn countdown_retries_a_failed_clear_then_clears() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("");
+        state.lock().unwrap().clear_failures_left = 1;
+        copy_value(&slot, "demo-only-password", Duration::from_millis(60), &cb).expect("copy");
+        std::thread::sleep(Duration::from_millis(2000));
+        let s = state.lock().unwrap();
+        assert_eq!(s.text, "");
+        assert_eq!(s.clears, 1);
+        assert_eq!(s.reads, 2, "one failed clear then the successful retry");
+    }
+
+    /// S3 C4: a later user copy is NotOurs — never retried, never wiped,
+    /// exactly one read.
+    #[test]
+    fn countdown_never_retries_a_later_user_copy() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("");
+        copy_value(&slot, "demo-only-password", Duration::from_millis(60), &cb).expect("copy");
+        state.lock().unwrap().text = "user-copied-this".to_string();
+        std::thread::sleep(Duration::from_millis(2000));
+        let s = state.lock().unwrap();
+        assert_eq!(s.text, "user-copied-this");
+        assert_eq!(s.clears, 0);
+        assert_eq!(
+            s.reads, 1,
+            "NotOurs stops after the first read — no retries"
+        );
+    }
+
+    /// S3 C4: when the clipboard stays busy for the whole retry window the
+    /// countdown gives up after CLEAR_RETRY_ATTEMPTS reads — bounded, not
+    /// an infinite loop.
+    #[test]
+    fn countdown_gives_up_after_the_retry_window() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("");
+        state.lock().unwrap().fail_reads = true;
+        copy_value(&slot, "demo-only-password", Duration::from_millis(60), &cb).expect("copy");
+        std::thread::sleep(Duration::from_millis(3000));
+        let s = state.lock().unwrap();
+        assert_eq!(s.reads, CLEAR_RETRY_ATTEMPTS);
+        assert_eq!(s.clears, 0);
     }
 
     #[cfg(target_os = "windows")]
@@ -548,6 +730,22 @@ mod tests {
         let _ = cb.clear(); // leave the machine's clipboard clean
     }
 
+    /// S3 C2 (2027-01-02): read the clip from a SECOND PROCESS (xclip) —
+    /// proof that another program can paste what we wrote, and that the
+    /// clear really emptied it for other programs too. Returns None when
+    /// xclip is unavailable or the clip has no owner (callers note it).
+    #[cfg(target_os = "linux")]
+    fn read_clip_from_second_process() -> Option<String> {
+        let out = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-o"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
     #[test]
     #[ignore = "needs a real OS clipboard; run locally: cargo test -p studge-desktop real_os_clipboard -- --ignored"]
     fn real_os_clipboard_is_cleared_after_the_countdown() {
@@ -555,25 +753,34 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let factory = os_clipboard_factory();
-        copy_value(
-            &slot,
-            "demo-only-password",
-            Duration::from_millis(300),
-            &factory,
-        )
-        .expect("copy");
+        let cb = os_clipboard();
+        copy_value(&slot, "demo-only-password", Duration::from_millis(300), &cb).expect("copy");
         {
-            let mut cb = OsClipboard::new().expect("clipboard");
-            assert_eq!(cb.get_text().expect("read"), "demo-only-password");
+            let mut reader = OsClipboard::new().expect("clipboard");
+            assert_eq!(reader.get_text().expect("read"), "demo-only-password");
+        }
+        #[cfg(target_os = "linux")]
+        match read_clip_from_second_process() {
+            Some(text) => assert_eq!(
+                text, "demo-only-password",
+                "a second process must be able to paste our copy (S3 C2)"
+            ),
+            None => eprintln!("xclip unavailable or no owner; second-process read skipped"),
         }
         std::thread::sleep(Duration::from_millis(1500));
-        let mut cb = OsClipboard::new().expect("clipboard");
-        let after = cb.get_text().unwrap_or_default();
+        let mut reader = OsClipboard::new().expect("clipboard");
+        let after = reader.get_text().unwrap_or_default();
         assert!(
             after.is_empty(),
             "clipboard must be cleared after the countdown, holds {after:?}"
         );
+        #[cfg(target_os = "linux")]
+        if let Some(text) = read_clip_from_second_process() {
+            assert!(
+                text.is_empty(),
+                "a second process must see the cleared clipboard, holds {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -583,21 +790,15 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let factory = os_clipboard_factory();
-        copy_value(
-            &slot,
-            "demo-only-password",
-            Duration::from_millis(400),
-            &factory,
-        )
-        .expect("copy");
+        let cb = os_clipboard();
+        copy_value(&slot, "demo-only-password", Duration::from_millis(400), &cb).expect("copy");
         std::thread::sleep(Duration::from_millis(150));
-        let mut cb = OsClipboard::new().expect("clipboard");
-        cb.set_text("user-copied-this").expect("user copy");
+        let mut user = OsClipboard::new().expect("clipboard");
+        user.set_text("user-copied-this").expect("user copy");
         std::thread::sleep(Duration::from_millis(1500));
-        let mut cb = OsClipboard::new().expect("clipboard");
-        assert_eq!(cb.get_text().expect("read"), "user-copied-this");
-        let _ = cb.clear(); // leave the machine's clipboard clean
+        let mut reader = OsClipboard::new().expect("clipboard");
+        assert_eq!(reader.get_text().expect("read"), "user-copied-this");
+        let _ = reader.clear(); // leave the machine's clipboard clean
     }
 
     #[test]
@@ -607,18 +808,12 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
-        let factory = os_clipboard_factory();
+        let cb = os_clipboard();
         // Long countdown: the timer must not fire during this test.
-        copy_value(
-            &slot,
-            "demo-only-password",
-            Duration::from_secs(60),
-            &factory,
-        )
-        .expect("copy");
-        clear_now(&slot, &factory);
-        let mut cb = OsClipboard::new().expect("clipboard");
-        let after = cb.get_text().unwrap_or_default();
+        copy_value(&slot, "demo-only-password", Duration::from_secs(60), &cb).expect("copy");
+        clear_now(&slot, &cb);
+        let mut reader = OsClipboard::new().expect("clipboard");
+        let after = reader.get_text().unwrap_or_default();
         assert!(
             after.is_empty(),
             "lock/quit clear must empty the clipboard, holds {after:?}"

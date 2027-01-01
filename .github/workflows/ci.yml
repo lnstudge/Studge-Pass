@@ -44,6 +44,19 @@ jobs:
         run: cargo test -p studge --features test-keystore
       - name: Test (desktop shell, test-keystore)
         run: cargo test -p studge-desktop --features test-keystore
+      # S3 C2 (2027-01-02): the real-OS-clipboard tests (ignored locally,
+      # they need a real clipboard) run here. Linux has no display, so they
+      # run under Xvfb; the countdown test also reads the clip from a second
+      # process (xclip). Windows runners have a real clipboard in their
+      # session. macOS is not in the test matrix, so it is not covered here.
+      - name: Test (real OS clipboard, Xvfb + second process)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get install -y xvfb xclip
+          xvfb-run -a cargo test -p studge-desktop --features test-keystore real_os_clipboard -- --ignored --test-threads=1
+      - name: Test (real OS clipboard)
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p studge-desktop --features test-keystore real_os_clipboard -- --ignored --test-threads=1
       - name: Test (known-answer vectors)
         run: cargo test -p studge-core --features test-vectors
       - name: Build wasm

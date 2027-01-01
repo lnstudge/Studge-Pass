@@ -97,10 +97,11 @@ pub fn home_dir() -> PathBuf {
 pub struct AppState {
     pub home: PathBuf,
     pub session: Mutex<Option<Session>>,
-    /// S3 C1: the latest clipboard copy's guard + epoch, and the clipboard
-    /// factory (the OS clipboard in production; a fake in tests).
+    /// S3 C1: the latest clipboard copy's guard + epoch, and the ONE
+    /// shared OS clipboard handle (S3 C1 2027-01-02: kept alive for the
+    /// app's life so X11 ownership survives; a fake in tests).
     pub clipboard: Arc<Mutex<clipboard::ClipboardSlot>>,
-    pub clipboard_factory: clipboard::ClipboardFactory,
+    pub clipboard_handle: clipboard::SharedClipboard,
 }
 
 /// An unlocked session: account key + decrypted items, zeroized on drop.
@@ -140,7 +141,7 @@ impl AppState {
             home,
             session: Mutex::new(None),
             clipboard: Arc::new(Mutex::new(clipboard::ClipboardSlot::default())),
-            clipboard_factory: clipboard::os_clipboard_factory(),
+            clipboard_handle: clipboard::os_clipboard(),
         }
     }
 }
@@ -405,10 +406,13 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
 
 /// `lock`: drop the in-memory session (secrets are zeroized on drop).
 pub fn lock(state: &AppState) -> Status {
+    // Lock order (S3 C3 2027-01-02): session -> clipboard handle -> slot,
+    // the same order copy() uses, so a lock racing a copy can neither
+    // deadlock nor slip between the unlock check and the clipboard write.
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     // S3 C1: a copied secret must not survive the lock. Best effort, and
     // only while the clipboard still holds what we copied.
-    clipboard::clear_now(&state.clipboard, &state.clipboard_factory);
-    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    clipboard::clear_now(&state.clipboard, &state.clipboard_handle);
     let account_id = guard.as_ref().map(|s| s.account_id_hex.clone());
     guard.take();
     let configured = account_id.is_some()
@@ -428,7 +432,7 @@ pub fn lock(state: &AppState) -> Status {
 /// best-effort clipboard clear as lock — a copied secret must not survive
 /// the app, but a later copy by the user is never wiped.
 pub fn clear_clipboard_on_exit(state: &AppState) {
-    clipboard::clear_now(&state.clipboard, &state.clipboard_factory);
+    clipboard::clear_now(&state.clipboard, &state.clipboard_handle);
 }
 
 /// `status`: secret-free.
@@ -479,6 +483,17 @@ pub fn list(state: &AppState) -> Result<Vec<ItemSummary>, ApiError> {
 pub fn reveal(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<String>, ApiError> {
     let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    reveal_locked(session, id_hex, field)
+}
+
+/// Decrypt one field from an already-checked session. The caller holds the
+/// session lock (S3 C3: copy() keeps it across the check, the decrypt and
+/// the clipboard write).
+fn reveal_locked(
+    session: &Session,
+    id_hex: &str,
+    field: &str,
+) -> Result<Zeroizing<String>, ApiError> {
     let id_bytes = hex_decode(id_hex)?;
     let id_arr: [u8; 16] = id_bytes.try_into().map_err(|_| ApiError::NoItem)?;
     let item = session
@@ -498,13 +513,15 @@ pub fn reveal(state: &AppState, id_hex: &str, field: &str) -> Result<Zeroizing<S
 /// a later copy by the user is never wiped. Mirrors the CLI's
 /// clear_clipboard.rs.
 pub fn copy(state: &AppState, id_hex: &str, field: &str) -> Result<(), ApiError> {
-    let value = reveal(state, id_hex, field)?;
-    clipboard::copy_value(
-        &state.clipboard,
-        &value,
-        clipboard_delay(state),
-        &state.clipboard_factory,
-    )
+    let delay = clipboard_delay(state);
+    // S3 C3 (2027-01-02): the unlock check, the decrypt and the clipboard
+    // write happen under ONE session lock, so a lock racing the copy
+    // cannot slip between them and leave the secret on the clipboard
+    // after the vault locked.
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    let session = guard.as_ref().ok_or(ApiError::Locked)?;
+    let value = reveal_locked(session, id_hex, field)?;
+    clipboard::copy_value(&state.clipboard, &value, delay, &state.clipboard_handle)
 }
 
 /// The countdown length for a copy: the configured clipboard seconds,
@@ -521,12 +538,15 @@ fn clipboard_delay(state: &AppState) -> Duration {
 /// The text arrives from the webview because the screen already displays
 /// it; the Rust side zeroizes its copy and returns no plaintext.
 pub fn copy_secret_text(state: &AppState, text: &str) -> Result<(), ApiError> {
-    clipboard::copy_value(
-        &state.clipboard,
-        text,
-        clipboard_delay(state),
-        &state.clipboard_factory,
-    )
+    let delay = clipboard_delay(state);
+    // S3 C3 (2027-01-02): same rule as copy() — nothing is written while
+    // the vault is locked, and the check and the write share one session
+    // lock so a racing lock cannot slip between them.
+    let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
+    if guard.is_none() {
+        return Err(ApiError::Locked);
+    }
+    clipboard::copy_value(&state.clipboard, text, delay, &state.clipboard_handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -2512,12 +2532,12 @@ mod tests {
 
     /// S3 C1: the copy flow writes the OS clipboard from the Rust side and
     /// clears it, hash-compared, at the end of the countdown / on lock.
-    /// Runs against a fake clipboard factory injected into AppState; the
+    /// Runs against a fake clipboard handle injected into AppState; the
     /// real-OS proof lives in clipboard.rs (ignored tests, run locally).
     #[cfg(feature = "test-keystore")]
     mod clipboard_copy {
         use super::*;
-        use crate::clipboard::{Clipboard, ClipboardFactory};
+        use crate::clipboard::Clipboard;
         use std::sync::{Arc, Mutex as StdMutex};
 
         /// Same process-global STUDGE_HOME lock as the conflict_guard mod.
@@ -2546,12 +2566,16 @@ mod tests {
             }
         }
 
-        /// Shared fake clipboard state; every handle points at the same
-        /// state, like two arboard handles on one OS clipboard.
+        /// Shared fake clipboard state; the ONE shared handle points at
+        /// it (S3 C1 2027-01-02: copy, countdown, lock and quit all use
+        /// the same handle).
         struct FakeState {
             text: String,
             clears: usize,
             secret_writes: Vec<String>,
+            /// S3 C3 test hook: called inside set_secret_text, while the
+            /// copy path holds whatever locks it holds.
+            on_secret_write: Option<Box<dyn Fn() + Send>>,
         }
 
         struct FakeClipboard {
@@ -2577,26 +2601,31 @@ mod tests {
             }
 
             fn set_secret_text(&mut self, text: &str) -> Result<(), String> {
-                let mut s = self.state.lock().unwrap();
-                s.text = text.to_string();
-                s.secret_writes.push(text.to_string());
+                let hook = {
+                    let mut s = self.state.lock().unwrap();
+                    s.text = text.to_string();
+                    s.secret_writes.push(text.to_string());
+                    s.on_secret_write.take()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
                 Ok(())
             }
         }
 
-        fn fake_factory() -> (ClipboardFactory, Arc<StdMutex<FakeState>>) {
+        fn fake_handle() -> (clipboard::SharedClipboard, Arc<StdMutex<FakeState>>) {
             let state = Arc::new(StdMutex::new(FakeState {
                 text: String::new(),
                 clears: 0,
                 secret_writes: Vec::new(),
+                on_secret_write: None,
             }));
-            let shared = Arc::clone(&state);
-            let factory: ClipboardFactory = Arc::new(move || {
-                Some(Box::new(FakeClipboard {
-                    state: Arc::clone(&shared),
-                }) as Box<dyn Clipboard>)
-            });
-            (factory, state)
+            let handle: clipboard::SharedClipboard =
+                Arc::new(StdMutex::new(Some(Box::new(FakeClipboard {
+                    state: Arc::clone(&state),
+                }))));
+            (handle, state)
         }
 
         /// An unlocked state with one login item, a fake clipboard, and a
@@ -2607,8 +2636,8 @@ mod tests {
             let home = dir.path().join("home");
             std::env::set_var("STUDGE_HOME", &home);
             let mut state = AppState::new(home.clone());
-            let (factory, fake) = fake_factory();
-            state.clipboard_factory = factory;
+            let (handle, fake) = fake_handle();
+            state.clipboard_handle = handle;
             init(&state, &pw()).expect("init");
             unlock(&state, &pw()).expect("unlock");
             let config_path = home.join("config.json");
@@ -2695,6 +2724,63 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2500));
             assert_eq!(fake.lock().unwrap().text, "", "the countdown must clear it");
+        }
+
+        /// S3 C3 (2027-01-02): nothing may be written while the vault is
+        /// locked — neither an item-field copy nor a webview-held secret.
+        #[test]
+        fn copies_refuse_while_locked_and_write_nothing() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            let summary = add_item(&state, login_input("A", &demo_pw(3))).expect("add");
+            lock(&state);
+            assert!(matches!(
+                copy(&state, &summary.id, "password"),
+                Err(ApiError::Locked)
+            ));
+            assert!(matches!(
+                copy_secret_text(&state, "demo-only-password"),
+                Err(ApiError::Locked)
+            ));
+            let s = fake.lock().unwrap();
+            assert!(
+                s.secret_writes.is_empty(),
+                "nothing may be written while locked"
+            );
+            assert_eq!(s.text, "");
+        }
+
+        /// S3 C3 (2027-01-02): a lock racing the copy must not slip between
+        /// the unlock check and the clipboard write. The fake clipboard's
+        /// write hook tries to take the session lock at the worst moment
+        /// (mid-write): if the copy path holds it, try_lock fails and the
+        /// racing lock cannot happen here; if it does not hold it (the old
+        /// code), the hook locks the vault mid-copy and the secret lands on
+        /// the clipboard of a locked vault.
+        #[test]
+        fn a_lock_racing_the_copy_cannot_slip_between_check_and_write() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, state, fake) = unlocked_state();
+            let state = Arc::new(state);
+            let summary = add_item(&state, login_input("A", &demo_pw(3))).expect("add");
+            let hook_state = Arc::clone(&state);
+            fake.lock().unwrap().on_secret_write = Some(Box::new(move || {
+                if let Ok(guard) = hook_state.session.try_lock() {
+                    // The copy path does NOT hold the session lock: simulate
+                    // the user locking right now, mid-write.
+                    drop(guard);
+                    lock(&hook_state);
+                }
+                // If try_lock failed, the copy holds the session lock across
+                // check + decrypt + write — the correct S3 C3 behaviour.
+            }));
+            copy(&state, &summary.id, "password").expect("copy");
+            assert!(
+                state.session.lock().unwrap().is_some(),
+                "a racing lock must not slip between the unlock check and the write"
+            );
+            // The write itself was legitimate: the vault was unlocked.
+            assert_eq!(fake.lock().unwrap().text, demo_pw(3));
         }
 
         #[test]

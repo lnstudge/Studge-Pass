@@ -1995,3 +1995,51 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
 - **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
   (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
   `a3_http.log`). User-facing steps: docs/android-setup.md §6.
+
+## Part C (PR #153, fix/desktop-clipboard-clear) — C1/C3/C4 desktop clipboard (2027-01-02)
+
+Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART C steps C1-C4 (C2 CI wiring included here; C5 extension and C6 docs follow).
+
+- **C1 — one clipboard handle for the life of the app.** The old per-operation
+  factory built a fresh arboard handle for every call and dropped it when the
+  call returned — on X11 that loses clipboard ownership at once (the reported
+  Linux bug: nothing to paste, and the ignored real test failed at the first
+  read under Xvfb). Now `SharedClipboard = Arc<Mutex<Option<Box<dyn Clipboard>>>>`
+  holds ONE handle created at startup; copy, the countdown thread, lock and
+  quit all use it under one lock (`with_handle`). Lock order everywhere:
+  session -> clipboard handle -> slot. Wayland/macOS notes: Wayland uses the
+  same keep-the-handle-alive rule (arboard's Wayland backend also serves
+  requests from the live handle); macOS pasteboard writes are owned by the
+  pasteboard server, not the writer, so the handle lifetime matters less there
+  but the single handle is kept for uniformity and to avoid parallel opens.
+- **C3 — unlock-session check at write time, under the same lock.** `copy()`
+  now holds the session lock across the unlock check, the decrypt
+  (`reveal_locked`) and the clipboard write; `copy_secret_text()` refuses with
+  `Locked` while locked (it previously wrote with no session check at all);
+  `lock()` takes the session lock BEFORE the clipboard clear so the order
+  matches copy() (no ABBA deadlock, no slip between check and write).
+- **C4 — retry at countdown end.** A failed read/clear (another program holds
+  the clipboard) is retried up to 5 times, 300 ms apart (~1.2 s), instead of
+  giving up and leaving the secret in place. `ClearOutcome { Cleared, NotOurs,
+  Failed }` distinguishes "retry" from "never wipe a later user copy"
+  (NotOurs is never retried). Lock/quit clears stay single-attempt best
+  effort. This is product behaviour, not a test retry.
+- **C2 — real clipboard tests in CI.** `.github/workflows/ci.yml` runs the
+  previously-ignored `real_os_clipboard_*` tests: on ubuntu-latest under
+  `xvfb-run` (with xclip installed; the countdown test also reads the clip
+  from a SECOND process via xclip), on windows-latest directly (runner session
+  clipboard). macOS is not in the test matrix — not covered, stated here.
+- **Tests.** Red evidence on the pre-fix commit c3432d4 (scratch worktree,
+  tests ported to the old API): `copies_refuse_while_locked_and_write_nothing`
+  failed at `matches!(copy_secret_text(...), Err(Locked))` (the old code wrote
+  while locked) and `a_lock_racing_the_copy_cannot_slip_between_check_and_write`
+  failed at "a racing lock must not slip between the unlock check and the
+  write" (logs D:/dev/tmp/c3-red.txt, c3-red2.txt). Green on the fixed code:
+  desktop lib 32 passed / 0 failed, full `cargo test -p studge-desktop
+  --features test-keystore` all targets EXIT 0, clippy -D warnings EXIT 0,
+  fmt clean, and the four ignored real-OS-clipboard tests pass on the real
+  Windows clipboard (4/4, log D:/dev/tmp/c1-real.txt) — including
+  `real_os_clipboard_is_cleared_after_the_countdown` with the shared handle.
+  New unit tests: one-shared-handle instance counting (C1), retry-then-clear,
+  retry-never-wipes-user-copy, bounded retry window (C4), lock-racing-copy and
+  refuse-while-locked (C3).
