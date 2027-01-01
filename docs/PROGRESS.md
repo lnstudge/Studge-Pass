@@ -2053,3 +2053,32 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART L step L1.
   desktop vitest run hit 26× 5s timeouts while Playwright/chromium processes
   were running concurrently (machine-load flake, same class as the
   repo-policy scan timeout); re-run alone: 85/85.
+
+### L3 (2027-01-02) — "Edit login" for logins + round plus button
+
+- **Edit label (founder decision 6):** the detail pane's edit button now
+  shows "Edit login" VISIBLY for logins, as in the design export; other
+  kinds keep the short visible "Edit". Screen readers always get the full
+  name ("Edit <kind>") via aria-label. Changed in
+  `desktop/src/screens/ItemDetail.tsx` (labels.edit per kind); the earlier
+  L4 jsdom test was updated accordingly (its login assertion now expects
+  the visible "Edit login" — founder-directed change, aria-label
+  assertions unchanged).
+- **Plus button:** new `.sd-icon-btn--raised` variant
+  (`background: var(--color-bg-raised)`) applied to the vault list's add
+  button — the design spec
+  (`specs/desktop/VaultList__filter-your-vault--{light,dark}.json`) draws
+  the round button next to the search field as a 50x50 circle, radius 25,
+  fill #FFFFFF light / #202124 dark, which is exactly --color-bg-raised in
+  both themes. Other icon buttons are unchanged.
+- **Tests (test-first):** jsdom in `desktop/tests/l4-visual.test.tsx`
+  (login -> visible "Edit login"; card -> visible "Edit" + aria-label
+  "Edit card"; red pre-fix for the login case) and real-App Playwright
+  `desktop/visual/l3-controls.spec.ts` (plus button background =
+  rgb(255,255,255) light / rgb(32,33,36) dark and round; edit button text
+  per kind, both themes; red pre-fix: background rgba(0,0,0,0), no
+  "Edit login" — logs `D:/dev/tmp/l3-red-jsdom.txt`, `D:/dev/tmp/l3-red-pw.txt`;
+  green `D:/dev/tmp/l3-green-jsdom.txt`, `D:/dev/tmp/l3-green-pw.txt`).
+- **Checks:** desktop vitest 85/85, full preview Playwright suite 12/12
+  (preview-shots 6 + list-tiles 2 + l3-controls 4), design vitest green,
+  desktop + design lint green.

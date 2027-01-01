@@ -52,7 +52,10 @@ export function VaultList({
             autoFocus
           />
         </div>
-        <IconButton label={t("vault.add")} onClick={onAdd}>
+        {/* Part L3: the plus button carries the design's round filled
+            background (--color-bg-raised), like the round button next to
+            the search field in the design export. */}
+        <IconButton label={t("vault.add")} onClick={onAdd} className="sd-icon-btn--raised">
           <Plus size={18} />
         </IconButton>
       </div>

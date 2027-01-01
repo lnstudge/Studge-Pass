@@ -68,9 +68,10 @@ export function ItemDetail({
       onBack={onBack}
       labels={{
         back: t("detail.back"),
-        edit: t("detail.edit"),
-        // Part L4: the visible button stays short ("Edit"); screen readers
-        // get the full name ("Edit login", "Edit card", ...).
+        // Part L3 (2027-01-01b, founder decision 6): logins show the full
+        // name visibly ("Edit login"), as in the design; other kinds keep
+        // the short "Edit". Screen readers always get the full name.
+        edit: item.kind === "login" ? t("detail.editFull", { kind: item.kind }) : t("detail.edit"),
         editFull: t("detail.editFull", { kind: item.kind }),
         delete: t("detail.delete"),
         reveal: t("detail.reveal"),

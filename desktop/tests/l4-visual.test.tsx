@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-// Part L4 (PROMPT-2026-12-30c) DOM-level checks:
+// Part L4 (PROMPT-2026-12-30c) and L3 (PROMPT-2027-01-01b) DOM-level checks:
 //  - the search field carries its magnifier icon INSIDE the field
 //    (.sd-input-icon wrapper), as in the design;
-//  - the detail pane's edit button keeps the short visible text "Edit"
-//    while screen readers get the full name ("Edit login").
+//  - the detail pane's edit button shows "Edit login" visibly for logins
+//    (founder decision 6, as in the design) and keeps the short "Edit" for
+//    other kinds, with the full name ("Edit <kind>") as aria-label.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -115,8 +116,8 @@ describe("Part L4 — search field icon", () => {
   });
 });
 
-describe("Part L4 — edit button full name for screen readers", () => {
-  it("keeps the visible text short and gives the full name as aria-label", () => {
+describe("Part L3 (2027-01-01b) — edit button label per founder decision 6", () => {
+  it("shows the full name visibly for logins ('Edit login'), as in the design", () => {
     render(
       createElement(ItemDetail, {
         item: loginView,
@@ -131,13 +132,13 @@ describe("Part L4 — edit button full name for screen readers", () => {
       }),
     );
     const buttons = Array.from(container.querySelectorAll(".sd-detail-actions button"));
-    const edit = buttons.find((b) => b.textContent?.trim() === "Edit");
-    expect(edit, "edit button with visible text 'Edit'").not.toBeNull();
+    const edit = buttons.find((b) => b.textContent?.trim() === "Edit login");
+    expect(edit, "edit button with visible text 'Edit login'").not.toBeNull();
     expect(edit!.getAttribute("aria-label")).toBe("Edit login");
     act(() => root.unmount());
   });
 
-  it("uses the item kind in the full name (card -> 'Edit card')", () => {
+  it("keeps the short visible text for other kinds (card -> 'Edit', full name for screen readers)", () => {
     render(
       createElement(ItemDetail, {
         item: { ...loginView, kind: "card", title: "Payment card" },

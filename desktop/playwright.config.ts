@@ -7,7 +7,7 @@ export default defineConfig({
   // The mock-IPC preview specs run under playwright.preview.config.ts only
   // (they need the --mode preview build); keep them out of this config,
   // which serves the production build.
-  testIgnore: ["**/preview-shots.spec.ts", "**/list-tiles.spec.ts"],
+  testIgnore: ["**/preview-shots.spec.ts", "**/list-tiles.spec.ts", "**/l3-controls.spec.ts"],
   timeout: 60_000,
   workers: 1,
   reporter: [["list"]],

@@ -89,6 +89,13 @@
 .sd-icon-btn:hover { background: var(--color-bg-sunken); }
 .sd-icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+/* Part L3 (2027-01-02, PROMPT-2027-01-01b): filled round variant — the
+   design draws the round button next to the search field as a circle
+   filled with the raised surface colour (#FFFFFF light / #202124 dark,
+   specs/desktop/VaultList__filter-your-vault-*.json). Used by the
+   desktop vault list's plus button. */
+.sd-icon-btn--raised { background: var(--color-bg-raised); }
+
 /* ---------- Inputs ---------- */
 .sd-field { display: flex; flex-direction: column; gap: var(--space-1); }
 .sd-label { font-size: var(--font-size-sm); font-weight: var(--font-weight-medium); color: var(--color-fg); }
