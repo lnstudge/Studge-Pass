@@ -23,12 +23,16 @@ import java.security.MessageDigest
  * docs/privileged-browsers.md for the full exclusion list). It is bundled
  * as an asset, pinned by SHA-256, and NEVER fetched at run time.
  *
- * Certificate semantics mirror androidx.credentials
- * `CallingAppInfo.getOrigin(privilegedAllowlist)` exactly: with multiple
- * signers ALL current signer fingerprints must be listed; otherwise the
- * NEWEST signing certificate (signingCertificateHistory[0]) must be
- * listed — which is how certificate rotation keeps working when the list
- * carries both the old and the new fingerprint.
+ * Certificate semantics (A2 fix, D-0627): Android documents
+ * `signingCertificateHistory` oldest-first — index 0 is the ORIGINAL
+ * certificate and the LAST entry is the CURRENT signer. With multiple
+ * signers ALL current signer fingerprints must be listed (fail closed);
+ * otherwise only the CURRENT signer (the last history entry) must be
+ * listed. A rotated-away certificate never grants trust, and
+ * `PackageManager.hasSigningCertificate` is not used for acceptance
+ * because it also matches past certificates. The list format is the one
+ * androidx.credentials `CallingAppInfo.getOrigin(privilegedAllowlist)`
+ * consumes; the verification policy here is ours (D-0627).
  *
  * Debug builds only: the instrumented tests drive fills through the debug
  * [com.studge.pass.TestBrowserActivity] WebView, which is not a real
@@ -66,9 +70,51 @@ object BrowserVerifier {
     // ── Pure logic (JVM-tested in BrowserVerifierTest) ──
 
     /**
-     * androidx `CallingAppInfo` signature semantics, mirrored exactly:
-     * multiple signers -> every current signer fingerprint must be listed;
-     * otherwise the newest signing certificate fingerprint must be listed.
+     * Current-signer fingerprints (colon-hex SHA-256) from the raw signing
+     * info, pure and JVM-tested. The Android glue in [signingFingerprints]
+     * feeds it the platform arrays.
+     *
+     * Android documents `SigningInfo.getSigningCertificateHistory` as
+     * ordered oldest-first: index 0 is the ORIGINAL certificate and the
+     * LAST entry is the CURRENT signer
+     * (developer.android.com/reference/android/content/pm/SigningInfo).
+     * Only the current signer is verified — a rotated-away certificate
+     * never grants trust, so a package whose current key is unlisted is
+     * refused even when an old listed key appears in its history.
+     * [PackageManager.hasSigningCertificate] is deliberately NOT used for
+     * acceptance: it matches past (rotated-away) certificates too, which
+     * would re-open exactly that downgrade path. Multiple signers: every
+     * CURRENT signer (`apkContentsSigners`) must be listed — fail closed
+     * if any is missing (multi-signer packages cannot rotate, so these
+     * are the current signers). Decision D-0627, risk R-1319.
+     */
+    fun currentSignerFingerprints(
+        signingCertificateHistory: List<ByteArray>?,
+        hasMultipleSigners: Boolean,
+        apkContentsSigners: List<ByteArray>?,
+    ): Set<String> {
+        val fingerprints = linkedSetOf<String>()
+        if (hasMultipleSigners) {
+            if (apkContentsSigners != null) {
+                for (sig in apkContentsSigners) {
+                    fingerprints.add(sha256ColonHex(sig))
+                }
+            }
+        } else {
+            val history = signingCertificateHistory
+            if (history != null && history.isNotEmpty()) {
+                fingerprints.add(sha256ColonHex(history[history.size - 1]))
+            }
+        }
+        return fingerprints
+    }
+
+    /**
+     * Matching policy over already-computed current-signer fingerprints
+     * (see [currentSignerFingerprints] for which certificates those are):
+     * multiple signers -> every current signer fingerprint must be listed
+     * (fail closed); otherwise any listed current-signer fingerprint
+     * verifies. Decision D-0627.
      */
     fun signaturesMatch(
         entry: BrowserEntry,
@@ -262,10 +308,11 @@ object BrowserVerifier {
 
     /**
      * Current signing-certificate fingerprints (colon-hex SHA-256) and the
-     * multiple-signers flag, mirroring androidx `CallingAppInfo`:
-     * multiple signers -> all current signers; otherwise the newest
-     * certificate in the history. Null when the package is not visible or
-     * any error occurs.
+     * multiple-signers flag. Multiple signers -> all current signers
+     * (`apkContentsSigners`); otherwise the CURRENT certificate, i.e. the
+     * LAST entry of `signingCertificateHistory` (index 0 is the
+     * original/oldest per Android's documentation — see D-0627). Null when
+     * the package is not visible or any error occurs (fail closed).
      */
     private fun signingFingerprints(context: Context, packageName: String): Pair<Set<String>, Boolean>? {
         val info = try {
@@ -277,26 +324,22 @@ object BrowserVerifier {
             return null
         }
         val signingInfo = info.signingInfo ?: return null
-        val fingerprints = linkedSetOf<String>()
-        val multiple = signingInfo.hasMultipleSigners()
-        try {
-            if (multiple) {
-                val signers = signingInfo.apkContentsSigners
-                if (signers != null) {
-                    for (sig in signers) {
-                        fingerprints.add(sha256ColonHex(sig.toByteArray()))
-                    }
-                }
+        return try {
+            val multiple = signingInfo.hasMultipleSigners()
+            val history = if (multiple) {
+                null
             } else {
-                val history = signingInfo.signingCertificateHistory
-                if (history != null && history.isNotEmpty()) {
-                    fingerprints.add(sha256ColonHex(history[0].toByteArray()))
-                }
+                signingInfo.signingCertificateHistory?.map { it.toByteArray() }
             }
+            val apkSigners = if (multiple) {
+                signingInfo.apkContentsSigners?.map { it.toByteArray() }
+            } else {
+                null
+            }
+            currentSignerFingerprints(history, multiple, apkSigners) to multiple
         } catch (_: Exception) {
-            return null
+            null
         }
-        return fingerprints to multiple
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
