@@ -1862,3 +1862,61 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   A2 signing-certificate history semantics (eeb3433, D-0627/R-1319), A3
   real-browser emulator test, A4 two-page login fill plan (issue #154),
   A5 these entries.
+
+## A3 — real-browser autofill test on the studge-p3 emulator (2027-01-01, branch fix/autofill-followups-a1-a5)
+
+- **Setup:** studge-p3 AVD (API 34 google_apis x86_64, `-memory 3584`), debug
+  build of this branch with the cargo-ndk `libstudge_core_ffi.so` (a fresh
+  worktree otherwise crashes on first core use — `UnsatisfiedLinkError`).
+  Real browsers installed without any account sign-in: Chrome 113.0.5672.136
+  (preinstalled, Google-signed; cert SHA-256 matches the allowlist pin) and
+  Firefox 162.0.2 from the official Mozilla archive (Mozilla Release
+  Engineering key `a78b62a5…19b04`, matches the allowlist). Autofill service
+  enabled system-wide (exact steps in docs/android-setup.md §6). Vault
+  onboarded with a throwaway account; all credentials FAKE
+  (`*.example.invalid`, `pw-pw-pw-pw-*`). Test pages served from the host via
+  `adb reverse tcp:8000 tcp:8000`.
+- **FILL — PASS (Firefox):** logcat
+  `fill request: hasOrigin=true userField=true passField=true unlocked=true matches=1 callerVerified=true decision=Fill`
+  (~130 ms response), system picker showed the matching dataset, tap filled
+  both fields (screenshots `step-a3-03/04`). A locked-vault attempt correctly
+  returned `decision=AuthRequired` with `callerVerified=true`.
+- **SAVE — PASS with one finding:** on an origin WITH a matching item, form
+  submit produced the system dialog "Save password to Studge Pass autofill?",
+  then `SaveConfirmActivity` (origin + editable username + masked password),
+  an unlock-to-save round trip when the vault auto-locked mid-flow, and the
+  new item appeared in the vault (screenshots `step-a3-05..07`; system logcat
+  `SaveUi: Showing save dialog` + `SaveConfirmActivity` launch via the
+  one-shot PendingIntent). **Finding (issue #156):** on an origin with NO
+  matching item the fill response is null (`NoMatches` → `onSuccess(null)`,
+  `AutofillResponseFactory` returns null when `added == 0`), so no SaveInfo
+  reaches the framework, `onSaveRequest` is never called
+  (`showSaveLocked: no saveInfo from service`) and the browser's own manager
+  prompts instead — first-time saves from a browser do not reach Studge Pass
+  today. Not fixed here (test-only task); direction proposed in #156.
+- **TWO-ORIGIN — PASS:** parent page on `http://localhost:8000/` (origin A)
+  embedding an iframe from `http://127.0.0.1:8000/` (origin B), vault holding
+  two localhost items and one 127.0.0.1 item. Parent field picker offered
+  exactly the two localhost datasets; iframe field picker offered exactly the
+  one 127.0.0.1 dataset; fills landed per field with no cross-contamination
+  (parent `demo.user@example.invalid` + 16-char password, iframe
+  `demo.iframe@example.invalid` + 18-char password, verified via a11y dump).
+  Logcat: parent tap `matches=2 callerVerified=true decision=Fill`, iframe tap
+  `matches=1 callerVerified=true decision=Fill` — Firefox stamps iframe fields
+  with their own web domain and the core matcher filters per origin
+  (screenshots `step-a3-08..10`).
+- **Chrome — NOT COMPLETED (honest):** Chrome 113 never sends fill requests to
+  the Android autofill framework (AutofillManager state stays UNKNOWN, zero
+  `onFillRequest` from Chrome across insecure-origin, secure-origin, empty-field
+  and password-field-tap attempts, force-stop/restart, and its save-password
+  toggle off). Chrome's framework integration ("Autofill services" setting)
+  arrived in 135+; 113 is the newest build installable without Play Store
+  sign-in (Google offers no official direct APK). Evidence: screenshots
+  `D:/dev/tmp/a3shots/a3-07..23`, logcat pulls `D:/dev/tmp/a3_logcat*.txt`.
+- **Browser-own-manager contamination found and cleaned:** Firefox's built-in
+  manager had silently saved the flow-1 localhost credentials and pre-filled
+  later pages; deleted the saved login and turned "Autofill in Firefox" off
+  (Settings > Passwords) before the two-origin run.
+- **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
+  (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
+  `a3_http.log`). User-facing steps: docs/android-setup.md §6.
