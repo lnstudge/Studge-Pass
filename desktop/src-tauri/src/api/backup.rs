@@ -714,8 +714,16 @@ pub fn restore_backup_without_vault(
     file_name: &str,
     password: &str,
     secret_key_hex: &str,
+    replace_anyway: bool,
 ) -> Result<RestoreWithoutVaultInfo, ApiError> {
-    restore_without_vault_inner(state, file_name, password, secret_key_hex, None)
+    restore_without_vault_inner(
+        state,
+        file_name,
+        password,
+        secret_key_hex,
+        None,
+        replace_anyway,
+    )
 }
 
 fn restore_without_vault_inner(
@@ -724,6 +732,7 @@ fn restore_without_vault_inner(
     password: &str,
     secret_key_hex: &str,
     fail_at_step: Option<usize>,
+    replace_anyway: bool,
 ) -> Result<RestoreWithoutVaultInfo, ApiError> {
     let cfg = read_config(&state.home)?;
     let account_id_hex = cfg
@@ -744,29 +753,52 @@ fn restore_without_vault_inner(
     let backup = backup_path(&state.home, file_name)?;
     fail_point(fail_at_step, 1)?;
 
-    // Classify the present vault file BEFORE anything else. This path exists
-    // for files that are missing or cannot be opened; an openable present
-    // vault belongs to the normal (unlocked) restore, which keeps stronger
-    // guarantees (verified kept copy, pin merge, writer lockout).
+    // Classify the present vault file BEFORE anything else. B1 (2027-01-01b):
+    // refuse only when the present vault can REALLY be used — not merely
+    // opened. Six reproduced cases (zero bytes, fresh empty schema, bundle
+    // row deleted, bundle row damaged, all op bodies damaged, vault key row
+    // deleted) all open fine yet are useless; refusing them trapped the user
+    // with a good backup and no way to use it.
     let db_path = state.home.join("studge.db");
+    let journal_path = state.home.join("studge.db-journal");
     let mut present_existed = false;
     if db_path.is_file() {
         present_existed = true;
         // Test-open a COPY — never the live file: opening it read-write
         // could migrate it, and B3 keeps second handles away from it.
+        // B2: the journal travels with the file under the matching name
+        // BEFORE the file is judged — after a power loss the journal is what
+        // repairs the file, and judging a copy without it can condemn a
+        // repairable vault.
         let probe_path = state.home.join(unique_name(".studge-probe-", ".tmp")?);
+        let probe_journal = state.home.join(format!(
+            "{}-journal",
+            probe_path
+                .file_name()
+                .expect("probe name")
+                .to_string_lossy()
+        ));
         let classification = match std::fs::copy(&db_path, &probe_path) {
-            Ok(_) => match SqliteStore::open(&probe_path) {
-                Ok(_) => Err(ApiError::PresentVaultOpenable),
-                Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
-                    Err(ApiError::VaultFileNewerSchema)
+            Ok(_) => {
+                if journal_path.is_file() {
+                    // A journal that cannot be copied means the judgment
+                    // below would run without the repair evidence — refuse
+                    // rather than condemn a repairable vault.
+                    std::fs::copy(&journal_path, &probe_journal).map_err(|_| ApiError::Internal)?;
                 }
-                // Unopenable (garbage or truncated): this path's case.
-                Err(_) => Ok(()),
-            },
+                classify_present_vault(
+                    &probe_path,
+                    aid,
+                    vid,
+                    password,
+                    secret_key_hex,
+                    replace_anyway,
+                )
+            }
             Err(_) => Err(ApiError::Internal),
         };
         let _ = std::fs::remove_file(&probe_path);
+        let _ = std::fs::remove_file(&probe_journal);
         classification?;
     }
     fail_point(fail_at_step, 2)?;
@@ -833,18 +865,38 @@ fn restore_without_vault_inner(
             guard.take().is_some()
         };
         // Keep a byte copy of any existing file FIRST, named in the result.
+        // B2: the journal travels with the kept copy under the matching name
+        // — after a power loss it is the only repair evidence.
         let mut kept: Option<String> = None;
         if present_existed {
             let keep_name = unique_name("studge.db.pre-restore-", "")?;
             byte_copy_kept(&db_path, &state.home.join(&keep_name))?;
+            if journal_path.is_file() {
+                byte_copy_kept(
+                    &journal_path,
+                    &state.home.join(format!("{keep_name}-journal")),
+                )?;
+            }
             kept = Some(keep_name);
         }
         fail_point(fail_at_step, 8)?;
-        // Stale journal files belong to the old file; leaving them would
-        // corrupt the next open of the replaced database.
+        // B2: never delete a journal that was not kept. If no present db file
+        // existed but a journal did (power loss during the first write), keep
+        // the journal on its own before removing it.
+        if journal_path.is_file() && kept.is_none() {
+            let keep_name = unique_name("studge.db.pre-restore-", "")?;
+            byte_copy_kept(
+                &journal_path,
+                &state.home.join(format!("{keep_name}-journal")),
+            )?;
+            kept = Some(keep_name);
+        }
+        // Stale sidecar files belong to the old file; leaving them would
+        // corrupt the next open of the replaced database. (-wal/-shm cannot
+        // exist here: the store never leaves rollback-journal mode.)
         let _ = std::fs::remove_file(state.home.join("studge.db-wal"));
         let _ = std::fs::remove_file(state.home.join("studge.db-shm"));
-        let _ = std::fs::remove_file(state.home.join("studge.db-journal"));
+        let _ = std::fs::remove_file(&journal_path);
         // Atomic install: rename the verified working copy over studge.db.
         std::fs::rename(&work_path, &db_path).map_err(|_| ApiError::Internal)?;
         fail_point(fail_at_step, 9)?;
@@ -883,6 +935,68 @@ fn restore_without_vault_inner(
         server_head,
         session_dropped,
     })
+}
+
+/// B1 (2027-01-01b): judge whether the present vault (opened on a probe
+/// COPY) can REALLY be used. Returns `Err` to refuse the restore, `Ok(())`
+/// to proceed. Refuse only when ALL of this holds: the account bundle is
+/// there, belongs to the account the config names, the given password and
+/// Secret Key open it, and the keys and the history load. A readable bundle
+/// the credentials do not open can be a healthy vault with a newer
+/// password — refused with its own error unless the caller explicitly
+/// passed `replace_anyway`. A newer schema stays refused. A busy file is
+/// refused: never replace a vault another process is using.
+fn classify_present_vault(
+    probe_path: &Path,
+    aid: [u8; 16],
+    vid: [u8; 16],
+    password: &str,
+    secret_key_hex: &str,
+    replace_anyway: bool,
+) -> Result<(), ApiError> {
+    let probe = match SqliteStore::open(probe_path) {
+        Ok(store) => store,
+        Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
+            return Err(ApiError::VaultFileNewerSchema)
+        }
+        Err(studge_core::CoreError::StorageBusy) => return Err(ApiError::VaultBusy),
+        // Unopenable (garbage, truncated, torn without its journal): this
+        // path's case — proceed.
+        Err(_) => return Ok(()),
+    };
+    let bundle = match probe.get_bundle(&aid) {
+        Ok(Some(bundle)) => bundle,
+        // No bundle for the config's account: empty, replaced or damaged —
+        // not usable, proceed.
+        Ok(None) => return Ok(()),
+        Err(studge_core::CoreError::StorageBusy) => return Err(ApiError::VaultBusy),
+        // An unparseable bundle is damaged, not "readable" — proceed.
+        Err(_) => return Ok(()),
+    };
+    if bundle.account_id() != &aid {
+        // Another account's file, not the one the config names — proceed.
+        return Ok(());
+    }
+    let secret_key = SecretKey::decode(secret_key_hex).map_err(|_| ApiError::WrongCredentials)?;
+    let account = match studge_core::account::unlock(password, &secret_key, &bundle) {
+        Ok(account) => account,
+        Err(_) => {
+            // Readable bundle the credentials do not open: possibly a healthy
+            // vault with a newer password — never replace it silently.
+            return if replace_anyway {
+                Ok(())
+            } else {
+                Err(ApiError::PresentVaultPasswordDiffers)
+            };
+        }
+    };
+    let account_key = AccountKey::from_bytes(account.account_key_bytes());
+    // The keys and the history must load, too — otherwise the vault opens
+    // but is useless (damaged op bodies, deleted vault keys).
+    match verify_store_with_keys(&probe, aid, vid, &account_key) {
+        Ok(_) => Err(ApiError::PresentVaultOpenable),
+        Err(_) => Ok(()),
+    }
 }
 
 fn restore_inner(
@@ -1806,8 +1920,8 @@ mod tests {
         let info = create_verified_backup(&state).expect("backup");
         std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
 
-        let restored =
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("restore");
         assert_eq!(restored.restored_from, info.file_name);
         assert_eq!(restored.kept_present_vault_as, None, "no file existed");
         assert!(!restored.newest_proven, "newest-ness is unprovable");
@@ -1831,8 +1945,8 @@ mod tests {
         let garbage = b"this is not a sqlite database at all";
         std::fs::write(state.home.join("studge.db"), garbage).expect("garbage");
 
-        let restored =
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("restore");
         let kept = restored
             .kept_present_vault_as
             .clone()
@@ -1876,8 +1990,8 @@ mod tests {
             "a damaged vault file must give a clear error, not Internal"
         );
 
-        let restored =
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("restore");
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("restore");
         assert!(restored.kept_present_vault_as.is_some());
         unlock(&state, &pw()).expect("unlock after restore");
         assert_eq!(sorted_titles(&state), vec!["Alpha"]);
@@ -1897,7 +2011,7 @@ mod tests {
         let wrong_pw = format!("{}-wrong", pw());
 
         assert_eq!(
-            restore_backup_without_vault(&state, &info.file_name, &wrong_pw, &sk),
+            restore_backup_without_vault(&state, &info.file_name, &wrong_pw, &sk, false),
             Err(ApiError::WrongCredentials)
         );
         assert_eq!(
@@ -1929,7 +2043,7 @@ mod tests {
         let wrong_sk = SecretKey::generate().expect("sk").encode();
 
         assert_eq!(
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &wrong_sk),
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &wrong_sk, false),
             Err(ApiError::WrongCredentials)
         );
         assert!(
@@ -1958,7 +2072,7 @@ mod tests {
         std::env::set_var("STUDGE_HOME", &state_a.home);
 
         assert_eq!(
-            restore_backup_without_vault(&state_a, &info_b.file_name, &pw(), &sk_a),
+            restore_backup_without_vault(&state_a, &info_b.file_name, &pw(), &sk_a, false),
             Err(ApiError::BackupAccountMismatch)
         );
         assert!(
@@ -1983,7 +2097,7 @@ mod tests {
         std::fs::write(&path, &bytes).expect("write back");
 
         assert_eq!(
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk),
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
             Err(ApiError::BackupVerificationFailed)
         );
         assert!(!state.home.join("studge.db").is_file(), "nothing installed");
@@ -1999,7 +2113,7 @@ mod tests {
         let before = std::fs::read(state.home.join("studge.db")).expect("read");
 
         assert_eq!(
-            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk),
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
             Err(ApiError::PresentVaultOpenable)
         );
         assert_eq!(
@@ -2022,7 +2136,7 @@ mod tests {
             std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
 
             let result =
-                restore_without_vault_inner(&state, &info.file_name, &pw(), &sk, Some(step));
+                restore_without_vault_inner(&state, &info.file_name, &pw(), &sk, Some(step), false);
             assert!(result.is_err(), "step {step} must fail when injected");
             let db_path = state.home.join("studge.db");
             if step <= 8 {
@@ -2046,7 +2160,8 @@ mod tests {
         let info = create_verified_backup(&state).expect("backup");
         lock(&state);
         std::fs::remove_file(state.home.join("studge.db")).expect("remove vault");
-        restore_backup_without_vault(&state, &info.file_name, &pw(), &sk).expect("clean restore");
+        restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("clean restore");
         unlock(&state, &pw()).expect("unlock");
         assert_eq!(sorted_titles(&state), vec!["Alpha"]);
     }
@@ -3080,5 +3195,490 @@ mod tests {
             })
             .collect();
         assert_eq!(kept.len(), 1, "the present vault was kept as a second file");
+    }
+
+    // ── B1/B2 (2027-01-01b): open-but-useless present vaults, the hot
+    // ── journal, and the explicit replace-anyway value ──────────────────
+
+    /// B1: run raw SQL against the live vault file (test-only damage
+    /// injection for the six open-but-useless cases).
+    fn damage_vault_sql(state: &AppState, sql: &str) {
+        let conn = rusqlite::Connection::open(state.home.join("studge.db")).expect("raw open");
+        conn.execute_batch(sql).expect("damage sql");
+        conn.close().expect("close");
+    }
+
+    /// B1: replace the live vault file with a fresh, empty-schema database
+    /// (valid SQLite file, our schema, no rows at all).
+    fn replace_with_fresh_empty_schema(state: &AppState) {
+        let fresh = state.home.join("fresh-empty.db");
+        {
+            let _store = SqliteStore::open(&fresh).expect("fresh schema");
+        }
+        std::fs::copy(&fresh, state.home.join("studge.db")).expect("copy fresh");
+        let _ = std::fs::remove_file(&fresh);
+    }
+
+    /// B1: flip one byte inside the stored account bundle's `ak` envelope
+    /// CIPHERTEXT. The bundle stays parseable with the same account id, but
+    /// no password opens it any more (AEAD tag failure) — byte-identical
+    /// from the outside to a healthy vault with a NEWER password, which is
+    /// exactly why the restore must never replace it silently.
+    fn corrupt_present_ak_envelope(state: &AppState, sk: &str) {
+        let db = state.home.join("studge.db");
+        let (aid, env, ct) = {
+            let store = SqliteStore::open_read_only(&db).expect("open ro");
+            let aid = store.list_account_ids().expect("ids")[0];
+            let bundle = store.get_bundle(&aid).expect("bundle").expect("present");
+            let env = bundle.ak_envelope().to_cbor().expect("env cbor");
+            let ct = bundle.ak_envelope().ciphertext().to_vec();
+            (aid, env, ct)
+        };
+        let conn = rusqlite::Connection::open(&db).expect("raw open");
+        let body: Vec<u8> = conn
+            .query_row(
+                "SELECT body FROM bundles WHERE account_id = ?1",
+                rusqlite::params![aid.as_slice()],
+                |r| r.get(0),
+            )
+            .expect("body");
+        let env_pos = body
+            .windows(env.len())
+            .position(|w| w == env.as_slice())
+            .expect("ak envelope located in the stored CBOR");
+        let ct_pos = body[env_pos..env_pos + env.len()]
+            .windows(ct.len())
+            .position(|w| w == ct.as_slice())
+            .expect("ak ciphertext located inside the envelope")
+            + env_pos;
+        let mut corrupted = body.clone();
+        corrupted[ct_pos] ^= 0x01;
+        conn.execute(
+            "UPDATE bundles SET body = ?1 WHERE account_id = ?2",
+            rusqlite::params![corrupted, aid.as_slice()],
+        )
+        .expect("write corrupted");
+        conn.close().expect("close");
+        // Preconditions: the bundle still parses with the same account id,
+        // but the given credentials no longer open it.
+        let store = SqliteStore::open_read_only(&db).expect("open ro after");
+        let bundle = store
+            .get_bundle(&aid)
+            .expect("bundle still parses")
+            .expect("still present");
+        assert_eq!(bundle.account_id(), &aid, "same account id");
+        let secret_key = SecretKey::decode(sk).expect("sk");
+        assert!(
+            studge_core::account::unlock(&pw(), &secret_key, &bundle).is_err(),
+            "the corrupted envelope opens with nothing"
+        );
+    }
+
+    /// B1: unlock must fail with a CLEAR error — never Internal, never
+    /// NoAccount while the config names an account.
+    fn assert_clear_unlock_error(state: &AppState) -> ApiError {
+        let err = unlock(state, &pw()).expect_err("unlock must fail on the damaged vault");
+        assert!(err != ApiError::Internal, "unlock gave Internal: {err}");
+        assert!(
+            err != ApiError::NoAccount,
+            "unlock gave NoAccount while the config names an account"
+        );
+        err
+    }
+
+    /// B1: the restore must proceed, keep a named byte copy of the present
+    /// file, and leave the items restored and readable.
+    fn assert_restored_and_readable(state: &AppState, sk: &str, backup: &str, expected: Vec<&str>) {
+        let restored = restore_backup_without_vault(state, backup, &pw(), sk, false)
+            .expect("restore proceeds");
+        let kept = restored
+            .kept_present_vault_as
+            .expect("a byte copy of the present file is kept and named");
+        assert!(state.home.join(&kept).is_file(), "the kept copy exists");
+        assert!(!restored.newest_proven, "newest-ness stays unproven");
+        unlock(state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(state), expected);
+    }
+
+    /// B1 case 1: a ZERO-BYTE vault file opens (SQLite treats it as an empty
+    /// db) but is useless — the restore must proceed anyway.
+    #[test]
+    fn restore_without_vault_recovers_a_zero_byte_vault_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        std::fs::write(state.home.join("studge.db"), b"").expect("zero byte file");
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1 case 2: a FRESH EMPTY SCHEMA (valid file, no rows) — same.
+    #[test]
+    fn restore_without_vault_recovers_a_fresh_empty_schema_vault_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        replace_with_fresh_empty_schema(&state);
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1 case 3: the account bundle ROW DELETED — same.
+    #[test]
+    fn restore_without_vault_recovers_a_vault_file_with_the_bundle_row_deleted() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        damage_vault_sql(&state, "DELETE FROM bundles");
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1 case 4: the account bundle row DAMAGED (unparseable CBOR) — same.
+    #[test]
+    fn restore_without_vault_recovers_a_vault_file_with_a_damaged_bundle_row() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        damage_vault_sql(&state, "UPDATE bundles SET body = x'00FF00FF00FF00FF00FF'");
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1 case 5: ALL OP BODIES damaged — the bundle still opens with the
+    /// right password, but the history does not load, so the vault is not
+    /// really usable and the restore must proceed.
+    #[test]
+    fn restore_without_vault_recovers_a_vault_file_with_all_op_bodies_damaged() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        damage_vault_sql(&state, "UPDATE ops SET body = x'00'");
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1 case 6: the VAULT KEY row deleted — the bundle opens, the keys do
+    /// not load, the restore must proceed.
+    #[test]
+    fn restore_without_vault_recovers_a_vault_file_with_the_vault_key_row_deleted() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        damage_vault_sql(&state, "DELETE FROM vault_keys");
+        assert_clear_unlock_error(&state);
+        assert_restored_and_readable(&state, &sk, &info.file_name, vec!["Alpha", "Beta"]);
+    }
+
+    /// B1: a HEALTHY vault whose bundle is readable but the given password
+    /// does not open (it may have a newer password) is refused with its own
+    /// clear error — never replaced silently. The explicit replace-anyway
+    /// value does not bypass backup verification.
+    #[test]
+    fn restore_without_vault_refuses_a_readable_vault_the_password_does_not_open() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let before = std::fs::read(state.home.join("studge.db")).expect("read");
+        let wrong_pw = format!("{}-wrong", pw());
+
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &wrong_pw, &sk, false),
+            Err(ApiError::PresentVaultPasswordDiffers)
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("studge.db")).expect("read"),
+            before,
+            "the present vault is untouched"
+        );
+        // With the explicit value the classification proceeds, but phase 1
+        // still verifies the BACKUP with the given credentials — no bypass.
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &wrong_pw, &sk, true),
+            Err(ApiError::WrongCredentials)
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("studge.db")).expect("read"),
+            before,
+            "still untouched"
+        );
+    }
+
+    /// B1: with the explicit replace-anyway value, a present vault whose
+    /// readable bundle the password does not open IS replaced — the backup
+    /// verifies with the given credentials and the items come back.
+    #[test]
+    fn restore_without_vault_replaces_a_newer_password_vault_only_with_the_explicit_value() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        // Simulate a healthy vault with a newer password: the bundle stays
+        // readable with the same account id, but no given password opens it.
+        corrupt_present_ak_envelope(&state, &sk);
+        let before = std::fs::read(state.home.join("studge.db")).expect("read");
+
+        // Without the explicit value: refused with the own clear error.
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
+            Err(ApiError::PresentVaultPasswordDiffers)
+        );
+        assert_eq!(
+            std::fs::read(state.home.join("studge.db")).expect("read"),
+            before
+        );
+
+        // With the explicit value: the restore proceeds and the items return.
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, true)
+            .expect("restore proceeds with the explicit value");
+        let kept = restored
+            .kept_present_vault_as
+            .expect("byte copy kept and named");
+        assert!(state.home.join(&kept).is_file());
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+    }
+
+    /// B2: build a rollback journal in SQLite's documented format that
+    /// restores `page_no` of the vault to its committed content. SQLite's
+    /// own hot-journal playback verifies the record checksum and applies
+    /// the page — the test below proves the repair happens through SQLite
+    /// itself, never through test code. Format (sqlite3.c pager.c): header
+    /// sector = magic(8) | nRec(4 BE) | nonce(4 BE) | dbSizePages(4 BE) |
+    /// sectorSize(4 BE) | pageSize(4 BE) | zero padding to sectorSize;
+    /// record = pgno(4 BE) | page data | cksum(4 BE) with
+    /// cksum = nonce + sum of every 200th page byte (from pageSize-200
+    /// downwards, step -200). A 16-byte zero trailer keeps the
+    /// super-journal probe at the end of the file inert (len == 0).
+    fn forged_restore_journal(
+        committed_db: &[u8],
+        page_size: usize,
+        sector_size: usize,
+        page_no: u32,
+        nonce: u32,
+    ) -> Vec<u8> {
+        let npages = (committed_db.len() / page_size) as u32;
+        let page = &committed_db[(page_no as usize - 1) * page_size..page_no as usize * page_size];
+        let mut cksum = nonce;
+        let mut i = page_size as isize - 200;
+        while i > 0 {
+            cksum = cksum.wrapping_add(page[i as usize] as u32);
+            i -= 200;
+        }
+        let mut j = Vec::new();
+        j.extend_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+        j.extend_from_slice(&1u32.to_be_bytes()); // nRec
+        j.extend_from_slice(&nonce.to_be_bytes()); // cksumInit
+        j.extend_from_slice(&npages.to_be_bytes()); // db size in pages
+        j.extend_from_slice(&(sector_size as u32).to_be_bytes());
+        j.extend_from_slice(&(page_size as u32).to_be_bytes());
+        j.resize(sector_size, 0); // rest of the header sector
+        j.extend_from_slice(&page_no.to_be_bytes());
+        j.extend_from_slice(page);
+        j.extend_from_slice(&cksum.to_be_bytes());
+        j.extend_from_slice(&[0u8; 16]); // inert super-journal trailer
+        j
+    }
+
+    /// B2: a vault that SQLite can REPAIR (hot journal) must be seen as
+    /// usable — the restore refuses — and must lose nothing. Pre-fix the
+    /// probe copied only the db file, judged the torn copy unusable,
+    /// proceeded and deleted the only repair evidence.
+    #[test]
+    fn restore_without_vault_sees_a_repairable_hot_journal_vault_as_usable() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta"]);
+        let info = create_verified_backup(&state).expect("backup");
+        let home = state.home.clone();
+        let db = home.join("studge.db");
+        let journal = home.join("studge.db-journal");
+        let committed = std::fs::read(&db).expect("read committed vault");
+
+        // Page geometry, and the sector size this SQLite build records in a
+        // real journal header (read from a real mid-transaction journal).
+        let (page_size, sector_size, meta_root) = {
+            let conn = rusqlite::Connection::open(&db).expect("raw open");
+            let ps: i64 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .expect("page size");
+            let root: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'meta'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("meta root");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('sp-probe', x'00')",
+                [],
+            )
+            .expect("probe write");
+            let jb = std::fs::read(&journal).expect("real journal");
+            let sector = u32::from_be_bytes([jb[20], jb[21], jb[22], jb[23]]) as usize;
+            let jpage = u32::from_be_bytes([jb[24], jb[25], jb[26], jb[27]]) as usize;
+            assert_eq!(jpage, ps as usize, "journal page size matches the db");
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            conn.close().expect("close");
+            (ps as usize, sector, root as u32)
+        };
+
+        // The scene: the committed vault with its meta root page destroyed,
+        // plus a hot journal that restores exactly that page.
+        let mut scene = committed.clone();
+        let off = (meta_root as usize - 1) * page_size;
+        for b in &mut scene[off..off + page_size] {
+            *b = 0xEE;
+        }
+        std::fs::write(&db, &scene).expect("write scene db");
+        let j = forged_restore_journal(&committed, page_size, sector_size, meta_root, 0x5EED_1234);
+        std::fs::write(&journal, &j).expect("write hot journal");
+
+        // Precondition 1: the db ALONE is not openable — the torn copy the
+        // old probe judged. Open a copy with NO journal next to it.
+        let alone = home.join("sp-alone.db");
+        std::fs::copy(&db, &alone).expect("copy alone");
+        assert!(
+            SqliteStore::open(&alone).is_err(),
+            "the torn db alone must not open (precondition of the red test)"
+        );
+        let _ = std::fs::remove_file(&alone);
+
+        // Precondition 2: SQLite's own hot-journal playback repairs the PAIR
+        // and the vault reads back with every committed item — the repair
+        // loses nothing.
+        let pair = home.join("sp-pair.db");
+        std::fs::copy(&db, &pair).expect("copy pair");
+        std::fs::copy(&journal, home.join("sp-pair.db-journal")).expect("copy pair journal");
+        {
+            let _repaired = SqliteStore::open(&pair).expect("SQLite repairs the pair");
+        }
+        assert_eq!(
+            titles_in_file(&state, &pair),
+            vec!["Alpha", "Beta"],
+            "SQLite's repair loses nothing"
+        );
+        let _ = std::fs::remove_file(&pair);
+        let _ = std::fs::remove_file(home.join("sp-pair.db-journal"));
+
+        // The restore must REFUSE: the present vault is repairable and
+        // usable. Pre-fix the probe copied only the db file, judged the torn
+        // copy unusable, proceeded and deleted the journal.
+        lock(&state);
+        let db_before = std::fs::read(&db).expect("read live db");
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
+            Err(ApiError::PresentVaultOpenable)
+        );
+        assert_eq!(
+            std::fs::read(&db).expect("read live db"),
+            db_before,
+            "db untouched"
+        );
+        assert!(journal.is_file(), "the journal is not deleted");
+
+        // Unlock repairs the live pair through SQLite's own playback and
+        // loses nothing.
+        unlock(&state, &pw()).expect("unlock repairs the hot journal");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// B2: when the restore proceeds, the journal is kept NEXT TO the kept
+    /// copy (byte-identical) and the live journal is removed only after it
+    /// was kept. Pre-fix the install deleted the journal unconditionally.
+    #[test]
+    fn restore_without_vault_keeps_the_journal_next_to_the_kept_copy() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let db = state.home.join("studge.db");
+        let journal = state.home.join("studge.db-journal");
+        // Capture a REAL journal deterministically: mid-transaction it exists
+        // on disk; roll back, then put the captured bytes back.
+        let journal_bytes = {
+            let conn = rusqlite::Connection::open(&db).expect("raw open");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+            conn.execute("INSERT INTO meta (key, value) VALUES ('sp-j', x'00')", [])
+                .expect("write");
+            assert!(journal.is_file(), "a real journal exists mid-transaction");
+            let bytes = std::fs::read(&journal).expect("read journal");
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            conn.close().expect("close");
+            bytes
+        };
+        std::fs::write(&journal, &journal_bytes).expect("replace journal");
+        // Make the present vault unusable even with the journal: truncate it.
+        let bytes = std::fs::read(&db).expect("read db");
+        std::fs::write(&db, &bytes[..bytes.len() / 2]).expect("truncate");
+
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("restore proceeds on the unusable vault");
+        let kept = restored.kept_present_vault_as.expect("kept copy named");
+        let kept_journal = state.home.join(format!("{kept}-journal"));
+        assert!(
+            kept_journal.is_file(),
+            "the journal is kept next to the kept copy"
+        );
+        assert_eq!(
+            std::fs::read(&kept_journal).expect("read kept journal"),
+            journal_bytes,
+            "the kept journal is byte-identical"
+        );
+        assert!(
+            !journal.is_file(),
+            "the live journal was removed only after being kept"
+        );
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    /// B2: with NO present db file but a journal present (power loss during
+    /// the first write), the journal is still kept before it is removed —
+    /// never deleted unkept.
+    #[test]
+    fn restore_without_vault_never_deletes_a_journal_it_did_not_keep() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        let db = state.home.join("studge.db");
+        let journal = state.home.join("studge.db-journal");
+        let journal_bytes = {
+            let conn = rusqlite::Connection::open(&db).expect("raw open");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+            conn.execute("INSERT INTO meta (key, value) VALUES ('sp-j', x'00')", [])
+                .expect("write");
+            let bytes = std::fs::read(&journal).expect("read journal");
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            conn.close().expect("close");
+            bytes
+        };
+        std::fs::remove_file(&db).expect("remove db");
+        std::fs::write(&journal, &journal_bytes).expect("orphan journal");
+
+        let restored = restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false)
+            .expect("restore proceeds with no db file");
+        let kept = restored
+            .kept_present_vault_as
+            .expect("the orphan journal is kept and named");
+        assert!(
+            state.home.join(format!("{kept}-journal")).is_file(),
+            "the orphan journal was kept before removal"
+        );
+        assert!(
+            !journal.is_file(),
+            "the live journal was removed after being kept"
+        );
+        unlock(&state, &pw()).expect("unlock after restore");
+        assert_eq!(sorted_titles(&state), vec!["Alpha"]);
     }
 }

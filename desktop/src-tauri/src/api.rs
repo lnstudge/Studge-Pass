@@ -135,6 +135,20 @@ pub enum ApiError {
     /// Names only a way out that really exists (the B4 restore path).
     #[error("the vault file is damaged and cannot be opened; restore a backup")]
     VaultFileUnreadable,
+    /// S3 B1 (2027-01-01b): the vault file opens but holds no account bundle
+    /// for the account the config names — it is empty, replaced or damaged.
+    #[error("the vault file does not hold this account's data; it may be empty, replaced or damaged — restore a backup to recover the vault")]
+    VaultFileNoAccountBundle,
+    /// S3 B1 (2027-01-01b): the vault file opens but its contents cannot be
+    /// read or verified (the bundle, the vault keys or the history are
+    /// damaged). Never a generic Internal.
+    #[error("the vault file is damaged and cannot be read; restore a backup to recover the vault")]
+    VaultFileDamaged,
+    /// S3 B1 (2027-01-01b): the present vault's account bundle is readable
+    /// but the given password does not open it — this can be a healthy vault
+    /// with a newer password, so it is never replaced silently.
+    #[error("the present vault is readable but this password does not open it (it may have a newer password); nothing was changed — unlock with its password and use the normal restore")]
+    PresentVaultPasswordDiffers,
     /// S3 B4: init refuses when the config already names an account —
     /// creating a new account would orphan the existing vault.
     #[error("an account already exists on this computer; unlock it, or restore a backup of it")]
@@ -290,12 +304,28 @@ fn write_config(home: &Path, cfg: &serde_json::Value) -> Result<(), ApiError> {
 /// S3 (B4): opening the configured vault file must never surface a bare
 /// Internal — say what happened and name only ways out that really exist.
 fn open_present_vault(db_path: &Path) -> Result<SqliteStore, ApiError> {
+    // B1 (2027-01-01b): a zero-byte file is not a vault — refuse before
+    // opening it read-write, which would create a schema inside it.
+    if std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err(ApiError::VaultFileUnreadable);
+    }
     SqliteStore::open(db_path).map_err(|error| match error {
         studge_core::CoreError::UnsupportedSchemaVersion => ApiError::VaultFileNewerSchema,
         studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
         studge_core::CoreError::StorageFull => ApiError::StorageFull,
         _ => ApiError::VaultFileUnreadable,
     })
+}
+
+/// B1 (2027-01-01b): a vault-file CONTENT failure while opening or
+/// unlocking — a clear error, never a generic Internal. Busy and full keep
+/// their own errors.
+fn vault_content_error(error: studge_core::CoreError) -> ApiError {
+    match error {
+        studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
+        studge_core::CoreError::StorageFull => ApiError::StorageFull,
+        _ => ApiError::VaultFileDamaged,
+    }
 }
 
 /// Every local account id (hex) that can be found: the config file plus every
@@ -463,15 +493,15 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(ApiError::from)?
-        .ok_or(ApiError::NoAccount)?;
+        .map_err(vault_content_error)?
+        .ok_or(ApiError::VaultFileNoAccountBundle)?;
     let account =
         unlock_account(password, &secret_key, &bundle).map_err(|_| ApiError::WrongCredentials)?;
     let account_key_bytes = Zeroizing::new(account.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
 
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(|_| ApiError::VaultFileDamaged)?;
     // S2-C.2: no silent drops — ops the DAG refuses stay on disk, the other
     // items stay readable, and the count is surfaced through Status.
     let (dag, rejected, newly_accepted) = load_dag(&store, vid, &devices)?;
@@ -479,12 +509,17 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     // K2: every stored vault key is unwrapped and verified against its key
     // id (legacy rows are re-keyed); each op opens with the key it names.
     let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vid, &dag)
-        .map_err(ApiError::from)?;
-    let materialised = materialise(&dag, &ring).map_err(|_| ApiError::Internal)?;
+        .map_err(vault_content_error)?;
+    let materialised = materialise(&dag, &ring).map_err(|_| ApiError::VaultFileDamaged)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
     // The session keeps the write key (K2 stopgap until K4); reading goes
     // through the ring loaded in open_vault.
-    let vk = VaultKey::from_bytes(*ring.write_key().map_err(|_| ApiError::Internal)?.as_bytes());
+    let vk = VaultKey::from_bytes(
+        *ring
+            .write_key()
+            .map_err(|_| ApiError::VaultFileDamaged)?
+            .as_bytes(),
+    );
 
     let status = Status {
         configured: true,
@@ -721,19 +756,19 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
     let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(ApiError::from)?
-        .ok_or(ApiError::NoAccount)?;
+        .map_err(vault_content_error)?
+        .ok_or(ApiError::VaultFileNoAccountBundle)?;
     let account_key_bytes = Zeroizing::new(session.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(|_| ApiError::VaultFileDamaged)?;
     let vault_id = session.vault_id;
     let (dag, rejected_ops, newly_accepted) = load_dag(&store, vault_id, &devices)?;
     mark_newly_accepted(&mut store, vault_id, &newly_accepted)?;
     // K2: load every stored vault key (verified against its key id); each
     // op opens with the key it names.
     let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vault_id, &dag)
-        .map_err(ApiError::from)?;
+        .map_err(vault_content_error)?;
     Ok((
         session,
         VaultCtx {
@@ -804,11 +839,11 @@ fn load_dag(
     // Signatures are still checked on both paths.
     let accepted: std::collections::BTreeSet<OpHash> = store
         .list_accepted_ops(&vault_id)
-        .map_err(ApiError::from)?
+        .map_err(vault_content_error)?
         .into_iter()
         .collect();
-    for op in store.list_ops(&vault_id).map_err(ApiError::from)? {
-        let hash = op.hash().map_err(ApiError::from)?;
+    for op in store.list_ops(&vault_id).map_err(vault_content_error)? {
+        let hash = op.hash().map_err(vault_content_error)?;
         let result = if accepted.contains(&hash) {
             dag.add_accepted(op, devices)
         } else {
