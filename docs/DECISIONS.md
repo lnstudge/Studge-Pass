@@ -1718,3 +1718,42 @@ with the approved SPEC; the founder approves them by merging PR #47.
   may map only when a side-by-side shows no visible difference and WCAG AA
   still passes.
 - **Status:** Proposed (shared components PR; founder reviews before merge).
+## D-0627 — Autofill caller verification checks the CURRENT signing certificate only (A2 fix)
+
+- **Decision:** the verified-browser gate (`BrowserVerifier`) verifies the
+  caller's CURRENT signing certificate(s) only. Single signer: the current
+  certificate is the LAST entry of `signingCertificateHistory` (Android
+  documents the array oldest-first: index 0 = the original certificate,
+  last = the current signer —
+  developer.android.com/reference/android/content/pm/SigningInfo).
+  Multiple signers: every current signer (`apkContentsSigners`) must be
+  listed — fail closed if any is missing. `PackageManager
+  .hasSigningCertificate` is NOT used for acceptance because it matches
+  past (rotated-away) certificates too.
+- **Why:** the previous code read `signingCertificateHistory[0]` believing
+  it was the newest certificate; it is the original/oldest, so a browser
+  that rotated its signing key could be wrongly refused, and — worse — a
+  package whose current key is unlisted but whose rotated-away key is
+  still listed would be wrongly accepted (downgrade path: an attacker
+  holding a compromised old key can self-rotate to a new key, because
+  proof-of-rotation only requires the old key, and would pass any check
+  that trusts history entries).
+- **Options considered:** `hasSigningCertificate` with
+  `CERT_INPUT_SHA256` (rejected for acceptance: matches the whole history
+  including past certificates — the same downgrade path); accept any
+  listed fingerprint found anywhere in the history (rejected: same);
+  current-signer-only (chosen). The list format remains the one
+  androidx.credentials `CallingAppInfo.getOrigin(privilegedAllowlist)`
+  consumes; the verification policy is ours.
+- **Residual (R-1319):** if Google's published list still carries a
+  rotated-away fingerprint, a fresh-install app signed with that old key
+  (history = [old], current = old) still passes — that is upstream list
+  hygiene, not verifier logic; the verifier fails closed whenever the
+  current signer is unlisted.
+- **Status:** Proposed (work-order Part A step A2, 2026-12-31); founder
+  review via draft PR #155.
+- **Tests:** `BrowserVerifierTest.rotationVerifiesTheCurrentSignerNotTheOriginal`
+  (failed pre-fix: the function returned the original certificate's
+  fingerprint — log D:/dev/tmp/a2-red.log), `noRotationSingleEntryHistoryIsTheCurrentSigner`,
+  `multipleSignersReturnsAllCurrentSignersAndAllMustBeListed`,
+  `wrongCertificateIsNotVerified`, `emptyOrNullSigningInfoFailsClosed`.

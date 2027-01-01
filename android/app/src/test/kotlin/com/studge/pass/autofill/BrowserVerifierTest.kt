@@ -9,7 +9,7 @@ import org.junit.Test
 
 /**
  * JVM tests for the A2 verified-browser gate: the pure caller verdict, the
- * androidx-mirrored signature semantics, strict list parsing, and the
+ * current-signer signature semantics (D-0627), strict list parsing, and the
  * SHA-256 pin of the bundled list (the CI tamper check — the test reads the
  * repo file and re-verifies it against [BrowserVerifier.PINNED_LIST_SHA256]).
  */
@@ -21,6 +21,12 @@ class BrowserVerifierTest {
             "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83"
         const val OTHER_FP =
             "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        const val SILK_RELEASE_FP_1 =
+            "2F:19:AD:EB:28:4E:B3:6F:7F:07:78:61:52:B9:A1:D1:4B:21:65:32:03:AD:0B:04:EB:BF:9C:73:AB:6D:76:25"
+        const val SILK_RELEASE_FP_2 =
+            "70:D5:68:EC:6A:E6:F3:38:BC:1A:63:99:A6:53:7E:E0:69:08:CA:1D:72:FB:8F:F0:48:74:AB:95:43:3B:25:0E"
+        const val SILK_USERDEBUG_FP =
+            "7C:AC:39:19:37:98:1B:61:34:BD:CE:1F:D9:83:4C:25:31:81:F5:AB:F9:1D:ED:60:78:21:0D:0F:91:AC:E3:60"
         const val TEST_BROWSER_COMPONENT = "com.studge.pass/com.studge.pass.TestBrowserActivity"
     }
 
@@ -49,7 +55,7 @@ class BrowserVerifierTest {
     @Test
     fun bundledListParsesToRealBrowsersOnly() {
         val entries = BrowserVerifier.parseList(bundledListFile().readText())
-        assertEquals(56, entries.size)
+        assertEquals(57, entries.size)
         val chrome = entries.first { it.packageName == CHROME }
         assertEquals(setOf(CHROME_RELEASE_FP), chrome.fingerprints)
         // No debug/test packages and no userdebug signatures made it in.
@@ -58,6 +64,19 @@ class BrowserVerifierTest {
         assertFalse(entries.any { it.packageName == "com.fido.fido2client" })
         assertFalse(entries.any { it.packageName.endsWith(".debug") })
         assertFalse(entries.any { it.packageName == "com.google.android.apps.chrome" })
+    }
+
+    @Test
+    fun bundledListContainsAmazonSilkWithReleaseFingerprintsOnly() {
+        // A1: com.amazon.cloud9 is Amazon's Silk browser (was wrongly
+        // excluded as "AWS Cloud9 IDE"). It must be allowlisted with its
+        // release fingerprints from the same Google source file, and its
+        // userdebug fingerprint must not be honored.
+        val entries = BrowserVerifier.parseList(bundledListFile().readText())
+        val silk = entries.firstOrNull { it.packageName == "com.amazon.cloud9" }
+            ?: throw AssertionError("com.amazon.cloud9 (Amazon Silk) missing from the bundled list")
+        assertEquals(setOf(SILK_RELEASE_FP_1, SILK_RELEASE_FP_2), silk.fingerprints)
+        assertFalse(silk.fingerprints.contains(SILK_USERDEBUG_FP))
     }
 
     @Test
@@ -131,10 +150,11 @@ class BrowserVerifierTest {
     }
 
     @Test
-    fun certificateRotationNewestCertificateMustBeListed() {
-        // Single signer: the NEWEST certificate is what counts (androidx
-        // semantics). A list carrying only the old fingerprint must reject
-        // the rotated app; carrying the new one accepts it.
+    fun singleSignerListedFingerprintMatches() {
+        // Single-signer matching at the signaturesMatch level: a listed
+        // fingerprint verifies, an unlisted one does not. (History ORDER —
+        // which entry is the current signer — is covered by
+        // rotationVerifiesTheCurrentSignerNotTheOriginal.)
         val entry = BrowserVerifier.BrowserEntry(CHROME, setOf(CHROME_RELEASE_FP))
         assertTrue(BrowserVerifier.signaturesMatch(entry, setOf(CHROME_RELEASE_FP), false))
         assertFalse(BrowserVerifier.signaturesMatch(entry, setOf(OTHER_FP), false))
@@ -161,6 +181,77 @@ class BrowserVerifierTest {
         )
         // Single-signer path with an empty fingerprint set -> rejected.
         assertFalse(BrowserVerifier.signaturesMatch(entry, emptySet(), false))
+    }
+
+    // ── A2: signing-certificate history semantics ──
+
+    /** Deterministic fake certificate bytes (never a real certificate). */
+    private fun certBytes(seed: String): ByteArray = ("fake-cert-$seed").toByteArray()
+
+    /** Colon-hex SHA-256 of fake cert bytes, same shape as the verifier's. */
+    private fun fp(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString(":") { "%02X".format(it) }
+
+    @Test
+    fun rotationVerifiesTheCurrentSignerNotTheOriginal() {
+        // Android documents signingCertificateHistory oldest-first: index 0
+        // is the ORIGINAL certificate and the LAST entry is the CURRENT
+        // signer (developer.android.com/reference/android/content/pm/
+        // SigningInfo). A rotated browser (original -> current) must be
+        // verified by its CURRENT certificate only.
+        val original = certBytes("original")
+        val current = certBytes("current")
+        val history = listOf(original, current)
+        val fps = BrowserVerifier.currentSignerFingerprints(history, false, null)
+        // Only the current signer's fingerprint may be returned...
+        assertEquals(setOf(fp(current)), fps)
+        // ...so a list carrying the new fingerprint accepts the rotated app...
+        val entryNew = BrowserVerifier.BrowserEntry(CHROME, setOf(fp(current)))
+        assertTrue(BrowserVerifier.signaturesMatch(entryNew, fps, false))
+        // ...and a list carrying only the old (rotated-away) fingerprint
+        // refuses it — an old listed key must never grant trust.
+        val entryOld = BrowserVerifier.BrowserEntry(CHROME, setOf(fp(original)))
+        assertFalse(BrowserVerifier.signaturesMatch(entryOld, fps, false))
+    }
+
+    @Test
+    fun noRotationSingleEntryHistoryIsTheCurrentSigner() {
+        val only = certBytes("only")
+        val fps = BrowserVerifier.currentSignerFingerprints(listOf(only), false, null)
+        assertEquals(setOf(fp(only)), fps)
+    }
+
+    @Test
+    fun multipleSignersReturnsAllCurrentSignersAndAllMustBeListed() {
+        val a = certBytes("signer-a")
+        val b = certBytes("signer-b")
+        val fps = BrowserVerifier.currentSignerFingerprints(null, true, listOf(a, b))
+        assertEquals(setOf(fp(a), fp(b)), fps)
+        // Every current signer must be listed; one missing -> refused.
+        val entryBoth = BrowserVerifier.BrowserEntry(CHROME, setOf(fp(a), fp(b)))
+        assertTrue(BrowserVerifier.signaturesMatch(entryBoth, fps, true))
+        val entryOne = BrowserVerifier.BrowserEntry(CHROME, setOf(fp(a)))
+        assertFalse(BrowserVerifier.signaturesMatch(entryOne, fps, true))
+    }
+
+    @Test
+    fun wrongCertificateIsNotVerified() {
+        val current = certBytes("current")
+        val attacker = certBytes("attacker")
+        val fps = BrowserVerifier.currentSignerFingerprints(listOf(current), false, null)
+        val entry = BrowserVerifier.BrowserEntry(CHROME, setOf(fp(attacker)))
+        assertFalse(BrowserVerifier.signaturesMatch(entry, fps, false))
+    }
+
+    @Test
+    fun emptyOrNullSigningInfoFailsClosed() {
+        assertTrue(BrowserVerifier.currentSignerFingerprints(null, false, null).isEmpty())
+        assertTrue(BrowserVerifier.currentSignerFingerprints(emptyList(), false, null).isEmpty())
+        assertTrue(BrowserVerifier.currentSignerFingerprints(null, true, null).isEmpty())
+        val entry = BrowserVerifier.BrowserEntry(CHROME, setOf(CHROME_RELEASE_FP))
+        assertFalse(BrowserVerifier.signaturesMatch(entry, emptySet(), false))
+        assertFalse(BrowserVerifier.signaturesMatch(entry, emptySet(), true))
     }
 
     @Test
