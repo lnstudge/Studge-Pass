@@ -1698,6 +1698,19 @@ with the approved SPEC; the founder approves them by merging PR #47.
   user made elsewhere after ours).
 - **Status:** Approved by founder (S3 work order 2026-12-30, part C1).
   Code: 979dea6.
+- **Amended 2027-01-02 (S3 C1/C3/C4, founder work order 2027-01-01b):**
+  one `SharedClipboard` handle is created at startup and kept for the
+  app's life — copy, countdown, lock and quit all use it under one lock
+  (the old per-call factory dropped the handle on return, which on X11
+  loses clipboard ownership at once; Wayland needs the same
+  keep-alive, macOS less so but keeps one handle for uniformity).
+  `copy()` holds the session lock across the unlock check, the decrypt
+  and the write, and `copy_secret_text()` refuses while locked, so a
+  racing lock cannot slip between check and write (lock order
+  everywhere: session -> handle -> slot). A failed read/clear at
+  countdown end is retried up to 5 times, 300 ms apart (ClearOutcome
+  distinguishes retryable failures from NotOurs — a later user copy is
+  never wiped, never retried). Code: 7dd2908.
 
 ## D-0625 — Secret clipboard writes are marked so history and cloud sync skip them (S3 C2)
 
@@ -1774,6 +1787,38 @@ with the approved SPEC; the founder approves them by merging PR #47.
   close (rejected: unload handlers cannot reliably perform async clipboard
   reads/writes — recorded as residual R-1318 instead).
 - **Status:** Approved by founder (S3 work order 2026-12-30, part C3).
+- **Amended 2027-01-02 (S3 C5, founder work order 2027-01-01b):** the
+  extension popup no longer clears from the popup component at all — its
+  secret copy buttons delegate to the background with a `copy-secret`
+  message (CopyButton `copyValue`), so closing the popup no longer
+  strands the secret (R-1318 closed). Chrome: an offscreen document with
+  reason CLIPBOARD (official docs:
+  developer.chrome.com/docs/extensions/reference/api/offscreen) owns the
+  write, the countdown, the keyed hash and the compare-then-clear — not
+  the service worker, whose timers die when Chrome kills it after ~30 s
+  idle (exactly when a 30 s countdown fires); the offscreen document
+  outlives the worker, so the clear survives a worker restart. The worker
+  only forwards `arm`/`clearNow`. Empirical platform facts (proven on
+  Chromium 160, headed and headless): an offscreen document is never
+  focused, so `navigator.clipboard.writeText/readText` refuse ("Document
+  is not focused", GoogleChrome/developer.chrome.com issue #4660) and the
+  worker's own clipboard can write on Chrome 157+ but never read ("Read
+  not supported in Worker"); `document.execCommand("copy")` and
+  `execCommand("paste")` work unfocused with the clipboardWrite/
+  clipboardRead permissions and are the fallback for both directions.
+  Clearing: an empty execCommand copy is a no-op in Chrome, so the clear
+  asks the worker to `writeText("")` (truly empties the clip on Chrome
+  157+, sender restricted to the offscreen document), then the
+  document's own writeText, then copies a single space — the secret is
+  gone in every case; on Chrome < 157 the clip holds one space instead of
+  being empty (documented limit). Firefox: the background page uses
+  navigator.clipboard directly with the clipboardWrite/clipboardRead
+  permissions (MDN "Interact with the clipboard") — documentation-
+  verified only, no real Firefox run in this environment. The keyed hash
+  is kept in memory only, never in storage;
+  `manifest.base.json` adds `clipboardWrite`, `manifest.chrome.json` adds
+  `offscreen` (both pinned by `extension/tests/manifest.test.ts`).
+
 ## D-0627 — Autofill caller verification checks the CURRENT signing certificate only (A2 fix)
 
 - **Decision:** the verified-browser gate (`BrowserVerifier`) verifies the

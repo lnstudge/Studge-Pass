@@ -33,6 +33,12 @@ export type Msg =
   | { type: "import-cxf"; envelope: string }
   | { type: "get-settings" }
   | { type: "set-settings"; settings: unknown }
+  // S3 C5 (2027-01-02): the popup asks the background to copy a secret —
+  // the background owns the clipboard write and the countdown clear, so
+  // closing the popup no longer strands the password on the clipboard.
+  // The value travels over in-memory messaging only, never to storage.
+  | { type: "copy-secret"; value: string; seconds?: number }
+  | { type: "clipboard-clear" }
   // Phase 10 health dashboard: the background worker runs the report and,
   // only when the opt-in HIBP setting is on AND the optional host permission
   // for api.pwnedpasswords.com is granted, the k-anonymity breach check.

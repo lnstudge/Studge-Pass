@@ -23,7 +23,8 @@
     "commands",
     "activeTab",
     "idle",
-    "clipboardRead"
+    "clipboardRead",
+    "clipboardWrite"
   ],
   "optional_host_permissions": [
     "https://api.pwnedpasswords.com/*"

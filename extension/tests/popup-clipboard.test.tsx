@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
-// S3 C3: the extension popup's secret copy buttons (revealed password,
-// generated password) must clear the OS clipboard when the countdown ends —
-// compare-then-clear, so a later copy by the user is never wiped. Pre-fix
-// these buttons had NO clear at all: the password stayed on the computer's
-// clipboard indefinitely. The clear needs clipboardRead (manifest test
-// pins the permission); the popup-close residual is documented in
-// THREAT_MODEL.md (R-1318).
+// S3 C5 (2027-01-02): the popup's secret copy buttons (revealed password,
+// generated password) no longer touch navigator.clipboard themselves — they
+// delegate to the background with a copy-secret message, and the background
+// owns the clipboard write and the compare-then-clear at countdown end and
+// on lock (tests/clipboard.test.ts covers that logic; visual/clipboard.spec.ts
+// proves the whole chain in a real Chromium with the popup closed).
+// These tests pin the delegation: the message is sent with the secret and
+// the countdown length, the popup never writes the clipboard itself, and
+// the popup's own copy of the secret is still wiped when its countdown
+// ends (onExpire).
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -56,6 +59,8 @@ beforeEach(() => {
         return { value: SECRET };
       case "generate":
         return { value: SECRET };
+      case "copy-secret":
+        return { type: "ok" };
       default:
         return { type: "error", error: "unknown" };
     }
@@ -107,40 +112,14 @@ async function revealPassword(container: HTMLElement) {
   expect(container.textContent).toContain(SECRET);
 }
 
-/** Click copy, run the 30 s countdown on fake timers, flush the async
- *  compare-then-clear chain. */
-async function copyAndExpire(container: HTMLElement, label: string) {
-  vi.useFakeTimers();
-  try {
-    await act(async () => {
-      clickButton(container, label).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(31 * 1000);
-    });
-    await flush(4);
-  } finally {
-    vi.useRealTimers();
-  }
+function copySecretMessages() {
+  return sendMessage.mock.calls
+    .map((c) => c[0] as { type: string; value?: string; seconds?: number })
+    .filter((m) => m.type === "copy-secret");
 }
 
-describe("popup secret copies (S3 C3)", () => {
-  it("Copy password clears the OS clipboard at countdown end while it still holds our value", async () => {
-    const { root, container } = mount();
-    try {
-      await revealPassword(container);
-      readText.mockResolvedValue(SECRET);
-      await copyAndExpire(container, "Copy password");
-      expect(writeText).toHaveBeenCalledWith(SECRET);
-      expect(readText).toHaveBeenCalled();
-      expect(writeText).toHaveBeenCalledWith("");
-    } finally {
-      act(() => root.unmount());
-    }
-  });
-
-  it("Copy password never wipes a later user copy", async () => {
+describe("popup secret copies delegate to the background (S3 C5)", () => {
+  it("Copy password sends copy-secret with the value and never touches navigator.clipboard", async () => {
     const { root, container } = mount();
     try {
       await revealPassword(container);
@@ -148,10 +127,28 @@ describe("popup secret copies (S3 C3)", () => {
         clickButton(container, "Copy password").dispatchEvent(new MouseEvent("click", { bubbles: true }));
         await Promise.resolve();
       });
-      writeText.mockClear();
-      readText.mockResolvedValue("user-copied-this");
+      await flush(2);
+      const msgs = copySecretMessages();
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0].value).toBe(SECRET);
+      expect(msgs[0].seconds).toBe(30);
+      expect(writeText).not.toHaveBeenCalled();
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("the popup wipes its own copy of the secret when its countdown ends", async () => {
+    const { root, container } = mount();
+    try {
+      await revealPassword(container);
       vi.useFakeTimers();
       try {
+        await act(async () => {
+          clickButton(container, "Copy password").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+          await Promise.resolve();
+        });
         await act(async () => {
           vi.advanceTimersByTime(31 * 1000);
         });
@@ -159,13 +156,35 @@ describe("popup secret copies (S3 C3)", () => {
       } finally {
         vi.useRealTimers();
       }
-      expect(writeText).not.toHaveBeenCalledWith("");
+      // onExpire ran: the revealed secret is gone from the popup state/DOM.
+      expect(container.textContent).not.toContain(SECRET);
     } finally {
       act(() => root.unmount());
     }
   });
 
-  it("the generator Copy clears the OS clipboard at countdown end", async () => {
+  it("a refused background copy starts no countdown and keeps the secret visible", async () => {
+    const { root, container } = mount();
+    try {
+      await revealPassword(container);
+      sendMessage.mockImplementation(async (msg: { type: string }) => {
+        if (msg.type === "copy-secret") return { type: "error", error: "locked" };
+        return { type: "error", error: "unknown" };
+      });
+      await act(async () => {
+        clickButton(container, "Copy password").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      await flush(2);
+      // No countdown label appeared (the copy failed), secret still shown.
+      expect(container.textContent).toContain(SECRET);
+      expect(container.querySelector(".sd-copy-count"), "no countdown started").toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("the generator Copy also delegates to the background", async () => {
     const { root, container } = mount();
     try {
       await flush(); // refresh chain
@@ -180,10 +199,15 @@ describe("popup secret copies (S3 C3)", () => {
       });
       await flush(3);
       expect(container.textContent).toContain(SECRET);
-      readText.mockResolvedValue(SECRET);
-      await copyAndExpire(container, "Copy");
-      expect(writeText).toHaveBeenCalledWith(SECRET);
-      expect(writeText).toHaveBeenCalledWith("");
+      await act(async () => {
+        clickButton(container, "Copy").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        await Promise.resolve();
+      });
+      await flush(2);
+      const msgs = copySecretMessages();
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0].value).toBe(SECRET);
+      expect(writeText).not.toHaveBeenCalled();
     } finally {
       act(() => root.unmount());
     }

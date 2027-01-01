@@ -13,7 +13,14 @@ if (browser !== "chrome" && browser !== "firefox") {
 
 const base = JSON.parse(readFileSync(join(ext, "manifest.base.json"), "utf8"));
 const specific = JSON.parse(readFileSync(join(ext, `manifest.${browser}.json`), "utf8"));
-const manifest = { ...base, ...specific };
+// Shallow merge, but permissions arrays are unioned: a browser-specific
+// manifest may add permissions (Chrome adds "offscreen" for the S3 C5
+// clipboard document) without replacing the base set.
+const manifest = {
+  ...base,
+  ...specific,
+  permissions: [...new Set([...(base.permissions ?? []), ...(specific.permissions ?? [])])],
+};
 
 const dist = join(ext, "dist", browser);
 mkdirSync(join(dist, "icons"), { recursive: true });
@@ -34,4 +41,10 @@ let html = readFileSync(join(dist, "src", "popup", "index.html"), "utf8");
 html = html.replaceAll(" crossorigin", "");
 writeFileSync(join(dist, "popup.html"), html);
 rmSync(join(dist, "src"), { recursive: true, force: true });
+// S3 C5: the Chrome offscreen clipboard document (reason CLIPBOARD) — a
+// static page loading the IIFE offscreen.js bundle. Firefox does not build
+// or reference it (its background page uses navigator.clipboard directly).
+if (browser === "chrome") {
+  cpSync(join(ext, "src", "offscreen.html"), join(dist, "offscreen.html"));
+}
 console.log(`manifest + icons + popup.html copied to dist/${browser}/`);

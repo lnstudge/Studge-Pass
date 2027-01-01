@@ -17,6 +17,7 @@ import {
   type Settings,
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
+import { armCopy, clearOnLock, type ClipboardIo } from "./lib/clipboard";
 import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
 import { tokens } from "@studge/design/tokens";
 import {
@@ -217,6 +218,14 @@ browser.idle.onStateChanged.addListener(async (state) => {
 });
 
 async function doLock(): Promise<void> {
+  // S3 C5: a copied secret must not survive the lock — clear the clipboard
+  // first (compare-then-clear), then drop the session. Chrome: the offscreen
+  // document owns the armed copy; Firefox: this page does.
+  if (hasOffscreen) {
+    await clearOffscreenOnLock();
+  } else {
+    await clearOnLock(clipboardIo);
+  }
   if (!core) return;
   try {
     core.lock();
@@ -225,6 +234,93 @@ async function doLock(): Promise<void> {
   }
   await refreshBadge();
 }
+
+// ----- S3 C5: background-owned clipboard (countdown out of the popup) -----
+//
+// Chrome MV3: the service worker has no DOM, so clipboard I/O goes through
+// an offscreen document (reason CLIPBOARD) that owns the countdown, the
+// keyed hash and the clipboard I/O — it outlives the worker, whose own
+// timers die when Chrome kills it after ~30 s idle. Firefox: the background
+// page is a document and uses navigator.clipboard directly (clipboardWrite /
+// clipboardRead permissions, no focus needed — MDN "Interact with the
+// clipboard"). The keyed hash stays in memory only, never in storage.
+
+interface OffscreenCapable {
+  offscreen?: {
+    createDocument(o: { url: string; reasons: string[]; justification: string }): Promise<void>;
+  };
+  runtime: {
+    getURL(path: string): string;
+    getContexts?(o: { contextTypes: string[] }): Promise<{ documentUrl: string }[]>;
+  };
+}
+
+const chromeApi = (globalThis as { chrome?: OffscreenCapable }).chrome;
+const hasOffscreen = typeof chromeApi?.offscreen?.createDocument === "function";
+
+let offscreenReady: Promise<void> | null = null;
+
+async function ensureOffscreen(): Promise<void> {
+  if (!hasOffscreen || !chromeApi?.offscreen) return;
+  if (offscreenReady) return offscreenReady;
+  offscreenReady = (async () => {
+    await chromeApi.offscreen!.createDocument({
+      url: chromeApi.runtime.getURL("offscreen.html"),
+      reasons: ["CLIPBOARD"],
+      justification: "Copy secrets to the OS clipboard and clear them after the countdown.",
+    });
+  })().catch((e) => {
+    if (/already exists|single offscreen/i.test(String(e))) {
+      // A previous worker life created it; it is usable as is.
+      offscreenReady = Promise.resolve();
+      return;
+    }
+    offscreenReady = null;
+    throw e;
+  });
+  return offscreenReady;
+}
+
+async function offscreenSend<T>(msg: Record<string, unknown>): Promise<T> {
+  await ensureOffscreen();
+  const res = (await browser.runtime.sendMessage({ target: "offscreen-clipboard", ...msg })) as
+    | { ok?: boolean; text?: string; error?: string }
+    | undefined;
+  if (!res || res.ok !== true) throw new Error(res?.error ?? "offscreen clipboard refused");
+  return res as T;
+}
+
+/** True when an offscreen document currently exists (without creating one). */
+async function offscreenExists(): Promise<boolean> {
+  if (!hasOffscreen || !chromeApi?.runtime.getContexts) return offscreenReady !== null;
+  try {
+    const contexts = await chromeApi.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+    });
+    return contexts.some((c) => c.documentUrl.endsWith("/offscreen.html"));
+  } catch {
+    return offscreenReady !== null;
+  }
+}
+
+/** Clear-on-lock for Chrome: only if a document exists — never create one
+ *  just to clear (nothing can be armed without one). Best effort. */
+async function clearOffscreenOnLock(): Promise<void> {
+  if (!hasOffscreen) return;
+  try {
+    if (!(await offscreenExists())) return;
+    await offscreenSend({ op: "clearNow" });
+  } catch {
+    // best effort — locking must never fail because of the clipboard
+  }
+}
+
+const clipboardIo: ClipboardIo = {
+  // Firefox background page (a document): direct Clipboard API. Chrome never
+  // uses this object — its countdown lives in the offscreen document.
+  write: (text: string) => navigator.clipboard.writeText(text),
+  read: () => navigator.clipboard.readText(),
+};
 
 // Any validated message counts as user activity.
 function touch(): void {
@@ -642,6 +738,53 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
       case "lock-now": {
         await doLock();
         return { type: "status", status: c.status() };
+      }
+      case "clipboard-clear": {
+        // S3 C5: only the offscreen document may ask for this — it has just
+        // compared the clip against its keyed hash and found our own copy.
+        // The popup can never clear blindly through this path.
+        if (!(sender.url ?? "").endsWith("/offscreen.html")) {
+          return { type: "error", error: "refused" };
+        }
+        // Chrome 157+: the worker's own Clipboard API write truly empties
+        // the clip. Older Chrome has no worker clipboard — the offscreen
+        // document falls back to its own mechanisms.
+        const clip = (globalThis as { navigator?: { clipboard?: { writeText(t: string): Promise<void> } } })
+          .navigator?.clipboard;
+        if (!clip || typeof clip.writeText !== "function") {
+          return { type: "error", error: "worker clipboard unavailable" };
+        }
+        try {
+          await clip.writeText("");
+          return { type: "ok" };
+        } catch (e) {
+          return { type: "error", error: String(e) };
+        }
+      }
+      case "copy-secret": {
+        // S3 C5: the popup delegates secret copies to the background so the
+        // countdown clear survives the popup closing. Refuse while locked
+        // (same rule as the desktop Rust side, S3 C3): nothing is written.
+        const { value, seconds } = msg as unknown as { value?: string; seconds?: number };
+        if (typeof value !== "string" || value.length === 0) {
+          return { type: "error", error: "empty secret" };
+        }
+        if (!c.status().unlocked) {
+          return { type: "error", error: "locked" };
+        }
+        try {
+          const secs = typeof seconds === "number" && seconds > 0 ? seconds : 30;
+          if (hasOffscreen) {
+            // Chrome: the offscreen document writes, arms the countdown and
+            // owns the keyed hash (it outlives this worker).
+            await offscreenSend({ op: "arm", text: value, seconds: secs });
+          } else {
+            await armCopy(clipboardIo, value, secs);
+          }
+          return { type: "ok" };
+        } catch (e) {
+          return { type: "error", error: String(e) };
+        }
       }
       case "unlock": {
         const { password } = msg as unknown as { password: string };

@@ -2043,3 +2043,57 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART C steps C1-C4 (C2 C
   New unit tests: one-shared-handle instance counting (C1), retry-then-clear,
   retry-never-wipes-user-copy, bounded retry window (C4), lock-racing-copy and
   refuse-while-locked (C3).
+
+## Part C (PR #153, fix/desktop-clipboard-clear) — C5 extension countdown out of the popup + C6 docs (2027-01-02)
+
+- **C5 — the extension countdown now survives the popup closing.** The
+  popup's secret copy buttons delegate with a `copy-secret` message
+  (CopyButton `copyValue`); the popup never writes the OS clipboard for
+  secrets itself. Chrome: an **offscreen document** (reason CLIPBOARD)
+  owns the write, the countdown timer, the HMAC keyed hash and the
+  compare-then-clear at countdown end and on lock — it outlives the MV3
+  service worker, whose own timers die when Chrome kills it after ~30 s
+  idle (exactly when a 30 s countdown would fire). The worker only
+  forwards `arm`/`clearNow` and performs the final empty-write (below).
+  Firefox: the background page uses `navigator.clipboard` directly
+  (clipboardWrite/clipboardRead permissions, MDN "Interact with the
+  clipboard") — documentation-verified only; no real Firefox run was
+  possible in this environment.
+- **Empirical platform facts (proven on Chromium 160, headed and
+  headless, logs D:/dev/tmp/c5-*.txt).** An offscreen document is never
+  focused: `navigator.clipboard.writeText/readText` refuse with
+  "Document is not focused" (GoogleChrome/developer.chrome.com issue
+  #4660); the worker's own clipboard can write on Chrome 157+ but reads
+  are refused ("Read not supported in Worker"). `document.execCommand(
+  "copy")` and `execCommand("paste")` work in the unfocused offscreen
+  document with the clipboardWrite/clipboardRead permissions and are the
+  fallback for both directions. An empty execCommand copy is a no-op, so
+  the clear asks the worker to `writeText("")` (truly empties the clip on
+  Chrome 157+; the message is accepted only from the offscreen document),
+  then the document's own writeText, then copies a single space — the
+  secret is gone in every case; on Chrome < 157 the clip holds one space
+  instead of being empty (documented limit, D-0626/R-1318).
+- **Honest limits.** The keyed hash lives in memory only (never in
+  extension storage, per the work order): if the browser kills the
+  offscreen document mid-countdown (browser restart, extension reload)
+  the hash is gone and nothing is cleared — fail-safe, never wipes a clip
+  it cannot recognize. Browser writes are not OS-marked (D-0625's
+  Windows/macOS/Linux marking is desktop-only). Headless Chromium uses an
+  in-browser clipboard stub, so the e2e runs HEADED to read the real OS
+  clipboard.
+- **Tests.** Unit: `extension/tests/clipboard.test.ts` (8 tests: arm,
+  compare-then-clear, later-user-copy never wiped, stale epoch, lock
+  clear, refused read/write fail safe) and `extension/tests/popup-
+  clipboard.test.tsx` (popup delegates, never touches
+  navigator.clipboard, refused copy starts no countdown); manifest
+  permissions pinned in `extension/tests/manifest.test.ts`. E2E:
+  `extension/visual/clipboard.spec.ts` in a real headed Chromium with the
+  unpacked extension — copy the revealed password from the popup, CLOSE
+  the popup, wait past the 30 s countdown, read the clip from a separate
+  page AND from the OS (PowerShell Get-Clipboard on Windows): cleared;
+  second test: a later user copy is never wiped.
+- **C6 — docs corrected to what is really true.** D-0624 amended (one
+  shared handle, session-checked write, bounded retry — code 7dd2908),
+  D-0626 amended (C5 architecture above), clipboard row, R-0702, R-1115
+  and R-1318 rewritten in docs/THREAT_MODEL.md; Phase-12 self-attack item
+  10 answered.

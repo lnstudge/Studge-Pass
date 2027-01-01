@@ -22,6 +22,22 @@ import { SharePanel } from "./Share";
 // the popup never loads the wasm module and never receives the submitted
 // password (the save flow is committed by the worker, THREAT_MODEL R-0802).
 
+// S3 C5 (2027-01-02): secret copies go through the background, which owns
+// the clipboard write and the countdown clear — closing the popup no longer
+// strands the secret on the OS clipboard (a popup-owned countdown died with
+// the popup). The value travels over in-memory messaging only, never to
+// storage; the background keeps only a keyed hash in memory.
+const COPY_SECONDS = 30;
+
+async function copySecretViaBackground(value: string): Promise<void> {
+  const res = (await browser.runtime.sendMessage({
+    type: "copy-secret",
+    value,
+    seconds: COPY_SECONDS,
+  })) as { type?: string; error?: string } | undefined;
+  if (!res || res.type === "error") throw new Error(res?.error ?? "copy refused");
+}
+
 interface Status {
   configured: boolean;
   unlocked: boolean;
@@ -435,14 +451,14 @@ function ItemDetail({
           Show username
         </Button>
         {revealed?.field === "password" ? (
-          // S3 C3: a revealed password is a secret — clearOnExpire clears
-          // the OS clipboard at countdown end, compare-then-clear (read
-          // back first), so a later user copy is never wiped. Needs the
-          // clipboardRead permission (manifest.base.json).
+          // S3 C5: the copy goes through the background (copyValue), which
+          // owns the clipboard write and the compare-then-clear at countdown
+          // end and on lock — surviving the popup closing. onExpire only
+          // wipes this popup's own copy of the secret.
           <CopyButton
             value={revealed.value}
             label="Copy password"
-            clearOnExpire
+            copyValue={copySecretViaBackground}
             onExpire={onClearRevealed}
           />
         ) : (
@@ -525,9 +541,10 @@ function Generator({ onBack }: { onBack: () => void }) {
       {value && (
         <div className="sd-row" style={{ gap: 8 }}>
           <code style={{ wordBreak: "break-all" }}>{value}</code>
-          {/* S3 C3: a generated password is a secret — compare-then-clear
-              at countdown end (clearOnExpire), like the password copy. */}
-          <CopyButton value={value} label="Copy" clearOnExpire onExpire={() => setValue(null)} />
+          {/* S3 C5: like the password copy — the background owns the write
+              and the countdown clear (copyValue); onExpire wipes the local
+              copy of the generated password. */}
+          <CopyButton value={value} label="Copy" copyValue={copySecretViaBackground} onExpire={() => setValue(null)} />
         </div>
       )}
       {error && <Banner variant="critical" title={error} />}
