@@ -212,3 +212,45 @@ CI runs the same steps on ubuntu-latest (`.github/workflows/ci.yml`, job
 / build-tools 36.0.0 / NDK 27.1.12297006, then `android-build.ps1 -Toolchain
 stable`, a generated-Kotlin freshness check (`git diff --exit-code` on the
 committed bindings), and `assembleDebug` + `testDebugUnitTest`.
+
+## 6. Try the autofill service on a device or emulator (Phase 13b follow-up A3)
+
+Enable the service — Android 14 / API 34 path, verified on the studge-p3 AVD
+(screenshots `docs/screenshots/phase-13b-followup/step-a3-01..02`):
+
+1. Settings > Passwords & accounts.
+2. Tap the autofill-service row (shows "None" by default) near the bottom of
+   that screen.
+3. Pick "Studge Pass autofill" in the service list.
+4. OK on the "Use Studge Pass autofill?" consent dialog.
+
+`adb shell settings get secure autofill_service` should then print
+`com.studge.pass/com.studge.pass.autofill.StudgeAutofillService`.
+
+Using it:
+
+- Unlock the vault first, or tap a form field and choose the
+  "Unlock Studge Pass to fill" row, which opens the unlock sheet.
+- Open a login form in an allowlisted browser (docs/privileged-browsers.md),
+  tap the username field, pick the dataset. Fill, save and per-origin iframe
+  isolation were verified end-to-end on Firefox 162.0.2 (screenshots
+  `step-a3-03..10`).
+- The save flow currently triggers only on origins that already have a
+  matching vault item (issue #156); on new origins the browser's own manager
+  prompts instead. Disable it while testing — Firefox: Settings > Passwords >
+  "Autofill in Firefox" off; Chrome: Settings > Password manager > offer to
+  save passwords off.
+- Chrome caveat (verified by logcat on this emulator): Chrome 113, the newest
+  build installable without Play Store sign-in, never sends fill requests to
+  the Android autofill framework — no `onFillRequest` reaches the service and
+  the field stays in autofill state UNKNOWN. Framework integration (an
+  "Autofill services" setting) arrived in much newer Chrome (135+); use
+  Firefox for emulator testing here.
+
+Local test pages without hosting: serve a folder on the host
+(`python -m http.server 8000`) and run `adb reverse tcp:8000 tcp:8000`; the
+emulator then reaches it at `http://localhost:8000/`. For a two-origin test,
+embed an iframe from a different hostname that also resolves through the
+reverse forward — e.g. parent on `http://localhost:8000/` with an iframe from
+`http://127.0.0.1:8000/` (the matcher ignores ports but compares hosts
+exactly). Fake credentials only.

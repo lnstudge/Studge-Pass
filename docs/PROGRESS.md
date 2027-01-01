@@ -1857,3 +1857,129 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2026-12-30c.md, PART L (L1-L6).
   --tests / clippy -D warnings / fmt --check clean on studge-desktop
   (stable-x86_64-pc-windows-gnu), 2 new Rust tests pass,
   `verify:no-mocks` PASS. Full workspace `pnpm -r lint` green.
+## Merged: PR #149 — F1 hash-order replay test determinism (squash 64a7626c8450d06233cc3b2bd514c5084699da5b, 2026-12-30)
+
+- **What shipped:** `core/src/share/ops.rs` only (+55/−72). The F1 test
+  (`f1_membership_replay_uses_dag_order_not_hash_order`, from #142) ground one
+  op_id byte over the bounded range 1..=255 and took the first hash below the
+  previous one; every `build_membership_op` seals the payload with a fresh
+  random OsRng nonce, so each candidate hash is independent uniform — when the
+  previous hash happened to be small, no candidate qualified and the test
+  panicked ("ground mop2"/"ground mop3"), a ~1% random flake seen in CI run
+  52650135818 (job 162933116240, windows-latest) on code identical to main.
+- **Fix:** the construction now targets disjoint descending hash ranges by
+  first byte (h1[0] >= 0x80, h2[0] in [0x40,0x80), h3[0] < 0x40) with an
+  unbounded counter grind (expected <= 4 tries per stage), so h1 > h2 > h3
+  holds by construction and the search can never exhaust. Every assertion
+  kept — the ordering assert, part 1's MembershipRollback rejection of
+  same-ops hash-order replay, part 2's DAG-order replay reaching epoch 4.
+  Nothing skipped, weakened or retried.
+- **Evidence:** the original test failed at random on run 82 of 400 (panic
+  "ground mop3" at core/src/share/ops.rs:772; log D:/dev/tmp/f1_repro.log);
+  the fixed test passed 200 consecutive runs (log
+  D:/dev/tmp/f1_verify_final.log); full studge-core lib suite 430 passed /
+  0 failed, clippy -D warnings clean, fmt clean.
+- **Merge:** squash-merged with the head pinned
+  (393692fea54226cc0cac9042c29c544a628b1c4c), all CI green on the head
+  before the merge.
+- **CI on main after the merge:** fully green — CI run 52695032918 (all 7
+  jobs success), CodeQL 52695032931, Security 52695032948.
+
+## Merged: PR #109 — Phase 13b Android autofill + R-1301 caller-verification fix (squash 5546a4c0a303b7b9d90e35cd25d299661293ff6d, 2026-12-30)
+
+- **What shipped** (51 files, +8998/−32): the phase-13b autofill service
+  (`StudgeAutofillService`, the only new exported component, guarded by
+  `BIND_AUTOFILL_SERVICE`) with browser web-origin fill (origin only from
+  framework structure data, matched in Rust core via `matches_for_url`,
+  PSL-aware and scheme-bound), inline suggestions on API 30+ keyboards
+  (androidx.autofill 1.1.0 pinned), the locked-vault auth flow
+  (`AutofillAuthActivity`, not exported, one-shot immutable PendingIntents,
+  AOSP contract corrected during e2e), the save flow (`SaveConfirmActivity`
+  via the in-process bounded/expiring/single-use `SaveRequestRegistry`),
+  `SharedVaultSession` (D-1314/D-1315), and the R-1301 security fix
+  (D-1318): caller verification — `BrowserVerifier.kt` (system-stamped
+  component + bundled browser allowlist `privileged_browsers.json` pinned
+  by SHA-256 + release signing-certificate match, checked on fill AND save
+  and re-checked in the auth activity), `docs/data/privileged-apps-source.json`
+  (verbatim Google gstatic source, SHA-256
+  700e3b9f574d12b354022b6424f8a5c2f0c45f8abdbdc3a135e39e8988a0f503),
+  `tools/build-browser-list.py`, `docs/privileged-browsers.md`, the manifest
+  `<queries>` list, and the debug-only test-browser exception (`src/debug`
+  asset + `TestBrowserActivity`) provably absent from release (CI
+  assembleRelease check). Plus `AutofillHostileAppTest` — the setWebDomain
+  attack reproduced pre-fix in CI run 52664817737 (hostile app offered
+  FILL_DATASET/AUTH_ROW) and blocked post-fix with a positive control —
+  per-field origin consistency and one-shot PendingIntents. Docs: decisions
+  D-1314/D-1315/D-1316/D-1318 added, R-1301 corrected (web scheme/domain
+  ARE app-provided; caller verification is the mitigation), risk rows
+  R-1314..R-1316 added, SPEC §12.3 updated.
+- **Merge:** squash-merged with the head pinned
+  (61c0c52daaeebb6d952504cfd3a19da3435ed3fe); every CI job green on the
+  head before the merge and nothing pushed to the branch between the green
+  runs and the merge.
+- **CI on main after the merge:** fully green — CI run 52698578466 (all 15
+  jobs incl. the 9 android emulator legs), CodeQL 52698578416, Security
+  52698578403.
+- **Post-merge follow-ups** (work-order Part A, draft PR #155, branch
+  fix/autofill-followups-a1-a5): A1 Silk allowlist correction (e443d15),
+  A2 signing-certificate history semantics (eeb3433, D-0627/R-1319), A3
+  real-browser emulator test, A4 two-page login fill plan (issue #154),
+  A5 these entries.
+
+## A3 — real-browser autofill test on the studge-p3 emulator (2027-01-01, branch fix/autofill-followups-a1-a5)
+
+- **Setup:** studge-p3 AVD (API 34 google_apis x86_64, `-memory 3584`), debug
+  build of this branch with the cargo-ndk `libstudge_core_ffi.so` (a fresh
+  worktree otherwise crashes on first core use — `UnsatisfiedLinkError`).
+  Real browsers installed without any account sign-in: Chrome 113.0.5672.136
+  (preinstalled, Google-signed; cert SHA-256 matches the allowlist pin) and
+  Firefox 162.0.2 from the official Mozilla archive (Mozilla Release
+  Engineering key `a78b62a5…19b04`, matches the allowlist). Autofill service
+  enabled system-wide (exact steps in docs/android-setup.md §6). Vault
+  onboarded with a throwaway account; all credentials FAKE
+  (`*.example.invalid`, `pw-pw-pw-pw-*`). Test pages served from the host via
+  `adb reverse tcp:8000 tcp:8000`.
+- **FILL — PASS (Firefox):** logcat
+  `fill request: hasOrigin=true userField=true passField=true unlocked=true matches=1 callerVerified=true decision=Fill`
+  (~130 ms response), system picker showed the matching dataset, tap filled
+  both fields (screenshots `step-a3-03/04`). A locked-vault attempt correctly
+  returned `decision=AuthRequired` with `callerVerified=true`.
+- **SAVE — PASS with one finding:** on an origin WITH a matching item, form
+  submit produced the system dialog "Save password to Studge Pass autofill?",
+  then `SaveConfirmActivity` (origin + editable username + masked password),
+  an unlock-to-save round trip when the vault auto-locked mid-flow, and the
+  new item appeared in the vault (screenshots `step-a3-05..07`; system logcat
+  `SaveUi: Showing save dialog` + `SaveConfirmActivity` launch via the
+  one-shot PendingIntent). **Finding (issue #156):** on an origin with NO
+  matching item the fill response is null (`NoMatches` → `onSuccess(null)`,
+  `AutofillResponseFactory` returns null when `added == 0`), so no SaveInfo
+  reaches the framework, `onSaveRequest` is never called
+  (`showSaveLocked: no saveInfo from service`) and the browser's own manager
+  prompts instead — first-time saves from a browser do not reach Studge Pass
+  today. Not fixed here (test-only task); direction proposed in #156.
+- **TWO-ORIGIN — PASS:** parent page on `http://localhost:8000/` (origin A)
+  embedding an iframe from `http://127.0.0.1:8000/` (origin B), vault holding
+  two localhost items and one 127.0.0.1 item. Parent field picker offered
+  exactly the two localhost datasets; iframe field picker offered exactly the
+  one 127.0.0.1 dataset; fills landed per field with no cross-contamination
+  (parent `demo.user@example.invalid` + 16-char password, iframe
+  `demo.iframe@example.invalid` + 18-char password, verified via a11y dump).
+  Logcat: parent tap `matches=2 callerVerified=true decision=Fill`, iframe tap
+  `matches=1 callerVerified=true decision=Fill` — Firefox stamps iframe fields
+  with their own web domain and the core matcher filters per origin
+  (screenshots `step-a3-08..10`).
+- **Chrome — NOT COMPLETED (honest):** Chrome 113 never sends fill requests to
+  the Android autofill framework (AutofillManager state stays UNKNOWN, zero
+  `onFillRequest` from Chrome across insecure-origin, secure-origin, empty-field
+  and password-field-tap attempts, force-stop/restart, and its save-password
+  toggle off). Chrome's framework integration ("Autofill services" setting)
+  arrived in 135+; 113 is the newest build installable without Play Store
+  sign-in (Google offers no official direct APK). Evidence: screenshots
+  `D:/dev/tmp/a3shots/a3-07..23`, logcat pulls `D:/dev/tmp/a3_logcat*.txt`.
+- **Browser-own-manager contamination found and cleaned:** Firefox's built-in
+  manager had silently saved the flow-1 localhost credentials and pre-filled
+  later pages; deleted the saved login and turned "Autofill in Firefox" off
+  (Settings > Passwords) before the two-origin run.
+- **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
+  (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
+  `a3_http.log`). User-facing steps: docs/android-setup.md §6.
