@@ -1,17 +1,19 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Badge, Banner, EmptyState, Input, ProgressBar, VaultListRow } from "@studge/design";
-import { KeyRound, Lock } from "lucide-react";
+import { Badge, Banner, EmptyState, HeroCard, IconButton, Input, ProgressBar, VaultListRow } from "@studge/design";
+import { Lock, Plus, Search } from "lucide-react";
 import type { ItemSummary } from "../lib/api";
-import { filterItems } from "../lib/state";
+import { vaultRows } from "../lib/state";
 
 export function VaultList({
   items,
   query,
   activeIndex,
+  selectedId,
   onQuery,
   onActiveIndex,
   onSelect,
+  onAdd,
   onKeyDown,
   clipboardSecondsLeft,
   clipboardField,
@@ -20,29 +22,40 @@ export function VaultList({
   items: ItemSummary[];
   query: string;
   activeIndex: number;
+  /** Item whose details are open in the right-hand column. */
+  selectedId: string | null;
   onQuery: (q: string) => void;
   onActiveIndex: (i: number) => void;
   onSelect: (id: string) => void;
+  onAdd: () => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
   clipboardSecondsLeft: number | null;
   clipboardField: string | null;
   clipboardTotal: number;
 }) {
   const { t } = useTranslation();
-  const visible = useMemo(() => filterItems(items, query), [items, query]);
-  // Only the first favourite gets the lime card: one feature per screen.
-  const featured = visible.findIndex((item) => item.favourite);
+  // Same split as the app keyboard handler: first favourite matching the
+  // query becomes the lime hero card and is not repeated in the list.
+  const { featured, rows } = useMemo(() => vaultRows(items, query), [items, query]);
   return (
     <section aria-label={t("vault.title")} className="sd-stack">
-      <Input
-        aria-label={t("vault.search")}
-        placeholder={t("vault.search")}
-        value={query}
-        onChange={(e) => onQuery(e.target.value)}
-        onKeyDown={onKeyDown}
-        autoFocus
-        style={{ paddingLeft: 36 }}
-      />
+      <div className="sd-row">
+        {/* Part L4: the magnifier sits INSIDE the field, as in the design. */}
+        <div className="sd-input-icon">
+          <Search size={16} aria-hidden="true" />
+          <Input
+            aria-label={t("vault.search")}
+            placeholder={t("vault.search")}
+            value={query}
+            onChange={(e) => onQuery(e.target.value)}
+            onKeyDown={onKeyDown}
+            autoFocus
+          />
+        </div>
+        <IconButton label={t("vault.add")} onClick={onAdd}>
+          <Plus size={18} />
+        </IconButton>
+      </div>
       {clipboardSecondsLeft !== null && clipboardField && (
         <Banner
           variant="info"
@@ -56,7 +69,19 @@ export function VaultList({
           />
         </Banner>
       )}
-      {visible.length === 0 ? (
+      {featured && (
+        <HeroCard
+          title={featured.title}
+          /* Part L5 / D-1320: user name for logins only. */
+          username={featured.kind === "login" ? featured.username ?? undefined : undefined}
+          favourite
+          pinnedLabel={t("vault.pinned")}
+          dots={featured.kind === "login"}
+          dotsLabel={t("vault.passwordHidden")}
+          onOpen={() => onSelect(featured.id)}
+        />
+      )}
+      {rows.length === 0 && !featured ? (
         items.length === 0 ? (
           <EmptyState
             icon={<Lock size={24} />}
@@ -73,7 +98,7 @@ export function VaultList({
           aria-label={t("vault.title")}
           onMouseLeave={() => onActiveIndex(-1)}
         >
-          {visible.map((item, i) => (
+          {rows.map((item, i) => (
             <div
               key={item.id}
               role="option"
@@ -82,17 +107,19 @@ export function VaultList({
             >
               <VaultListRow
                 title={item.title}
-                subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
-                selected={i === activeIndex}
-                feature={i === featured}
+                /* Part L5 / D-1320: user name for logins only; every other
+                   kind keeps its kind label (no other field is added). */
+                subtitle={
+                  item.kind === "login" && item.username
+                    ? item.username
+                    : t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })
+                }
+                selected={item.id === selectedId || i === activeIndex}
                 dots={item.kind === "login"}
                 dotsLabel={t("vault.passwordHidden")}
                 onClick={() => onSelect(item.id)}
                 trailing={
-                  <>
-                    {item.favourite && <Badge tone="accent">{t("vault.pinned")}</Badge>}
-                    <KeyRound size={16} className="sd-muted" aria-hidden="true" />
-                  </>
+                  item.favourite ? <Badge tone="accent">{t("vault.pinned")}</Badge> : undefined
                 }
               />
             </div>

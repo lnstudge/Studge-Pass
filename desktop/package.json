@@ -8,7 +8,9 @@
     "lint": "tsc --noEmit && eslint .",
     "test": "vitest run",
     "tauri": "tauri",
-    "playwright": "playwright test"
+    "playwright": "playwright test",
+    "build:preview": "vite build --mode preview",
+    "verify:no-mocks": "node scripts/verify-no-mocks-in-release.mjs"
   },
   "dependencies": {
     "@studge/design": "workspace:*",

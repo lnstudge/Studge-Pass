@@ -146,13 +146,39 @@ pub struct Status {
     pub rejected_ops: usize,
 }
 
-/// Serializable, secret-free item summary.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Serializable item summary. Carries the user name for LOGINS only
+/// (D-1320) — private data like the title, never logged: the manual Debug
+/// impl redacts it. No other field is added to the summary.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItemSummary {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub favourite: bool,
+    /// User name for logins only; None for every other kind (D-1320).
+    pub username: Option<String>,
+}
+
+impl std::fmt::Debug for ItemSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemSummary")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("title", &self.title)
+            .field("favourite", &self.favourite)
+            .field("username", &self.username.as_ref().map(|_| "****"))
+            .finish()
+    }
+}
+
+/// The summary's user name: logins only (D-1320). Private data — callers
+/// must never log it; the frontend clears it on lock with the list.
+fn summary_username(item: &Item) -> Option<String> {
+    if item.kind() == ItemKind::Login {
+        item.field("username").map(|v| v.to_string())
+    } else {
+        None
+    }
 }
 
 /// Serializable init result. The Secret Key is shown exactly once here (the
@@ -436,7 +462,8 @@ pub fn status(state: &AppState) -> Status {
     }
 }
 
-/// `list`: summaries only — never includes field values.
+/// `list`: summaries only — the user name for logins (D-1320), never any
+/// secret field value.
 pub fn list(state: &AppState) -> Result<Vec<ItemSummary>, ApiError> {
     let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     let session = guard.as_ref().ok_or(ApiError::Locked)?;
@@ -448,6 +475,7 @@ pub fn list(state: &AppState) -> Result<Vec<ItemSummary>, ApiError> {
             kind: item.kind().as_str().to_string(),
             title: item.field("title").unwrap_or("(untitled)").to_string(),
             favourite: item.favourite(),
+            username: summary_username(item),
         })
         .collect())
 }
@@ -890,6 +918,7 @@ pub fn add_item(state: &AppState, input: ItemInput) -> Result<ItemSummary, ApiEr
         kind: item.kind().as_str().to_string(),
         title: item.field("title").unwrap_or("(untitled)").to_string(),
         favourite: item.favourite(),
+        username: summary_username(&item),
     })
 }
 
@@ -921,6 +950,7 @@ pub fn update_item(
         kind: item.kind().as_str().to_string(),
         title: item.field("title").unwrap_or("(untitled)").to_string(),
         favourite: item.favourite(),
+        username: summary_username(&item),
     })
 }
 
@@ -2781,5 +2811,68 @@ mod tests {
             "its child is orphaned too (UnknownParent)"
         );
         assert_eq!(dag2.len(), 1, "only the genesis loads without records");
+    }
+}
+
+#[cfg(test)]
+mod summary_username_tests {
+    //! D-1320 / Part L5: the list summary carries the user name for logins
+    //! only, and Debug never prints it.
+    use super::*;
+
+    fn item(kind: ItemKind, username: Option<&str>) -> Item {
+        let now = Timestamp::now().expect("timestamp");
+        let mut item = Item::new([7u8; 16], [9u8; 16], kind, now.clone()).expect("item");
+        item.set_field("title", "Demo", &now).expect("title");
+        if let Some(name) = username {
+            item.set_field("username", name, &now).expect("username");
+        }
+        item
+    }
+
+    #[test]
+    fn username_is_carried_for_logins_only() {
+        let login = item(ItemKind::Login, Some("user@demo.example"));
+        assert_eq!(
+            summary_username(&login).as_deref(),
+            Some("user@demo.example")
+        );
+        // A login without a user name yields None (the row falls back to the
+        // kind label).
+        assert_eq!(summary_username(&item(ItemKind::Login, None)), None);
+        // Every other kind yields None even before any field is considered.
+        for kind in [
+            ItemKind::Passkey,
+            ItemKind::SecureNote,
+            ItemKind::Card,
+            ItemKind::Identity,
+            ItemKind::SshKey,
+        ] {
+            assert_eq!(
+                summary_username(&item(kind, None)),
+                None,
+                "kind {:?} must not carry a user name",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn debug_redacts_the_user_name() {
+        let login = item(ItemKind::Login, Some("user@demo.example"));
+        let summary = ItemSummary {
+            id: hex(&[7u8; 16]),
+            kind: "login".to_string(),
+            title: "Demo".to_string(),
+            favourite: false,
+            username: summary_username(&login),
+        };
+        let dbg = format!("{:?}", summary);
+        assert!(
+            !dbg.contains("user@demo.example"),
+            "Debug must not leak the user name: {}",
+            dbg
+        );
+        assert!(dbg.contains("****"), "redaction marker missing: {}", dbg);
     }
 }

@@ -112,6 +112,18 @@
   border-color: var(--color-accent-text);
 }
 .sd-input[aria-invalid="true"], .sd-select-trigger[aria-invalid="true"] { border-color: var(--color-critical); }
+
+/* Part L4 (2026-12-30): search field with the magnifier INSIDE the field,
+   as in the design (figma VaultList__vault / App__vault). The icon is
+   decorative (aria-hidden); the input keeps its own accessible name. */
+.sd-input-icon { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
+.sd-input-icon > svg {
+  position: absolute;
+  left: var(--space-3);
+  color: var(--color-fg-muted);
+  pointer-events: none;
+}
+.sd-input-icon > .sd-input { padding-left: var(--space-10); }
 /* E1: on a raised surface (card, dialog, sheet) the field is filled with the
    page background so it stays visible (figma: field inside the white Sheet has
    fill #F5F5F1, the page background). */
@@ -436,6 +448,17 @@
    generated monograms — never fetched site logos (privacy rule). */
 .sd-vault-row .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
 
+/* Part L4 (2026-12-30): narrow rows must not cut names off early when a
+   trailing badge is present. Measured at the 360px extension-popup width:
+   the "Flight bookings" title needed 111px but received 95px (rendered
+   "Flight booki..."). Inside a narrow list the row tightens its gaps,
+   inline padding and badge padding so the name keeps the room; every value
+   is a token. Covered by visual/narrow-rows.spec.ts. */
+@container (max-width: 360px) {
+  .sd-vault-row { gap: var(--space-2); padding-inline: var(--space-2); }
+  .sd-vault-row .sd-badge { padding-inline: var(--space-1); }
+}
+
 /* One rounded panel with inset dividers, as in Studge 2FA. Children are the
    rows themselves or role wrappers around them. */
 .sd-list {
@@ -445,6 +468,10 @@
   border-radius: var(--radius-l);
   border: 1px solid var(--color-line);
   background: var(--color-bg-raised);
+  /* Part L4: query container for the narrow-row rule below. The popup
+     stories set their width on a wrapper div, so a viewport media query
+     would not fire there — the query keys on the list's own width. */
+  container-type: inline-size;
 }
 .sd-list > * { position: relative; }
 .sd-list > * + *::before {
@@ -712,4 +739,169 @@
   gap: var(--space-3);
   flex: 1;
   min-width: 0;
+}
+
+/* ── Desktop app frame (Part L, figma desktop/VaultList__vault 1280x820) ──
+ * Side menu 236px | middle column 402px | details column fills the rest.
+ * 1px dividers between columns. Below 1024px the details open INSTEAD of
+ * the middle column (data-detail-open on .sd-frame). Tokens only. */
+.sd-frame {
+  display: grid;
+  grid-template-columns: 236px 402px minmax(0, 1fr);
+  height: 100dvh;
+  background: var(--color-bg);
+  color: var(--color-fg);
+}
+.sd-frame--single { grid-template-columns: 236px minmax(0, 1fr); }
+.sd-frame-side {
+  border-right: 1px solid var(--color-line);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.sd-frame-main {
+  border-right: 1px solid var(--color-line);
+  min-width: 0;
+  overflow-y: auto;
+  padding: var(--space-6) var(--space-5);
+}
+.sd-frame--single .sd-frame-main { border-right: none; }
+.sd-frame-detail {
+  min-width: 0;
+  overflow-y: auto;
+  padding: var(--space-8);
+}
+
+/* Side menu: logo on top, nav entries, footer (lock) pinned to the bottom. */
+.sd-side-menu {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-height: 100%;
+  padding: var(--space-6) var(--space-5);
+}
+.sd-side-menu-logo { padding: 0 var(--space-1); }
+/* No display property here: the theme rules (.sd-logo-dark/.sd-logo-light)
+ * must keep control of which logo image is visible. */
+.sd-side-menu-logo img { height: 44px; width: auto; }
+.sd-side-menu-nav { display: flex; flex-direction: column; gap: var(--space-1); }
+.sd-side-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 48px;
+  padding: var(--space-3) var(--space-4);
+  border: none;
+  border-radius: var(--radius-field);
+  background: none;
+  font: inherit;
+  color: var(--color-fg);
+  text-align: left;
+  cursor: pointer;
+}
+.sd-side-menu-item:hover { background: var(--color-bg-sunken); }
+.sd-side-menu-item[aria-current="page"] {
+  background: var(--color-accent);
+  color: var(--color-accent-fg);
+  font-weight: var(--font-weight-semibold);
+}
+.sd-side-menu-item:focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
+.sd-side-menu-icon { display: inline-flex; flex: none; }
+.sd-side-menu-label { min-width: 0; overflow-wrap: break-word; }
+.sd-side-menu-footer { margin-top: auto; padding-top: var(--space-4); }
+
+/* Back-to-list button: only in narrow windows (details replace the list). */
+.sd-frame-back { display: none; }
+
+/* Details column (right-hand pane). */
+.sd-detail-pane { display: flex; flex-direction: column; gap: var(--space-5); max-width: 580px; }
+.sd-detail-pane-head { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); text-align: center; }
+/* Part L4 (2026-12-30): the detail-pane tile is white with dark letters in
+   BOTH themes, like the row and hero-card tiles (design export: #FFFFFF
+   tile, also in dark). Letters stay locally generated monograms — never
+   fetched site logos (privacy rule). */
+.sd-detail-pane-head .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
+.sd-detail-pane-title {
+  margin: var(--space-2) 0 0;
+  font-size: var(--font-size-pane-title);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--font-letter-spacing-tight);
+  overflow-wrap: break-word;
+  max-width: 100%;
+}
+.sd-detail-pane-sub { margin: 0; color: var(--color-fg-muted); font-size: var(--font-size-md); overflow-wrap: break-word; max-width: 100%; }
+.sd-detail-pane-fields { display: flex; flex-direction: column; gap: var(--space-4); }
+.sd-detail-field { display: flex; flex-direction: column; gap: var(--space-2); }
+.sd-detail-field-label { color: var(--color-fg-muted); font-size: var(--font-size-sm); }
+.sd-detail-field-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 54px;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  background: var(--color-bg-raised);
+  border-radius: var(--radius-field);
+}
+.sd-detail-field-value { min-width: 0; overflow-wrap: break-word; font-size: var(--font-size-md); }
+.sd-password-dots-inline { letter-spacing: 0.12em; user-select: none; white-space: nowrap; }
+.sd-detail-field-actions { display: inline-flex; flex: none; }
+.sd-detail-options {
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg-raised);
+  border-radius: var(--radius-l);
+  overflow: hidden;
+}
+.sd-detail-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 59px;
+  padding: var(--space-3) var(--space-4);
+  border: none;
+  border-bottom: 1px solid var(--color-line);
+  background: none;
+  font: inherit;
+  color: var(--color-fg);
+  text-align: left;
+  cursor: pointer;
+}
+.sd-detail-option:last-child { border-bottom: none; }
+button.sd-detail-option:hover { background: var(--color-bg-sunken); }
+.sd-detail-option:focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: -2px; }
+.sd-detail-option--static { cursor: default; }
+.sd-detail-option-label { flex: none; }
+.sd-detail-option-value {
+  margin-left: auto;
+  min-width: 0;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sd-detail-option-url {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: right;
+}
+.sd-detail-option-chevron { flex: none; color: var(--color-fg-muted); }
+.sd-detail-urls { display: flex; flex-direction: column; gap: var(--space-1); }
+.sd-detail-copy-secret { width: 100%; justify-content: center; }
+.sd-detail-actions { display: flex; gap: var(--space-3); justify-content: center; }
+
+/* Narrow windows (below 1024px, down to the 760px minimum): the details
+ * open instead of the list; the back button appears in the details column. */
+@media (max-width: 1023px) {
+  .sd-frame { grid-template-columns: 236px minmax(0, 1fr); }
+  .sd-frame-main { border-right: none; }
+  .sd-frame[data-detail-open="true"] .sd-frame-main { display: none; }
+  .sd-frame[data-detail-open="false"] .sd-frame-detail { display: none; }
+  .sd-frame-back { display: block; }
+  .sd-detail-pane { max-width: none; }
 }

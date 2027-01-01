@@ -7,6 +7,7 @@ import { VaultListRow } from "../src/components/VaultListRow";
 import { PasswordField } from "../src/components/PasswordField";
 import { MonogramAvatar } from "../src/components/MonogramAvatar";
 import { Badge, Banner, EmptyState } from "../src/components/Feedback";
+import { AppFrame, DetailPane, SideMenu } from "../src/components/AppFrame";
 
 const PAYLOAD = '<img src=x onerror=window.__xss=1>';
 const PAYLOAD_ATTR = '" autofocus onfocus="window.__xss2=1';
@@ -47,5 +48,72 @@ describe("XSS: item fields render as text only", () => {
     );
     expect(document.querySelector("img")).toBeNull();
     expect(screen.getAllByText(PAYLOAD).length).toBeGreaterThanOrEqual(2);
+  });
+
+  // Part L: the new frame components render attacker-controlled item data
+  // (title, subtitle, field labels/values, urls, nav labels) as inert text.
+  it("DetailPane renders item fields, urls and title as text only", () => {
+    (window as unknown as { __xss?: number }).__xss = 0;
+    render(
+      <DetailPane
+        title={PAYLOAD}
+        subtitle={PAYLOAD_ATTR}
+        fields={[
+          { name: "username", label: PAYLOAD_ATTR, secret: false, value: PAYLOAD },
+          { name: "password", label: "Password", secret: true, value: null },
+        ]}
+        urls={[PAYLOAD, PAYLOAD_ATTR]}
+        hasTotp
+        totp={null}
+        revealed={null}
+        onReveal={() => {}}
+        onCopy={() => {}}
+        onTotp={() => {}}
+        onEdit={() => {}}
+        onDelete={() => {}}
+        labels={{
+          back: "Back",
+          edit: "Edit",
+          delete: "Delete",
+          reveal: "Reveal",
+          hide: "Hide",
+          copy: "Copy",
+          copySecret: "Copy password",
+          oneTimeCode: "One-time code",
+          website: "Website",
+          urls: "URLs",
+          hidden: "Password hidden",
+          codeHidden: "Code hidden",
+        }}
+      />,
+    );
+    expect(document.querySelector("img")).toBeNull();
+    expect(document.querySelector("script")).toBeNull();
+    expect((window as unknown as { __xss?: number }).__xss).toBe(0);
+    // The literal payload strings are present as text, not parsed.
+    expect(screen.getAllByText(PAYLOAD).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("SideMenu and AppFrame render labels as text only", () => {
+    render(
+      <AppFrame
+        side={
+          <SideMenu
+            logo={<span>logo</span>}
+            label={PAYLOAD_ATTR}
+            items={[{ id: "x", label: PAYLOAD, icon: <span>i</span>, onClick: () => {} }]}
+          />
+        }
+        main={<p>{PAYLOAD}</p>}
+        detail={<p>{PAYLOAD_ATTR}</p>}
+        detailOpen
+        mainLabel={PAYLOAD_ATTR}
+        detailLabel={PAYLOAD}
+      />,
+    );
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.getAllByText(PAYLOAD).length).toBeGreaterThanOrEqual(2);
+    // data-detail-open is a fixed boolean string, never user input.
+    expect(document.querySelector(".sd-frame")?.getAttribute("data-detail-open")).toBe("true");
   });
 });

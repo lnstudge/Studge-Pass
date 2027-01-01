@@ -3,23 +3,25 @@
     "name": "Studge Pass"
   },
   "nav": {
+    "label": "Sections",
     "vault": "Vault",
     "devices": "Devices",
     "settings": "Settings",
     "import": "Import",
     "generator": "Generator",
-    "health": "Health",
+    "health": "Vault health",
     "share": "Share",
     "recovery": "Recovery"
   },
   "vault": {
     "title": "Vault",
-    "search": "Search items…",
+    "search": "Search your vault",
     "empty": "No items yet",
     "emptyText": "Add one from the editor, or import from another manager. Everything is encrypted on this device first.",
     "add": "Add item",
     "pinned": "Pinned",
     "passwordHidden": "Password hidden",
+    "selectItem": "Select an item to see its details.",
     "noResults": "No items match “{{query}}”",
     "kinds": {
       "login": "Login",
@@ -32,14 +34,22 @@
   "detail": {
     "back": "Back",
     "edit": "Edit",
+    "editFull": "Edit {{kind}}",
     "delete": "Delete",
     "reveal": "Reveal",
+    "hide": "Hide",
     "copy": "Copy",
     "copied": "Copied — clipboard clears in {{seconds}}s",
     "totp": "TOTP",
     "urls": "URLs",
     "tags": "Tags",
-    "deleteConfirm": "Delete this item on every synced device?"
+    "deleteConfirm": "Delete this item on every synced device?",
+    "paneLabel": "Item details",
+    "copySecret": "Copy {{field}}",
+    "password": "Password",
+    "oneTimeCode": "One-time code",
+    "website": "Website",
+    "codeHidden": "One-time code hidden"
   },
   "editor": {
     "new": "New item",

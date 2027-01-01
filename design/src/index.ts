@@ -31,6 +31,8 @@ export type { HeroCardProps } from "./components/HeroCard";
 export { ScoreRing, ProgressBar } from "./components/ScoreRing";
 export { HealthDashboard } from "./components/HealthDashboard";
 export type { HealthDashboardProps, HealthReportView, HealthItemView, HealthActionView, HealthRootView } from "./components/HealthDashboard";
+export { AppFrame, SideMenu, DetailPane } from "./components/AppFrame";
+export type { SideMenuItem, DetailPaneField, DetailPaneLabels } from "./components/AppFrame";
 export { QrCode } from "./components/QrCode";
 export type { QrCodeProps } from "./components/QrCode";
 export { SafetyCodePanel, InviteCard, MembersList, KtLogViewer } from "./components/Sharing";
