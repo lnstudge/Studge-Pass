@@ -1575,7 +1575,9 @@ useless without a second guardian. A guardian who is compromised contributes
 one share; two colluding guardians can recover — that is the design (R-1203).
 The printed kit is the weakest link against physical theft (R-0109, R-1208).
 The relay-forged request is the attack the summary missed: §10.7's confirmation
-code is the defense (R-1201).
+code is the defense (R-1201) — but note the 2026-12-27 correction in §10.7:
+the old 10-digit code did NOT stop a grinding relay; only the approved
+25-digit design does, and R-1201 stays open until it is built.
 
 ### 10.6 The recovery policy
 
@@ -1610,13 +1612,31 @@ code = decimal( BE_uint64( XOF("studge/v1/recovery-confirm" || canonical_cbor(re
                 mod 10^10 )
 ```
 
-rendered as 10 digits with leading zeros, where XOF is BLAKE3-XOF. 10 digits ≈
-2^33.2 — enough for a one-shot binding: each request is displayed once and can
-be approved at most once per guardian, and the code is computed locally on both
-sides and **never sent to the relay**. The owner reads it to each guardian out
-of band (phone or in person); the guardian's client refuses to approve until
-the guardian has typed the matching code (constant-time compare, §10.8). There
-is no auto-approve path.
+rendered as 10 digits with leading zeros, where XOF is BLAKE3-XOF.
+
+**Corrected 2026-12-27 (founder decision; R-1201 stays "Not mitigated" until
+built).** 10 digits ≈ 2^33.2 is **not** enough: the code is an unkeyed hash of
+a request the relay can read, so a malicious relay can grind a forged request
+whose code collides with the one the owner reads out (measured: the first 6
+digits fall in under 3 seconds on one core; the full 10^10 space takes hours,
+well inside the 72-hour window). The approved replacement, to be implemented
+with the recovery work and REQUIRED before real users:
+
+```
+code = decimal( BE_uint128( XOF("studge/v1/recovery-confirm-v2" || canonical_cbor(request))[0..16] )
+                mod 10^25 )
+```
+
+rendered as **25 digits in 5 groups of 5** (zero-padded). No secret and no
+commit step: forging needs about 10^25 tries (≈300,000 years at 10^12 tries/s)
+and stays safe even if the relay learns the code. Kept rules: typed by the
+guardian, constant-time compare (§10.8), no auto-approve, never sent to the
+relay, one approval per guardian, the 72-hour window; a typing mistake lets
+the guardian try again and does not cancel the request; the expected code is
+never shown on the guardian's screen. Tests with the implementation: known
+answer; a changed value in every field; a forged request; 24- and 26-digit
+codes refused; old 10-digit codes refused. (The label registry entry above
+gains `studge/v1/recovery-confirm-v2` when this is built.)
 
 ### 10.8 Approval
 
