@@ -1793,3 +1793,72 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   `KT_LOG_PUBLIC_KEY` constant in `core/src/kt.rs` with its public key so
   clients verify STH signatures against the real log (D-1105, R-1101).
 
+
+## Merged: PR #149 — F1 hash-order replay test determinism (squash 64a7626c8450d06233cc3b2bd514c5084699da5b, 2026-12-30)
+
+- **What shipped:** `core/src/share/ops.rs` only (+55/−72). The F1 test
+  (`f1_membership_replay_uses_dag_order_not_hash_order`, from #142) ground one
+  op_id byte over the bounded range 1..=255 and took the first hash below the
+  previous one; every `build_membership_op` seals the payload with a fresh
+  random OsRng nonce, so each candidate hash is independent uniform — when the
+  previous hash happened to be small, no candidate qualified and the test
+  panicked ("ground mop2"/"ground mop3"), a ~1% random flake seen in CI run
+  52650135818 (job 162933116240, windows-latest) on code identical to main.
+- **Fix:** the construction now targets disjoint descending hash ranges by
+  first byte (h1[0] >= 0x80, h2[0] in [0x40,0x80), h3[0] < 0x40) with an
+  unbounded counter grind (expected <= 4 tries per stage), so h1 > h2 > h3
+  holds by construction and the search can never exhaust. Every assertion
+  kept — the ordering assert, part 1's MembershipRollback rejection of
+  same-ops hash-order replay, part 2's DAG-order replay reaching epoch 4.
+  Nothing skipped, weakened or retried.
+- **Evidence:** the original test failed at random on run 82 of 400 (panic
+  "ground mop3" at core/src/share/ops.rs:772; log D:/dev/tmp/f1_repro.log);
+  the fixed test passed 200 consecutive runs (log
+  D:/dev/tmp/f1_verify_final.log); full studge-core lib suite 430 passed /
+  0 failed, clippy -D warnings clean, fmt clean.
+- **Merge:** squash-merged with the head pinned
+  (393692fea54226cc0cac9042c29c544a628b1c4c), all CI green on the head
+  before the merge.
+- **CI on main after the merge:** fully green — CI run 52695032918 (all 7
+  jobs success), CodeQL 52695032931, Security 52695032948.
+
+## Merged: PR #109 — Phase 13b Android autofill + R-1301 caller-verification fix (squash 5546a4c0a303b7b9d90e35cd25d299661293ff6d, 2026-12-30)
+
+- **What shipped** (51 files, +8998/−32): the phase-13b autofill service
+  (`StudgeAutofillService`, the only new exported component, guarded by
+  `BIND_AUTOFILL_SERVICE`) with browser web-origin fill (origin only from
+  framework structure data, matched in Rust core via `matches_for_url`,
+  PSL-aware and scheme-bound), inline suggestions on API 30+ keyboards
+  (androidx.autofill 1.1.0 pinned), the locked-vault auth flow
+  (`AutofillAuthActivity`, not exported, one-shot immutable PendingIntents,
+  AOSP contract corrected during e2e), the save flow (`SaveConfirmActivity`
+  via the in-process bounded/expiring/single-use `SaveRequestRegistry`),
+  `SharedVaultSession` (D-1314/D-1315), and the R-1301 security fix
+  (D-1318): caller verification — `BrowserVerifier.kt` (system-stamped
+  component + bundled browser allowlist `privileged_browsers.json` pinned
+  by SHA-256 + release signing-certificate match, checked on fill AND save
+  and re-checked in the auth activity), `docs/data/privileged-apps-source.json`
+  (verbatim Google gstatic source, SHA-256
+  700e3b9f574d12b354022b6424f8a5c2f0c45f8abdbdc3a135e39e8988a0f503),
+  `tools/build-browser-list.py`, `docs/privileged-browsers.md`, the manifest
+  `<queries>` list, and the debug-only test-browser exception (`src/debug`
+  asset + `TestBrowserActivity`) provably absent from release (CI
+  assembleRelease check). Plus `AutofillHostileAppTest` — the setWebDomain
+  attack reproduced pre-fix in CI run 52664817737 (hostile app offered
+  FILL_DATASET/AUTH_ROW) and blocked post-fix with a positive control —
+  per-field origin consistency and one-shot PendingIntents. Docs: decisions
+  D-1314/D-1315/D-1316/D-1318 added, R-1301 corrected (web scheme/domain
+  ARE app-provided; caller verification is the mitigation), risk rows
+  R-1314..R-1316 added, SPEC §12.3 updated.
+- **Merge:** squash-merged with the head pinned
+  (61c0c52daaeebb6d952504cfd3a19da3435ed3fe); every CI job green on the
+  head before the merge and nothing pushed to the branch between the green
+  runs and the merge.
+- **CI on main after the merge:** fully green — CI run 52698578466 (all 15
+  jobs incl. the 9 android emulator legs), CodeQL 52698578416, Security
+  52698578403.
+- **Post-merge follow-ups** (work-order Part A, draft PR #155, branch
+  fix/autofill-followups-a1-a5): A1 Silk allowlist correction (e443d15),
+  A2 signing-certificate history semantics (eeb3433, D-0627/R-1319), A3
+  real-browser emulator test, A4 two-page login fill plan (issue #154),
+  A5 these entries.
