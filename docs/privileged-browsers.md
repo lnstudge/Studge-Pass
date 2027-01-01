@@ -31,14 +31,15 @@ comes from). Work-order step A2, founder decision 2026-12-30.
 ## What the app bundles and how it is protected
 
 - `android/app/src/main/assets/privileged_browsers.json` — the
-  release-filtered list the app actually loads (56 browser packages,
-  63 release signatures).
+  release-filtered list the app actually loads (57 browser packages,
+  65 release signatures).
 - **SHA-256 of the bundled file:**
-  `42d64a0a6338d37affeebf1b7fe7398d19c1b6f2ffd11a5664eb3ce13f7d26b4`,
+  `9f5c154e77af46a07f1bc7346a569cafa4a37ee7f8d5377a4499a6e2e1b633db`,
   pinned as `BrowserVerifier.PINNED_LIST_SHA256`; the verifier refuses the
   list on any mismatch (fail closed), and `BrowserVerifierTest` re-hashes
   the repo file against the pin on every `testDebugUnitTest` run (CI tamper
-  check).
+  check). Previous pin (56 packages, before the A1 Silk correction):
+  `42d64a0a6338d37affeebf1b7fe7398d19c1b6f2ffd11a5664eb3ce13f7d26b4`.
 - **Never loaded at run time from the network** — the asset is bundled in
   the APK; core makes no network calls (repo rule 9).
 - Regeneration: `python3 tools/build-browser-list.py` (fails if the source
@@ -53,7 +54,7 @@ marked `userdebug`, entries that are not browsers (Google Play services,
 remote desktop, FIDO or credential clients), and anything the maintainer is
 not sure is a browser. Nothing was added that is not in the source file.
 
-### Excluded packages (27 of 83) with reasons
+### Excluded packages (26 of 83) with reasons
 
 Debug / test packages:
 
@@ -79,36 +80,37 @@ Not browsers:
 | com.microsoft.rdc.androidx | Microsoft Remote Desktop client |
 | com.fido.fido2client | FIDO2 credential client, not a browser |
 | com.oplus.credential | OPPO/OnePlus credential service, not a browser |
-| com.amazon.cloud9 | AWS Cloud9 cloud IDE client; not a web browser |
 
-Unsure whether it is a real user-facing web browser (left out per the
-founder's if-unsure rule):
+Not verified as shipping user-facing browsers (A1 re-review 2026-12-31;
+left out per the founder's if-unsure rule — entries marked "real browser"
+appear to be genuine user-facing browsers and are listed here for founder
+review, not added without a founder decision):
 
 | package | reason |
 | --- | --- |
-| org.mozilla.reference.browser | Mozilla reference/demo browser app, not a shipping user browser |
-| com.zoho.primeum.stable | unsure what this Zoho app is |
-| com.wsapp.browser | unsure what this app is |
-| io.github.jqssun.helium | unsure whether this is a user-facing web browser |
-| com.browser.red | unsure what this app is |
-| com.keepbrowser | unsure what this app is |
-| com.mushgach.browser | unsure what this app is |
-| com.netskope.browser | enterprise security vendor; unsure it is a user-facing web browser |
-| com.norton.neo | unsure whether this is a user-facing web browser |
-| org.barebrowser | unsure whether this is a user-facing web browser |
-| com.ddu.browser.oversea | obscure regional browser; unsure -> left out per rule |
+| org.mozilla.reference.browser | Mozilla Reference Browser — developer reference implementation / technology preview (mozilla-mobile/reference-browser), not a shipping consumer browser |
+| com.zoho.primeum.stable | Ulaa Browser by Zoho — real consumer browser on Google Play; not added without founder review |
+| com.wsapp.browser | WS Browser: Fast & Lightweight (Devwsapp) — small browser on Google Play; not added without founder review |
+| io.github.jqssun.helium | Helium Browser (renamed Titanium Browser) by jqssun — community open-source Vanadium/Chromium build; not added without founder review |
+| com.browser.red | package now lists "Private Browser: Incognito App" on Google Play; the original Red Browser was removed from Play in Dec 2023 — provenance unclear |
+| com.keepbrowser | Keep Browser: Tree Tabs (RSA TECHNOLOGIES) — real browser on Google Play; not added without founder review |
+| com.mushgach.browser | The Supervisor Browser — kosher filtered browser for the ultra-Orthodox Jewish public; niche regional browser, not added without founder review |
+| com.netskope.browser | Netskope Enterprise Browser — corporate policy-enforced browser distributed via EMM/MDM; enterprise-managed, not added without founder review |
+| com.norton.neo | Norton Neo Secure Browser + VPN (Gen Digital) — real consumer browser on Google Play; not added without founder review |
+| org.barebrowser | Bare — small open-source de-Googled Chromium build for Android; not added without founder review |
+| com.ddu.browser.oversea | DDU Browser — international build of Baidu's DU Browser; regional browser, not added without founder review |
 
-### userdebug signatures dropped from kept packages (12)
+### userdebug signatures dropped from kept packages (13)
 
 `com.android.chrome`, `org.chromium.chrome`, `com.sec.android.app.sbrowser`,
 `com.sec.android.app.sbrowser.beta`, `io.island.Island`,
 `io.island.IslandCanary`, `io.island.IslandBeta`, `io.island.island.intune`,
 `io.island.island.canary.intune`, `io.island.island.beta.intune`,
-`net.quetta.browser`, `ai.perplexity.comet` — each kept with its
-`release` signature(s) only. (Exact fingerprints are printed by
+`net.quetta.browser`, `ai.perplexity.comet`, `com.amazon.cloud9` — each kept
+with its `release` signature(s) only. (Exact fingerprints are printed by
 `tools/build-browser-list.py`.)
 
-### Kept packages (56)
+### Kept packages (57)
 
 Chrome (stable/beta/dev/canary), Chromium, Firefox (stable/beta/focus/
 aurora/rocket/fenix/focus beta/focus nightly/klar), Edge
@@ -116,8 +118,30 @@ aurora/rocket/fenix/focus beta/focus nightly/klar), Edge
 (stable/snapshot), AOSP Browser, Samsung Internet (stable/beta), Yandex
 (stable/beta/alpha/corp/canary), Talon (stable/beta/intune), DuckDuckGo,
 Naver Whale, HeyTap Browser, Island (stable/canary/beta/intune variants),
-Quetta, Seznam, Opera Mini (stable/beta), Perplexity Comet, Waterfox,
+Quetta, Seznam, Opera Mini (stable/beta), Perplexity Comet, **Amazon Silk**
+(A1 correction, see below), Waterfox,
 Opera (stable/beta), Aloha (both packages), Puffin Secure Browser, Aerium.
+
+### A1 correction (2026-12-31): com.amazon.cloud9 is Amazon Silk
+
+`com.amazon.cloud9` was excluded as "AWS Cloud9 cloud IDE client". That was
+wrong: it is the package name of **Amazon's Silk browser**. Evidence:
+
+- APKMirror lists "Amazon Silk - Web Browser" by Amazon Mobile LLC under
+  this package (apkmirror.com/apk/amazon-mobile-llc/silk-browser/);
+  APKPure lists "Silk Browser" as com.amazon.cloud9; the Google Play
+  listing is play.google.com/store/apps/details?id=com.amazon.cloud9.
+- The Google source file itself carries two `release` fingerprints plus one
+  `userdebug` signature for this package — the pattern of a shipping
+  browser with more than one release track, not an IDE client.
+
+It is now allowlisted with its two release fingerprints from the same
+source file (the userdebug signature stays excluded). All derived artifacts
+were updated together: the bundled asset (new SHA-256 pinned in
+`BrowserVerifier.kt`, old pin recorded above), the manifest `<queries>`
+list, this document, `tools/build-browser-list.py`, and
+`BrowserVerifierTest` (which now asserts Silk is present with exactly its
+release fingerprints).
 
 ## Debug-only test-browser exception
 
