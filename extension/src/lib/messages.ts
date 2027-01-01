@@ -3,11 +3,13 @@
 // inbound message is validated on sender.id / sender.tab / sender.frameId /
 // sender.origin before any action; a frame only ever receives secrets for
 // its own origin, and only after the origin was matched against the vault
-// by Rust core.
+// by Rust core. Content-script messages (form-detected, form-submitted)
+// carry NO origin field: the worker derives the origin exclusively from the
+// browser's sender data (senderOrigin), never from the message body.
 
 export type Msg =
-  | { type: "form-detected"; origin: string; frameId: number; form: FormInfo }
-  | { type: "form-submitted"; origin: string; frameId: number; form: FormInfo }
+  | { type: "form-detected"; frameId: number; form: FormInfo }
+  | { type: "form-submitted"; frameId: number; form: FormInfo }
   | { type: "get-context" }
   | { type: "fill"; itemId: string; confirmCrossOrigin?: boolean; tabId?: number; frameId?: number }
   | { type: "save-pending" }

@@ -9,11 +9,12 @@ import { allForms, bestLoginForm, detectEmailOnlyForm, detectForm, fillForm } fr
 import type { FormInfo, Msg } from "./lib/messages";
 import { fromWire, toWire } from "./lib/webauthn";
 
-const origin = location.origin;
 document.documentElement.dataset.studgeCs = "1";
 
 function report(type: "form-detected" | "form-submitted", form: FormInfo): void {
-  const msg: Msg = { type, origin, frameId: window === window.top ? 0 : -1, form };
+  // No origin in the body: the worker derives it from the browser's sender
+  // data (senderOrigin), never from page-controlled message content.
+  const msg: Msg = { type, frameId: window === window.top ? 0 : -1, form };
   // frameId is filled in by the browser on the sender side; we send what we
   // know and let the worker read sender.frameId (authoritative).
   void browser.runtime.sendMessage(msg).catch(() => undefined);
