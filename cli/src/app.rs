@@ -28,7 +28,15 @@ impl App {
         })
     }
 
+    /// B3 (2027-01-01b): open the EXISTING vault file only — never creates
+    /// one. Every command except init uses this, so a deleted vault file
+    /// can never silently turn into a new empty database.
     pub fn open_store(&self) -> Result<SqliteStore> {
+        SqliteStore::open_existing(&self.store_path).context("open store")
+    }
+
+    /// B3: the one open that may create the vault file — init only.
+    pub fn create_store(&self) -> Result<SqliteStore> {
         SqliteStore::open(&self.store_path).context("open store")
     }
 }

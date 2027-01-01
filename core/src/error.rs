@@ -144,6 +144,12 @@ pub enum CoreError {
     #[error("local storage is full; free disk space and retry")]
     StorageFull,
 
+    /// B3 (2027-01-01b): an open that never creates found no vault file.
+    /// Only init may create the file; every other open must fail here
+    /// instead of silently creating a new empty database.
+    #[error("the vault file is missing")]
+    VaultFileMissing,
+
     /// A store was opened with a schema version this build does not know.
     #[error("unsupported storage schema version")]
     UnsupportedSchemaVersion,

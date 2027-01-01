@@ -91,6 +91,30 @@ impl SqliteStore {
         Self::initialise(connection)
     }
 
+    /// B3 (2027-01-01b): open an EXISTING vault file only — this open never
+    /// creates one. A missing file is [`CoreError::VaultFileMissing`] (the
+    /// open uses no CREATE flag, so even a file deleted between the check
+    /// and the open cannot be recreated). Only init may create the vault
+    /// file; every other opener must use this so a deleted vault can never
+    /// silently turn into a new empty database.
+    pub fn open_existing(path: &Path) -> CoreResult<Self> {
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| match &e {
+            rusqlite::Error::SqliteFailure(inner, _)
+                if inner.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                CoreError::VaultFileMissing
+            }
+            _ => map_storage_err(e),
+        })?;
+        Self::initialise(connection)
+    }
+
     /// An in-memory SQLite store (tests).
     pub fn open_in_memory() -> CoreResult<Self> {
         let connection = Connection::open_in_memory().map_err(map_storage_err)?;
@@ -1101,6 +1125,34 @@ impl LocalStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B3 (2027-01-01b): an open that never creates. A missing vault file
+    /// is a clear error and the file is NOT created — only init may create.
+    #[test]
+    fn open_existing_refuses_a_missing_file_and_never_creates_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing.db");
+        match SqliteStore::open_existing(&path) {
+            Err(CoreError::VaultFileMissing) => {}
+            Err(other) => panic!("expected VaultFileMissing, got {other:?}"),
+            Ok(_) => panic!("a missing file must not open"),
+        }
+        assert!(!path.exists(), "the open must never create the file");
+    }
+
+    /// B3: an existing file opens normally through the never-create open.
+    #[test]
+    fn open_existing_opens_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vault.db");
+        {
+            let _created = SqliteStore::open(&path).expect("create via init-style open");
+        }
+        let store = SqliteStore::open_existing(&path).expect("existing file opens");
+        drop(store);
+        assert!(path.exists());
+    }
+
     use crate::crypto::keys::VaultKey;
     use crate::crypto::signing::{SigningKeyPair, Timestamp};
     use crate::oplog::op::{Op, OpKind};

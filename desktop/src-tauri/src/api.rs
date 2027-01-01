@@ -309,7 +309,10 @@ fn open_present_vault(db_path: &Path) -> Result<SqliteStore, ApiError> {
     if std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0) == 0 {
         return Err(ApiError::VaultFileUnreadable);
     }
-    SqliteStore::open(db_path).map_err(|error| match error {
+    // B3 (2027-01-01b): never create — a missing vault file is data loss,
+    // not a new empty database.
+    SqliteStore::open_existing(db_path).map_err(|error| match error {
+        studge_core::CoreError::VaultFileMissing => ApiError::VaultFileMissing,
         studge_core::CoreError::UnsupportedSchemaVersion => ApiError::VaultFileNewerSchema,
         studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
         studge_core::CoreError::StorageFull => ApiError::StorageFull,

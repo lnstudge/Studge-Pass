@@ -61,12 +61,21 @@ pub fn run(password_stdin: bool) -> Result<()> {
     let store = match app.open_store() {
         Ok(store) => store,
         Err(e) => {
-            // A busy vault keeps its own transient message; anything else at
-            // open time means the file is damaged or from a newer version.
-            if let Some(studge_core::CoreError::StorageBusy) =
-                e.downcast_ref::<studge_core::CoreError>()
-            {
-                return Err(e);
+            // A busy vault keeps its own transient message; a file that
+            // vanished between the guard above and the open (B3) keeps the
+            // missing message; anything else at open time means the file is
+            // damaged or from a newer version.
+            if let Some(core_err) = e.downcast_ref::<studge_core::CoreError>() {
+                match core_err {
+                    studge_core::CoreError::StorageBusy => return Err(e),
+                    studge_core::CoreError::VaultFileMissing => {
+                        return Err(anyhow::anyhow!(
+                            "the vault file is missing although the config names an account; \
+                             refusing to create a new empty vault"
+                        ))
+                    }
+                    _ => {}
+                }
             }
             return Err(anyhow::anyhow!(
                 "the vault file is damaged or was written by a newer version of Studge Pass"

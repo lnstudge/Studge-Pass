@@ -274,7 +274,10 @@ enum EmergencyAction {
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
-        eprintln!("error: {err}");
+        // {err:#} prints the whole anyhow chain ("open store: the vault
+        // file is missing"), not just the outermost context — error texts
+        // must say what actually happened.
+        eprintln!("error: {err:#}");
         std::process::exit(1);
     }
 }

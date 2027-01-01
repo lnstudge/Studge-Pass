@@ -494,7 +494,7 @@ fn create_verified_backup_inner(
     if !db_path.is_file() {
         return Err(ApiError::VaultFileMissing);
     }
-    let mut live = SqliteStore::open(&db_path).map_err(ApiError::from)?;
+    let mut live = SqliteStore::open_existing(&db_path).map_err(ApiError::from)?;
 
     // B1: consistent snapshot via SQLite's own backup API into a temp file
     // in the same folder, pre-created with the vault's own permissions so
@@ -809,7 +809,7 @@ fn restore_without_vault_inner(
     let phase1 = (|| -> Result<(VerifiedVault, PinRead), ApiError> {
         std::fs::copy(&backup, &work_path).map_err(|_| ApiError::Internal)?;
         fail_point(fail_at_step, 3)?;
-        let working = match SqliteStore::open(&work_path) {
+        let working = match SqliteStore::open_existing(&work_path) {
             Ok(store) => store,
             Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
                 return Err(ApiError::BackupSchemaUnsupported)
@@ -954,7 +954,7 @@ fn classify_present_vault(
     secret_key_hex: &str,
     replace_anyway: bool,
 ) -> Result<(), ApiError> {
-    let probe = match SqliteStore::open(probe_path) {
+    let probe = match SqliteStore::open_existing(probe_path) {
         Ok(store) => store,
         Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
             return Err(ApiError::VaultFileNewerSchema)
@@ -1022,7 +1022,7 @@ fn restore_inner(
     let phase1 = (|| -> Result<(VerifiedVault, PinRead), ApiError> {
         std::fs::copy(&backup, &work_path).map_err(|_| ApiError::Internal)?;
         fail_point(fail_at_step, 2)?;
-        let working = match SqliteStore::open(&work_path) {
+        let working = match SqliteStore::open_existing(&work_path) {
             Ok(store) => store,
             Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
                 return Err(ApiError::BackupSchemaUnsupported)
@@ -1054,7 +1054,7 @@ fn restore_inner(
     // If the present vault cannot be opened at all, refuse BEFORE touching
     // it — but keep a byte-for-byte copy first (B2 fallback, named in the
     // error).
-    let mut live = match SqliteStore::open(&db_path) {
+    let mut live = match SqliteStore::open_existing(&db_path) {
         Ok(store) => store,
         Err(_) => {
             let keep_name = unique_name("studge.db.pre-restore-", "")?;
@@ -1090,7 +1090,7 @@ fn restore_inner(
         let merged_pin = merge_pins(&present_pin, &backup_pin)?;
         let server_head = server_head_status(&present_pin, &merged_pin);
         {
-            let mut working = SqliteStore::open(&work_path).map_err(ApiError::from)?;
+            let mut working = SqliteStore::open_existing(&work_path).map_err(ApiError::from)?;
             if let Some(pin) = &merged_pin {
                 let mut record = working
                     .get_sync_state(&session.vault_id)
@@ -1104,7 +1104,7 @@ fn restore_inner(
             drop(working);
             flush_file(&work_path)?;
         }
-        let working = SqliteStore::open(&work_path).map_err(ApiError::from)?;
+        let working = SqliteStore::open_existing(&work_path).map_err(ApiError::from)?;
         fail_point(fail_at_step, 9)?;
 
         // The exact point the founder reproduced the save-loss bug: between
@@ -1354,7 +1354,7 @@ pub fn require_verified_backup(state: &AppState) -> Result<(), ApiError> {
     if !db_path.is_file() {
         return Err(ApiError::VaultFileMissing);
     }
-    let live = SqliteStore::open(&db_path).map_err(ApiError::from)?;
+    let live = SqliteStore::open_existing(&db_path).map_err(ApiError::from)?;
     let raw = live
         .get_meta(&verified_backup_meta_key(&session.vault_id))
         .map_err(ApiError::from)?
@@ -1371,7 +1371,7 @@ pub fn require_verified_backup(state: &AppState) -> Result<(), ApiError> {
     let work_path = state.home.join(unique_name(".studge-guard-", ".tmp")?);
     let result = (|| -> Result<(), ApiError> {
         std::fs::copy(&path, &work_path).map_err(|_| ApiError::Internal)?;
-        let working = match SqliteStore::open(&work_path) {
+        let working = match SqliteStore::open_existing(&work_path) {
             Ok(store) => store,
             Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
                 return Err(ApiError::BackupSchemaUnsupported)

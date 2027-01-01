@@ -1797,6 +1797,15 @@ yet (backend functions in `desktop/src-tauri/src/api/backup.rs`).
   of scope by design, §3), and unsynced local edits made after the backup
   (they remain only in the kept pre-restore file, D-0613). The recovery kit
   (§10.1) remains the off-device recovery path.
+- **Known limits of the backup/restore path (2027-01-01b B4 — both must be
+  solved before real users):** (1) a backup cannot yet be restored on a NEW
+  computer: `restore_backup_without_vault` needs the `config.json` that names
+  the account and vault id, and a new computer has none — backup file +
+  master password + Secret Key are not yet enough on their own; (2) several
+  error texts name "restore a backup" as the way out, but no restore SCREEN
+  exists yet — the path is backend-only (`restore_backup_without_vault`, no
+  UI wiring), so a user who only has the app cannot follow that instruction
+  today. Both are recorded as open risk R-1320.
 
 ## 11. Crypto inventory and versioning
 

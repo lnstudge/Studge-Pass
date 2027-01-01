@@ -51,8 +51,8 @@ pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) 
     let (vault_id, vk, vk_env) = account.create_vault().map_err(|e| anyhow::anyhow!("{e}"))?;
     bundle = account.seal().map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // store
-    let mut store = app.open_store()?;
+    // store — B3: init is the ONE command that may create the vault file
+    let mut store = app.create_store()?;
     store
         .put_bundle(&bundle)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
