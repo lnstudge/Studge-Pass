@@ -2082,3 +2082,48 @@ Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART L step L1.
 - **Checks:** desktop vitest 85/85, full preview Playwright suite 12/12
   (preview-shots 6 + list-tiles 2 + l3-controls 4), design vitest green,
   desktop + design lint green.
+
+### L4 (2027-01-02) — new real-App images side by side with the design
+
+- Regenerated all 10 real-App images (`realapp-vault|detail|revealed-{light,dark}-{1080,760}.png`)
+  from the REAL App component (browser build, `@tauri-apps/api/mocks`, demo
+  data only) via `STUDGE_UPDATE_GALLERY=1 pnpm exec playwright test --config
+  playwright.preview.config.ts preview-shots` (6/6 passed). They now show the
+  L2/L3 fixes: rows on the page background with thin dividers, visible white
+  letter tiles, the round filled plus button, visible "Edit login".
+- New side-by-side composites `sbs-L4-light.png` / `sbs-L4-dark.png`
+  (design `desktop/VaultList__vault--{theme}.png` left, real app right,
+  captioned; compose script kept at `D:/dev/tmp/l4_sbs.py`).
+- `pnpm verify:no-mocks` PASS after the L1-L3 source changes (release bundle
+  clean, preview bundle contains the markers — scan meaningful).
+- **Fixed since the L6 list:** rows on the page background (L2), white tiles
+  visible (L2), visible "Edit login" for logins (L3), round filled plus
+  button (L3).
+- **Every difference that is left** (design left vs real app right in
+  `sbs-L4-*.png`):
+  1. Filter chips ("All 5 / Work / Personal") and the round filter
+     (sliders) button are not built — no group/tag filter data exists; the
+     app's round button in that spot is "+" add item instead.
+  2. Score rings on rows and the hero card, and the "Password strength" row
+     in the detail pane — no per-item health score data exists.
+  3. Site logos in the design vs locally generated monogram letter tiles in
+     the app — privacy rule (never fetch site icons from the internet).
+  4. One-time code: the design shows it revealed ("842 619 >"); the app
+     hides it until clicked.
+  5. Website row: the design has a chevron (opens the URL); the app row is
+     static (no open-URL function).
+  6. Edit action: the design has a centered "Edit login" text link under
+     Copy password; the app has small "Edit login" + "Delete" buttons
+     (Delete is not drawn in the design; kept for reachability).
+  7. Hero card: the design has a copy icon and score ring; the app hero has
+     dots + Pinned badge only.
+  8. Per-field eye + copy icons are always visible in the app; the design
+     draws only an eye on the password row.
+  9. Detail pane header: large site logo in the design vs monogram tile.
+  10. Lock footer button in the side menu — not drawn in the design (kept
+      for reachability).
+  11. First-row keyboard-active highlight (Google row tinted) — app
+      keyboard navigation state; the design shows no selection.
+  12. Demo data differs (item sets, `github.example` vs `github.com`).
+  13. Icon set details (lucide vs the design's own icons) and column
+      proportions differ slightly.
