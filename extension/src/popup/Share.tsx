@@ -4,6 +4,7 @@
 import { useState } from "react";
 import browser from "webextension-polyfill";
 import { Banner, Button, CopyButton, Field, Input, InviteCard, SafetyCodePanel } from "@studge/design";
+import { copySecretViaBackground } from "../lib/copySecret";
 
 async function call<T>(msg: unknown): Promise<T> {
   return (await browser.runtime.sendMessage(msg)) as T;
@@ -98,7 +99,8 @@ export function SharePanel({ onBack }: { onBack: () => void }) {
         {acceptance && (
           <div className="sd-row">
             <span className="sd-mono">{acceptance.slice(0, 48)}…</span>
-            <CopyButton value={acceptance} label="Copy" />
+            {/* C7: route through copy-secret so the clear survives the popup closing */}
+            <CopyButton value={acceptance} label="Copy" copyValue={copySecretViaBackground} />
           </div>
         )}
       </section>
@@ -178,7 +180,8 @@ export function SharePanel({ onBack }: { onBack: () => void }) {
         {ktPayload && (
           <div className="sd-row">
             <span className="sd-mono">{ktPayload.slice(0, 48)}…</span>
-            <CopyButton value={ktPayload} label="Copy" />
+            {/* C7: signed identity keys — route through copy-secret */}
+            <CopyButton value={ktPayload} label="Copy" copyValue={copySecretViaBackground} />
           </div>
         )}
       </section>

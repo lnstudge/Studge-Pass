@@ -27,6 +27,10 @@ beforeEach(() => {
         return { type: "share-verify-acceptance", result: { invitee_account_id: "bb".repeat(16), invitee_key_fingerprint: "cd".repeat(32) } };
       case "share-safety-code":
         return { type: "share-safety-code", code: "11111 22222 33333 44444 55555 66666 77777 88888 99999 00000 12345 67890" };
+      case "share-kt-entry":
+        return { type: "share-kt-entry", payload: "KT-DEMO-PAYLOAD" };
+      case "share-build-acceptance":
+        return { type: "share-build-acceptance", acceptance: "ACC-DEMO-BLOB" };
       default:
         return { type: "error", error: "unknown" };
     }
@@ -92,6 +96,67 @@ describe("SharePanel (SPEC 9)", () => {
       cb.click();
     });
     expect(accept()!.disabled).toBe(false);
+    act(() => root.unmount());
+  });
+
+  it("C7: every Share copy button routes the secret through copy-secret, never the popup's own clipboard", async () => {
+    const directWrites: string[] = [];
+    const nav = navigator as unknown as { clipboard?: { writeText: (t: string) => Promise<void> } };
+    nav.clipboard = {
+      writeText: async (t: string) => {
+        directWrites.push(t);
+      },
+    };
+    const { root, container } = mount();
+
+    // KT payload (signed identity keys).
+    await act(async () => {
+      clickButton(container, "Build my KT entry");
+    });
+    expect(container.textContent).toContain("KT-DEMO-PAYLOAD");
+    const ktRow = Array.from(container.querySelectorAll(".sd-row")).find((r) =>
+      r.textContent?.includes("KT-DEMO-PAYLOAD"),
+    )!;
+    const ktCopy = Array.from(ktRow.querySelectorAll("button")).find((b) => b.textContent === "Copy")!;
+    await act(async () => {
+      ktCopy.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    // Acceptance blob. Fill the ACCEPT form specifically: the first
+    // "Invite link" field and its own code label (the verify form below
+    // has similar labels — the shared change() helper targets that one).
+    const fields = Array.from(container.querySelectorAll(".sd-field"));
+    const setInput = (field: Element, value: string) => {
+      const input = field.querySelector("input") as HTMLInputElement;
+      act(() => {
+        nativeSetter.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    setInput(
+      fields.find((f) => f.querySelector("label")?.textContent === "Invite link")!,
+      "link-x",
+    );
+    setInput(
+      fields.find((f) => f.querySelector("label")?.textContent === "One-time code (sent by a different app)")!,
+      "code-x",
+    );
+    await act(async () => {
+      clickButton(container, "Build acceptance");
+    });
+    const accRow = Array.from(container.querySelectorAll(".sd-row")).find((r) =>
+      r.textContent?.includes("ACC-DEMO-BLOB"),
+    )!;
+    const accCopy = Array.from(accRow.querySelectorAll("button")).find((b) => b.textContent === "Copy")!;
+    await act(async () => {
+      accCopy.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const copySecrets = sendMessage.mock.calls
+      .map((c) => c[0] as { type?: string; value?: string })
+      .filter((m) => m?.type === "copy-secret");
+    expect(copySecrets.map((m) => m.value).sort()).toEqual(["ACC-DEMO-BLOB", "KT-DEMO-PAYLOAD"]);
+    expect(directWrites).toEqual([]);
     act(() => root.unmount());
   });
 });
