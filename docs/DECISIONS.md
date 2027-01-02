@@ -1843,3 +1843,54 @@ with the approved SPEC; the founder approves them by merging PR #47.
   pending-unopened selection, TTL boundary, `needsReminder` truth
   table — red first: unresolved reference, log D:/dev/tmp/a1-red.log);
   instrumented coverage in `AutofillFlowsSmokeTest` (A2/A4 steps).
+
+## D-0630 — The save confirmation compares the draft with the saved logins for its origin (no duplicates) (work order 2027-01-02, A3)
+
+- **Decision:** after the vault is unlocked in `SaveConfirmActivity`,
+  before any save, the draft is compared with the saved logins for its
+  origin. The comparison runs in the autofill bridge
+  (`AutofillVaultBridge.checkSaveDuplicate`): core `matchesForUrl` for the
+  draft's origin, `revealField(password)` per login-kind match (bounded by
+  `MAX_FILL_MATCHES`), then the pure `decideSaveDuplicate`
+  (`FillModels.kt`). Nothing in the path is logged. Outcomes:
+  - same username + same password -> "Already saved"; nothing is added
+    (the draft is consumed, result canceled);
+  - same username + another password -> the user chooses "Update
+    password" or "Save as new";
+  - other usernames only, or no login for the origin -> the normal save
+    form (adds a new item);
+  - the check itself fails (session gone / FFI error) -> fail closed:
+    an error is shown and nothing is saved;
+  - a password reveal fails -> treated as "cannot confirm a duplicate":
+    the user gets the update/save-as-new choice, never a false
+    "Already saved" and never a silent duplicate add.
+- **Update is a normal edit:** "Update password" rebuilds the full editor
+  input exactly like `AppViewModel.startEdit`/`saveDraft` (itemView +
+  revealField for every secret template field, all non-blank template
+  fields sent) and calls `repository.updateItem` — core's `apply_update`
+  removes absent optional fields, so every template field (title,
+  username, password, totp, notes) must be supplied; custom fields,
+  passkeys, history and URL match rules are preserved by core. Only the
+  password changes.
+- **Why:** the locked vault also offers to save on websites that already
+  have a login, and the confirmation always added a new item — the same
+  login could be stored twice, and a re-typed password could silently
+  fork into a second item instead of updating the first.
+- **Options considered:** compare only usernames (rejected: same
+  username with a new password is exactly the update case); always add
+  (rejected: duplicates); auto-update without asking (rejected: destroys
+  the old password without consent); compare in the service before the
+  confirmation (rejected: the vault may be locked there; the comparison
+  needs the unlocked session, which the confirmation activity has).
+- **Status:** Proposed (work-order Part A step A3, 2027-01-02); founder
+  review via draft PR #157.
+- **Tests:** `SaveDuplicateTest` (JVM, 7 tests: empty/other-username/
+  same-user-same-password/same-user-other-password/unreadable-password/
+  second-candidate-match/never-CheckFailed — red first: unresolved
+  references, log D:/dev/tmp/a3-red.log); instrumented
+  `SaveDuplicateFlowTest` (one pre-existing login for one origin, then
+  three drafts in an order that keeps exactly one candidate per case:
+  same username + same password → "Already saved" adds nothing; same
+  username + other password → "Update password" adds nothing and the
+  stored password really changes, verified by revealField; same
+  username + other password → "Save as new" adds exactly one).

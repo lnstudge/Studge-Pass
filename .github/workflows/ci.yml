@@ -205,13 +205,12 @@ jobs:
 
   android-emulator:
     # ONE JOB PER TEST CLASS, each with a fresh emulator, so one class can
-    # never poison another through accumulated process state. Test count is
-    # unchanged apart from the added R-1301 hostile-app and A4
-    # pending-intent classes and the A2 auth-flow caller-gate test: the same
-    # 8 classes / 26 tests all still run
-    # and all are
-    # still required (fail-fast is false so every class reports; any leg
-    # failure fails the check).
+    # never poison another through accumulated process state. The original
+    # 8 classes / 26 tests all still run and all are still required
+    # (fail-fast is false so every class reports; any leg failure fails the
+    # check); the work-order 2027-01-02 legs add SaveConfirmDirectOpenTest
+    # (on the API 35 image, A2), SaveDuplicateFlowTest (A3) and
+    # SaveAfterUnlockToFillTest (A4).
     strategy:
       fail-fast: false
       matrix:
@@ -232,6 +231,23 @@ jobs:
             class: com.studge.pass.UnlockFormDoneActionTest
           - short: saved-state
             class: com.studge.pass.PasswordSavedStateTest
+          # A2 (work order 2027-01-02): Android 15+ passes
+          # MODE_BACKGROUND_ACTIVITY_START_ALLOWED where early Android 14
+          # did not, so the save confirmation must open DIRECTLY and no
+          # save-reminder notification may be posted. The instrumented
+          # process is warm; the cold-process behaviour is proven locally
+          # on studge-p3 (docs/PROGRESS.md).
+          - short: save-direct-open-api35
+            class: com.studge.pass.SaveConfirmDirectOpenTest
+            image: system-images;android-35;google_apis;x86_64
+          # A3 (work order 2027-01-02): the save confirmation never adds
+          # duplicates — Already saved / Save as new / Update password.
+          - short: save-duplicates
+            class: com.studge.pass.SaveDuplicateFlowTest
+          # A4 (work order 2027-01-02): locked vault, new site, user taps
+          # "Unlock Studge Pass to fill" first, then types and saves once.
+          - short: save-after-unlock
+            class: com.studge.pass.SaveAfterUnlockToFillTest
     name: android emulator tests (${{ matrix.short }}, ubuntu-latest, KVM required)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -265,12 +281,12 @@ jobs:
           echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  /tmp/cmdline-tools.zip" | sha1sum -c -
           unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
           mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
-      - name: Android SDK packages (+ emulator, API 34 x86_64 image — same as dev machine)
+      - name: Android SDK packages (+ emulator, matrix image — API 34 x86_64 same as dev machine, API 35 for the A2 direct-open leg)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
             "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" \
-            "emulator" "system-images;android-34;google_apis;x86_64"
+            "emulator" "${{ matrix.image || 'system-images;android-34;google_apis;x86_64' }}"
       - name: Put Android tools on PATH
         run: |
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
@@ -300,7 +316,7 @@ jobs:
       # emulator log tail is printed before failing.
       - name: Start emulator and wait for boot (5 minute bound)
         run: |
-          echo "no" | avdmanager create avd -n ci-test -k "system-images;android-34;google_apis;x86_64" -d "pixel" --force
+          echo "no" | avdmanager create avd -n ci-test -k "${{ matrix.image || 'system-images;android-34;google_apis;x86_64' }}" -d "pixel" --force
           nohup emulator -avd ci-test -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect -no-snapshot -wipe-data -memory 4096 \
             > /tmp/emulator.log 2>&1 &

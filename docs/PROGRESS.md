@@ -2019,3 +2019,65 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   R-1320 → R-1321 on this branch (#145 keeps R-1320; no other double
   numbers across open branches — checked main, #117, #145, #148, #153,
   #157 and all local worktrees).
+
+## Work order 2027-01-02, Part A steps A2 (CI), A3, A4 (session 2027-01-02)
+- **A2 local proof (studge-p3, API 34 build UE1A.230829.050 = Android 14 r1 era).**
+  Host-side adb drive (no instrumented test — it would keep the process warm):
+  process cooled with HOME + `am kill` (NOT force-stop; autofill setting verified
+  intact), test page on host 127.0.0.1:8912 + `adb reverse`, real Firefox at
+  http://localhost:8912/login. Logcat (D:/dev/tmp/a2-bal-evidence.txt):
+  "Background activity launch blocked [callingPackage: com.studge.pass;
+  callingUidProcState: CACHED_EMPTY; realCallingPackage: org.mozilla.firefox;
+  realCallingUidProcState: TOP; cmp=com.studge.pass/.autofill.SaveConfirmActivity]"
+  — the founder's early-Android-14 finding CONFIRMED on this build, twice.
+  Path 1 (POST_NOTIFICATIONS granted): +3 s notification (channel save_reminder),
+  shade text "Login not saved yet / Tap to finish." (no site/username/password),
+  tap -> unlock -> confirm -> saved; item verified in the vault after a fresh disk
+  re-read. Path 2 (permission revoked): 0 notifications at +8 s; app open shows the
+  banner "A login is waiting to be saved." + Review -> unlock -> confirm -> saved;
+  both items verified in the vault list (screenshot D:/dev/tmp/a2-screen8.png).
+  Firefox's own password dialog appeared once, dismissed with "Never save".
+- **A2 CI:** new instrumented `SaveConfirmDirectOpenTest` (direct-open assertion +
+  no-save_reminder-notification assertion with the permission GRANTED so it is not
+  vacuous + exactly-one-item) and a new CI matrix leg `save-direct-open-api35` on
+  the API 35 image (matrix image parameterized). Honest limit: the instrumented
+  process is warm, so the CI leg proves the flow on API 35; the cold-process
+  behaviour is proven only locally on the API 34 r1-era image (above) — an
+  in-process test cannot kill its own process.
+- **A3:** pure `decideSaveDuplicate` + `SaveDuplicateCheck` (FillModels.kt),
+  `AutofillVaultBridge.checkSaveDuplicate`, `SaveConfirmActivity` branches
+  (checking / Already saved / Update password-or-Save-as-new / fail-closed),
+  `buildUpdateInput` mirrors the editor (reveals every secret template field;
+  core apply_update removes absent optional fields). JVM `SaveDuplicateTest`
+  red first (D:/dev/tmp/a3-red.log), green after; instrumented
+  `SaveDuplicateFlowTest` drives the real `SaveConfirmActivity` through the
+  same in-process registry + intent extra the autofill service uses (the
+  browser-driven path is covered by `SaveConfirmDirectOpenTest`; driving it
+  here too would only add autofill-picker flakiness, since the picker
+  appears precisely because the origin has a matching item): one
+  pre-existing login added through the app UI, then three drafts, in an
+  order that keeps exactly one candidate per case (decideSaveDuplicate
+  answers SameUsernameOtherPassword with sameUser.first() over an
+  unpromised order, so the update must run before the save-as-new adds a
+  second item for the origin) —
+  same username + same password → "Already saved", nothing added;
+  same username + other password → "Update password" adds nothing, the
+  stored password really changes (verified by revealField) and the
+  username is preserved;
+  same username + other password → "Save as new" adds exactly one.
+  All three instrumented classes pass locally on studge-p3 against the
+  final code (SaveConfirmDirectOpenTest: D:/dev/tmp/a2-direct-final.log;
+  SaveAfterUnlockToFillTest: D:/dev/tmp/a4-unlock-final.log;
+  SaveDuplicateFlowTest: D:/dev/tmp/dup-final3.log) and the full unit
+  suite is green (116 tests, 0 failures, incl. the 7 SaveDuplicateTest
+  cases). Docs: D-0630, R-1323.
+- **A4:** instrumented `SaveAfterUnlockToFillTest` — locked vault, new origin,
+  tap "Unlock Studge Pass to fill" first, unlock, type a new login, submit:
+  offered (system dialog) and saved exactly once. New CI legs `save-duplicates`
+  and `save-after-unlock` added (11 legs total).
+- **Environment note:** the long-running studge-p3 emulator degraded mid-session
+  (keyDispatchingTimedOut on the first SaveConfirmDirectOpenTest run — the known
+  loaded-emulator flake); restarted fresh. The unclean stop discarded the qcow2
+  overlay, so the session-local app install was lost (Firefox persisted in the
+  base image); gradle reinstalls app+test APKs per run. Evidence of the A2 local
+  proof was captured before the restart (logs + screenshots listed above).

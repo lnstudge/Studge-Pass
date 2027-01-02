@@ -167,4 +167,14 @@
     <string name="settings_notifications_granted">Notifications are allowed.</string>
     <string name="pending_save_banner">A login is waiting to be saved.</string>
     <string name="pending_save_review">Review</string>
+
+    <!-- A3 (work order 2027-01-02): duplicate check in the save confirmation -->
+    <string name="save_checking">Checking your vault…</string>
+    <string name="save_already_title">Already saved</string>
+    <string name="save_already_body">This login is already in your vault. Nothing was added.</string>
+    <string name="save_already_done">Done</string>
+    <string name="save_update_title">Update password?</string>
+    <string name="save_update_body">A login for %1$s with this username already exists.</string>
+    <string name="save_update_action">Update password</string>
+    <string name="save_as_new_action">Save as new</string>
 </resources>

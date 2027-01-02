@@ -175,3 +175,57 @@ fun decideSave(
         SaveDecision.NothingToSave
     }
 }
+
+/** A3: one saved login considered for the duplicate check (password revealed by the bridge). */
+data class SavedLoginCandidate(
+    val itemId: String,
+    val title: String,
+    val username: String,
+    val password: String?,
+)
+
+/**
+ * A3 (work order 2027-01-02): what the save confirmation should do with a
+ * draft once the vault is unlocked.
+ */
+sealed class SaveDuplicateCheck {
+    /** No login item exists for this origin: normal save. */
+    data object NoLoginForOrigin : SaveDuplicateCheck()
+
+    /** Logins exist for this origin but only with other usernames: normal save. */
+    data object OtherUsernamesOnly : SaveDuplicateCheck()
+
+    /** Same username and same password: nothing may be added. */
+    data class AlreadySaved(val itemId: String) : SaveDuplicateCheck()
+
+    /** Same username, different (or unreadable) password: the user chooses. */
+    data class SameUsernameOtherPassword(val itemId: String, val title: String) : SaveDuplicateCheck()
+
+    /** The check itself failed (locked mid-flow / FFI error): fail closed, save nothing. */
+    data object CheckFailed : SaveDuplicateCheck()
+}
+
+/**
+ * A3: pure duplicate decision, unit-tested on the JVM ([SaveDuplicateTest]).
+ * The bridge supplies the candidates (core matches for the draft's origin
+ * with revealed passwords); this function only compares and never logs.
+ * A null password (reveal failed) is treated as "cannot confirm a
+ * duplicate": the user gets the update/save-as-new choice rather than a
+ * false "Already saved" or a silent duplicate add.
+ */
+fun decideSaveDuplicate(
+    draftUsername: String,
+    draftPassword: String,
+    candidates: List<SavedLoginCandidate>,
+): SaveDuplicateCheck {
+    if (candidates.isEmpty()) return SaveDuplicateCheck.NoLoginForOrigin
+    val sameUser = candidates.filter { it.username == draftUsername }
+    if (sameUser.isEmpty()) return SaveDuplicateCheck.OtherUsernamesOnly
+    for (c in sameUser) {
+        if (c.password != null && c.password == draftPassword) {
+            return SaveDuplicateCheck.AlreadySaved(c.itemId)
+        }
+    }
+    val first = sameUser.first()
+    return SaveDuplicateCheck.SameUsernameOtherPassword(first.itemId, first.title)
+}

@@ -49,4 +49,42 @@ class AutofillVaultBridge {
                 null
             }
         }
+
+    /**
+     * A3 (work order 2027-01-02): compare a save draft with the saved
+     * logins for its origin. Matching and password reveals go through
+     * core-ffi; the decision itself is the pure [decideSaveDuplicate].
+     * Nothing is logged anywhere in this path. Returns
+     * [SaveDuplicateCheck.CheckFailed] when the session is absent or the
+     * FFI call fails — the UI fails closed and saves nothing.
+     */
+    suspend fun checkSaveDuplicate(draft: SaveDraft): SaveDuplicateCheck =
+        withContext(Dispatchers.IO) {
+            val client = SharedVaultSession.current()
+                ?: return@withContext SaveDuplicateCheck.CheckFailed
+            val url = draft.originUrl
+                ?: return@withContext SaveDuplicateCheck.NoLoginForOrigin
+            val matches = try {
+                client.`matchesForUrl`(url).items
+            } catch (_: FfiException) {
+                return@withContext SaveDuplicateCheck.CheckFailed
+            }
+            val candidates = matches
+                .filter { it.kind == LOGIN_KIND }
+                .take(MAX_FILL_MATCHES)
+                .map { m ->
+                    val password = try {
+                        client.`revealField`(m.id, FIELD_PASSWORD)
+                    } catch (_: FfiException) {
+                        null
+                    }
+                    SavedLoginCandidate(
+                        itemId = m.id,
+                        title = m.title,
+                        username = m.username,
+                        password = password,
+                    )
+                }
+            decideSaveDuplicate(draft.username, draft.password, candidates)
+        }
 }
