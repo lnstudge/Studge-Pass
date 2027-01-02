@@ -17,6 +17,7 @@ import {
   type Settings,
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
+import { isOwnExtensionUrl } from "./lib/origins";
 import { armCopy, clearOnLock, type ClipboardIo } from "./lib/clipboard";
 import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
 import { tokens } from "@studge/design/tokens";
@@ -297,7 +298,7 @@ async function offscreenExists(): Promise<boolean> {
     const contexts = await chromeApi.runtime.getContexts({
       contextTypes: ["OFFSCREEN_DOCUMENT"],
     });
-    return contexts.some((c) => c.documentUrl.endsWith("/offscreen.html"));
+    return contexts.some((c) => isOwnExtensionUrl(c.documentUrl, "offscreen.html"));
   } catch {
     return offscreenReady !== null;
   }
@@ -599,8 +600,10 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
   if (isContent) {
     // Content-script message: must come from a real frame.
     if (!isValidSender(sender, browser.runtime.id)) return undefined;
-  } else if (!(sender.url ?? "").startsWith("chrome-extension://")) {
-    // Extension-page message must come from an extension page.
+  } else if (!isOwnExtensionUrl(sender.url)) {
+    // Extension-page message must come from one of THIS extension's own
+    // pages — any browser scheme (C1: chrome-extension:// in Chrome,
+    // moz-extension:// in Firefox; a hard-coded prefix ignored Firefox).
     return undefined;
   }
   const origin = senderOrigin(sender);
@@ -743,7 +746,10 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         // S3 C5: only the offscreen document may ask for this — it has just
         // compared the clip against its keyed hash and found our own copy.
         // The popup can never clear blindly through this path.
-        if (!(sender.url ?? "").endsWith("/offscreen.html")) {
+        // C1: exact comparison against our own offscreen.html — a check that
+        // only looks at how the URL ends accepts pages that merely end the
+        // same way.
+        if (!isOwnExtensionUrl(sender.url, "offscreen.html")) {
           return { type: "error", error: "refused" };
         }
         // Chrome 157+: the worker's own Clipboard API write truly empties
