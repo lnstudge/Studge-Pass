@@ -703,4 +703,177 @@ class AutofillFlowsSmokeTest {
             evalJs("document.getElementById('password').value"),
         )
     }
+
+    /**
+     * #156 (A1/A2/A4): saving a login on a website with NO saved item.
+     * Before this fix the service answered null when nothing matched, so
+     * the framework never armed a save session and onSaveRequest never
+     * fired (issue #156, logcat "showSaveLocked: no saveInfo from
+     * service"). Now the answer carries SaveInfo — alone when unlocked
+     * (A1), on the locked auth response too (A2) — and the system save
+     * dialog appears; nothing is saved without the confirmation UI.
+     *
+     * Three fresh loopback origins per run (time-derived 127.x hosts,
+     * each a genuinely different web origin with no matching item):
+     * - host A: unlocked new site -> type -> finish -> system dialog
+     *   -> Save -> confirmation -> exactly one new item (A1).
+     * - host B: new site, user says NO in the system dialog -> no item.
+     * - host C: locked new site -> type -> finish -> system dialog ->
+     *   Save -> "Unlock to save" -> unlock -> confirmation -> one new
+     *   item (A2: the locked answer armed the save flow).
+     *
+     * Real key events only (`input text`): the framework registers real
+     * key events as changes, JS-dispatched input events do not count
+     * (found by the 13b e2e test).
+     */
+    @Test
+    fun autofillSaveOnNewWebsiteEndToEnd() {
+        // Fresh loopback hosts per run (127/8 is all loopback): the vault
+        // persists between runs on a dev emulator, and a fixed host would
+        // already hold an item from a previous run — the test needs origins
+        // with NO matching item. Two octets from the clock make collisions
+        // between runs very unlikely.
+        val now = System.currentTimeMillis()
+        val octetA = (now / 1000 % 180 + 30).toInt()
+        val octetB = (now / 100 % 180 + 30).toInt()
+        val hostA = "127.$octetA.$octetB.1"
+        val hostB = "127.$octetA.$octetB.2"
+        val hostC = "127.$octetA.$octetB.3"
+        val serverA = TestHttpServer(hostA)
+        val serverB = TestHttpServer(hostB)
+        val serverC = TestHttpServer(hostC)
+        serverA.start()
+        serverB.start()
+        serverC.start()
+        try {
+            shell(
+                "settings put secure autofill_service " +
+                    "com.studge.pass/com.studge.pass.autofill.StudgeAutofillService"
+            )
+
+            // ── Onboard or unlock (same pattern as the existing test) ──
+            val onboardingShown = runCatching {
+                composeRule.onNodeWithText(text(R.string.onboarding_title)).assertExists()
+            }.isSuccess
+            if (onboardingShown) {
+                composeRule.onNodeWithText(text(R.string.master_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.confirm_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.create_vault)).performClick()
+                waitForTextStr(text(R.string.secret_key_title), 120_000)
+                composeRule.onNodeWithText(text(R.string.secret_key_confirmed)).performClick()
+                composeRule.onNodeWithText(text(R.string.finish_onboarding)).performClick()
+                waitForTextStr(text(R.string.vault_empty_title), 60_000)
+            } else {
+                waitForTextStr(text(R.string.unlock_title), 30_000)
+                composeRule.onNodeWithText(text(R.string.master_password))
+                    .performTextInput(testPassword())
+                composeRule.onNodeWithText(text(R.string.unlock)).performClick()
+                waitForTextStr(text(R.string.nav_vault), 120_000)
+            }
+
+            fun itemCount(): Int =
+                SharedVaultSession.current()?.status()?.itemCount?.toInt() ?: -1
+
+            /** Type a fresh credential pair into the empty form with real
+             *  key events, then end the session by finishing the browser
+             *  activity (the save trigger used by the 13b e2e test). */
+            fun typeAndFinish(url: String, username: String, password: String) {
+                bringBrowserToFront(url)
+                waitForJs(
+                    "document.readyState === 'complete' && !!document.getElementById('username')",
+                    90_000, "login page load $url",
+                )
+                tapWebElement("username")
+                shell("input text $username")
+                tapWebElement("password")
+                shell("input text $password")
+                hideIme()
+                runOnMainSync {
+                    TestBrowserActivity.activeWebView?.let { wv ->
+                        (wv.context as? android.app.Activity)?.finish()
+                    }
+                }
+            }
+
+            /** The system save dialog -> positive (Save) or negative
+             *  (Don't save) button, matched by AOSP resource id. */
+            fun systemSaveDialog(positive: Boolean) {
+                waitForObject(By.textContains("Studge Pass autofill"), 60_000, "system save dialog")
+                val resId = if (positive) "android:id/autofill_save_yes" else "android:id/autofill_save_no"
+                val button = device.wait(Until.findObject(By.res(resId)), 10_000)
+                    ?: throw AssertionError("system dialog button $resId not found")
+                button.click()
+            }
+
+            // ── Phase A: unlocked, new site (host A) — A1 ──
+            val beforeA = itemCount()
+            typeAndFinish(
+                "http://$hostA:${serverA.port}/login",
+                "newuser@example.com",
+                testPassword2(),
+            )
+            systemSaveDialog(positive = true)
+            waitForObject(By.textContains("Save this login"), 15_000, "save confirmation")
+            waitForObject(By.text("Save"), 10_000, "save button").click()
+            val deadlineA = System.currentTimeMillis() + 15_000
+            var afterA = beforeA
+            while (System.currentTimeMillis() < deadlineA) {
+                afterA = itemCount()
+                if (afterA == beforeA + 1) break
+                Thread.sleep(300L)
+            }
+            assertEquals("new-site save must add exactly one item", beforeA + 1, afterA)
+
+            // ── Phase B: new site (host B), user says NO ──
+            val beforeB = itemCount()
+            typeAndFinish(
+                "http://$hostB:${serverB.port}/login",
+                "nouser@example.com",
+                testPassword2(),
+            )
+            systemSaveDialog(positive = false)
+            // Give any (incorrect) save a chance to land, then assert none did.
+            Thread.sleep(3_000L)
+            assertEquals("saying no must save nothing", beforeB, itemCount())
+
+            // ── Phase C: locked, new site (host C) — A2 ──
+            // Capture the count BEFORE locking: the session status is not
+            // readable while locked.
+            val beforeC = itemCount()
+            SharedVaultSession.drop()
+            typeAndFinish(
+                "http://$hostC:${serverC.port}/login",
+                "lockeduser@example.com",
+                testPassword2(),
+            )
+            systemSaveDialog(positive = true)
+            // The confirmation UI unlocks first when the vault is locked.
+            val unlockTitle = context.getString(R.string.unlock_to_save_title)
+            waitForObject(By.textContains(unlockTitle), 25_000, "unlock-to-save screen")
+            val field = authRoot(unlockTitle)?.findObject(By.clazz("android.widget.EditText"))
+            assertNotNull("password field inside the unlock-to-save window", field)
+            field!!.text = testPassword()
+            composeRule.waitForIdle()
+            tapUnlockWhenSettled(unlockTitle)
+            waitForObject(By.textContains("Save this login"), 25_000, "save confirmation after unlock")
+            waitForObject(By.text("Save"), 10_000, "save button").click()
+            val deadlineC = System.currentTimeMillis() + 15_000
+            var afterC = beforeC
+            while (System.currentTimeMillis() < deadlineC) {
+                afterC = itemCount()
+                if (afterC == beforeC + 1) break
+                Thread.sleep(300L)
+            }
+            assertEquals("locked new-site save must add exactly one item", beforeC + 1, afterC)
+        } finally {
+            serverA.stop()
+            serverB.stop()
+            serverC.stop()
+            runCatching {
+                shell("settings delete secure autofill_service")
+            }
+        }
+    }
 }

@@ -1920,3 +1920,86 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
 - **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
   (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
   `a3_http.log`). User-facing steps: docs/android-setup.md §6.
+
+## Part A (#156) — save a login on a new website (branch fix/save-login-new-website, 2027-01-02)
+
+- **A1 — SaveInfo-only answer on a no-match origin.** `decideFill` gained
+  a required `hasBothCredentialFields` parameter and a new
+  `FillDecision.SaveOnly(origin)`: verified caller + valid framework
+  origin + unlocked + no fillable login match + both credential fields
+  present -> the service answers a `FillResponse` with ONLY `SaveInfo`
+  (SAVE_DATA_TYPE_PASSWORD, username+password ids) and no dataset — the
+  official pattern (developer.android.com/reference/android/service/
+  autofill/SaveInfo: "the FillResponse should contain just the SaveInfo,
+  but no Dataset"). Anything less (missing field, unverified caller, no
+  origin) keeps the fail-closed null answer.
+- **A2 — the locked vault arms the save flow too.** The locked-vault auth
+  response now attaches the same SaveInfo (both field ids present), and
+  `AutofillAuthActivity` returns the SaveInfo-only response (RESULT_OK)
+  when nothing matches after unlock, instead of RESULT_CANCELED — so a
+  new login can be saved after unlocking. `SaveConfirmActivity` still
+  unlocks first when needed; nothing is saved without the confirmation
+  tap. The unused `AuthCancelReason.NO_MATCHES` was removed.
+- **A3 — safety rules unchanged.** The SaveOnly branch sits behind the
+  same `callerVerified` + `hasWebOrigin` gates as filling; unverified
+  callers, missing/mixed origins and errors still answer null; origins
+  are never logged; the confirmation screen is always required.
+- **A4 — tests.** JVM: `FillDecisionTest` +6 (SaveOnly unlocked with both
+  fields; non-login-only matches still SaveOnly; missing one field stays
+  NoMatches; locked stays AuthRequired; unverified and no-origin get
+  nothing even with both fields) — `:app:testDebugUnitTest` autofill
+  suites all green (FillDecisionTest 22/22). Instrumented:
+  `AutofillFlowsSmokeTest.autofillSaveOnNewWebsiteEndToEnd` on studge-p3
+  with three per-run time-derived loopback origins (hermetic across
+  reruns; `TestHttpServer` gained a bind-host parameter): unlocked new
+  site -> system save dialog -> confirmation -> exactly one new item;
+  new site + user says NO -> nothing saved; locked new site -> system
+  dialog -> "Unlock to save" -> unlock -> confirmation -> one new item.
+  Logcat evidence: `decision=SaveOnly` (both unlocked phases) and
+  `decision=AuthRequired` (locked phase). Regression: the full
+  `AutofillFlowsSmokeTest` class (known-website fill/save/auth +
+  slow-unlock) 3/3 green in the same run; `AutofillHostileAppTest`
+  2/2 green on re-run (hostile app offered nothing; positive control
+  offered the dataset). Red evidence for the fix is issue #156's
+  pre-fix reproduction (logcat "showSaveLocked: no saveInfo from
+  service").
+- **A4 real-Firefox run on studge-p3 (Firefox 162.0.2, local page
+  http://localhost:8000/login.html via adb reverse, FAKE credentials
+  only).** Complete round trip verified: (1) field focus in real
+  Firefox -> logcat `fill request: hasOrigin=true userField=true
+  passField=true unlocked=true matches=0 callerVerified=true
+  decision=SaveOnly` (the A1 path; locked focus gives the
+  "Unlock Studge Pass to fill" chip, screenshots
+  `docs/screenshots/phase-156-save-new-site/step-a4-01..03`);
+  (2) typing fake credentials + submit -> the SYSTEM save dialog
+  "Save password to Studge Pass autofill?" for http://localhost:8000
+  on a site with NO matching item (step-a4-02; pre-fix no dialog
+  appeared on new origins — issue #156); (3) Save -> onSaveRequest
+  fired (`RemoteFillService: calling onSaveRequest()`), the service
+  returned the SaveConfirmActivity PendingIntent
+  (`AutofillSession: Starting intent sender on save()`); (4) the
+  confirmation activity launched (Android 14 BAL blocked the first
+  attempt while the app process was CACHED_EMPTY — logcat
+  `Background activity launch blocked ... BAL_BLOCK`; with the app
+  process warm the start succeeded, result code=0) showing
+  "Unlock to save" -> unlock -> "Save this login?" with the captured
+  draft (Site: localhost, the typed username); (5) Save -> the item
+  "localhost / firefox.user@example.com (Login)" is in the vault
+  (hierarchy evidence D:/dev/tmp/ff43.xml, ff46.xml; the emulator's
+  screencap broke mid-session so the last two steps are hierarchy
+  dumps, not PNGs). Firefox's own password manager was still enabled
+  and showed its own dialog once — dismissed with "Never save"; the
+  docs already instruct disabling it while testing.
+- **A5 — docs.** docs/android-setup.md #156 note corrected (save works
+  on new origins now, unlocked and locked); D-0628 (DECISIONS.md) and
+  R-1320 (THREAT_MODEL.md) record the decision and the threat row.
+- **Environment notes.** Two emulator flakes hit during the runs, both
+  environmental, not code: (1) a Google-component "default browser"
+  role dialog (RequestRoleActivity) popped mid-test and blocked input
+  injection (keyDispatchingTimedOut) — dismissed, re-run green;
+  (2) the real Firefox left over from the A3 session was in the
+  foreground and the emulator was rendering at ~0.5 fps under load —
+  force-stopped, re-run green. The first version of the new instrumented
+  test used fixed loopback hosts and was NOT hermetic across reruns
+  (a previous run's items matched) — fixed with per-run time-derived
+  127.x hosts.

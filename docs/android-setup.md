@@ -235,11 +235,14 @@ Using it:
   tap the username field, pick the dataset. Fill, save and per-origin iframe
   isolation were verified end-to-end on Firefox 162.0.2 (screenshots
   `step-a3-03..10`).
-- The save flow currently triggers only on origins that already have a
-  matching vault item (issue #156); on new origins the browser's own manager
-  prompts instead. Disable it while testing — Firefox: Settings > Passwords >
-  "Autofill in Firefox" off; Chrome: Settings > Password manager > offer to
-  save passwords off.
+- The save flow works on new origins too (issue #156, fixed): with no
+  matching vault item the service answers a SaveInfo-only response, so
+  the system save dialog appears after the form is submitted — unlocked,
+  and locked (the confirmation sheet unlocks first). Nothing is saved
+  without the confirmation tap. Disable the browser's own manager while
+  testing so the two prompts do not overlap — Firefox: Settings >
+  Passwords > "Autofill in Firefox" off; Chrome: Settings > Password
+  manager > offer to save passwords off.
 - Chrome caveat (verified by logcat on this emulator): Chrome 113, the newest
   build installable without Play Store sign-in, never sends fill requests to
   the Android autofill framework — no `onFillRequest` reaches the service and

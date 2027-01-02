@@ -1709,3 +1709,45 @@ with the approved SPEC; the founder approves them by merging PR #47.
   fingerprint — log D:/dev/tmp/a2-red.log), `noRotationSingleEntryHistoryIsTheCurrentSigner`,
   `multipleSignersReturnsAllCurrentSignersAndAllMustBeListed`,
   `wrongCertificateIsNotVerified`, `emptyOrNullSigningInfoFailsClosed`.
+
+## D-0628 — A site with no saved login gets a SaveInfo-only fill response so the system offers to save (issue #156, A1/A2)
+
+- **Decision:** when the verified-browser gate passes, the framework
+  origin is valid and the form has BOTH credential fields, but no
+  fillable login matches the origin, the autofill service answers a
+  `FillResponse` that carries ONLY `SaveInfo` (SAVE_DATA_TYPE_PASSWORD,
+  the username+password field ids) and no dataset — the official pattern
+  (developer.android.com/reference/android/service/autofill/SaveInfo:
+  "There might be cases where the AutofillService knows how to fill the
+  screen, but the user has no data for it. In that case, the
+  FillResponse should contain just the SaveInfo, but no Dataset";
+  `FillResponse.Builder.setSaveInfo`). The same SaveInfo is attached to
+  the locked-vault auth response, and the post-unlock auth activity
+  returns the SaveInfo-only response when nothing matches, so a new
+  login can be saved after unlocking too. Nothing is ever saved without
+  the system save dialog plus the app's confirmation UI
+  (`SaveConfirmActivity`, which unlocks first when the vault is locked).
+- **Why:** previously a no-match origin answered `null`, so the
+  framework never armed a save session and `onSaveRequest` never fired
+  (issue #156, logcat "showSaveLocked: no saveInfo from service") — a
+  user with a good vault had no way to save a first login on a new site
+  from the browser.
+- **Safety rules unchanged (A3):** unverified callers, missing or mixed
+  origins and any error still answer `null` (the SaveOnly branch sits
+  behind the same `callerVerified` + `hasWebOrigin` gates as filling);
+  origins are never logged; the confirmation screen is always required.
+- **Options considered:** answer null and let the browser's own password
+  manager prompt (rejected: splits credentials across managers, and the
+  browser manager may sync them to a cloud the user did not choose);
+  build a dataset that saves directly (rejected: no confirmation
+  screen); SaveInfo-only response (chosen — the documented pattern).
+- **Status:** Proposed (work-order Part A steps A1-A3, 2027-01-02);
+  founder review via draft PR.
+- **Tests:** `FillDecisionTest` (SaveOnly when unlocked with both fields
+  and no fillable match; NoMatches when a field is missing; locked stays
+  AuthRequired; unverified/no-origin get nothing), instrumented
+  `AutofillFlowsSmokeTest.autofillSaveOnNewWebsiteEndToEnd` (unlocked
+  new site saves exactly one item; user says no saves nothing; locked
+  new site saves through the unlock-to-save screen — logcat evidence
+  `decision=SaveOnly` / `decision=AuthRequired`), plus the real-Firefox
+  run on studge-p3 (see docs/android-setup.md).

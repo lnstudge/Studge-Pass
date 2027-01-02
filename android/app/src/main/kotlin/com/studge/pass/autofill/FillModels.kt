@@ -43,6 +43,18 @@ sealed class FillDecision {
     /** Unlocked but no item matches this origin. */
     data object NoMatches : FillDecision()
 
+    /**
+     * Unlocked, no fillable login for this origin, but the form has both
+     * credential fields: answer with a FillResponse that carries ONLY
+     * SaveInfo (no dataset) so the system offers to save a new login
+     * (#156/A1). Official pattern — developer.android.com/reference/
+     * android/service/autofill/SaveInfo: "There might be cases where the
+     * AutofillService knows how to fill the screen, but the user has no
+     * data for it. In that case, the FillResponse should contain just the
+     * SaveInfo, but no Dataset."
+     */
+    data class SaveOnly(val origin: PageOrigin) : FillDecision()
+
     /** Unlocked with matches: build one dataset per match. */
     data class Fill(val origin: PageOrigin, val matches: List<FillMatch>) : FillDecision()
 }
@@ -59,6 +71,10 @@ const val MAX_FILL_MATCHES = 5
  * system-stamped calling component. An unverified caller gets nothing —
  * before any origin or lock handling — because the web domain itself is
  * app-provided and cannot be trusted on its own.
+ *
+ * #156/A1: [hasBothCredentialFields] gates the SaveOnly answer — a
+ * SaveInfo-only response is offered only when the form really has both
+ * the username and the password field.
  */
 fun decideFill(
     hasWebOrigin: Boolean,
@@ -67,6 +83,7 @@ fun decideFill(
     isUnlocked: Boolean,
     matches: List<FillMatch>,
     callerVerified: Boolean,
+    hasBothCredentialFields: Boolean,
 ): FillDecision {
     if (!callerVerified) {
         return FillDecision.UnverifiedCaller
@@ -79,10 +96,17 @@ fun decideFill(
     }
     val origin = PageOrigin(scheme = scheme.lowercase(), domain = domain.lowercase())
     val fillable = fillableMatches(matches)
-    if (fillable.isEmpty()) {
-        return FillDecision.NoMatches
+    if (fillable.isNotEmpty()) {
+        return FillDecision.Fill(origin, fillable)
     }
-    return FillDecision.Fill(origin, fillable)
+    // #156/A1: no fillable login for this origin. Arm the save flow only
+    // when the form really has both credential fields; anything less keeps
+    // the old fail-closed null answer.
+    return if (hasBothCredentialFields) {
+        FillDecision.SaveOnly(origin)
+    } else {
+        FillDecision.NoMatches
+    }
 }
 
 /** The only item kind with username/password fields fillable into forms. */

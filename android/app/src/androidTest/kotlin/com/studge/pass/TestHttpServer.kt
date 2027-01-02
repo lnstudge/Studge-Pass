@@ -19,10 +19,14 @@ import kotlin.concurrent.thread
  * happy path.
  *
  * Test only; binds loopback, serves static strings, no secrets.
+ * #156: the bind host is a parameter so a test can run several servers on
+ * distinct loopback IPs (127.0.0.2, 127.0.0.3, ...) and treat each as a
+ * genuinely different web origin; the default server is also reachable as
+ * "localhost" (a second origin name for the same socket).
  */
-class TestHttpServer {
+class TestHttpServer(bindHost: String = "127.0.0.1") {
 
-    private val server = ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+    private val server = ServerSocket(0, 8, java.net.InetAddress.getByName(bindHost))
     private val running = java.util.concurrent.atomic.AtomicBoolean(true)
     private var thread: Thread? = null
 

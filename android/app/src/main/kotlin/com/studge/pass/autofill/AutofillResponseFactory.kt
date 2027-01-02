@@ -37,6 +37,31 @@ import com.studge.pass.R
  */
 object AutofillResponseFactory {
 
+    /**
+     * The SaveInfo for a username/password form: the required ids are the
+     * form's username/password fields, so the save request carries exactly
+     * the credentials the user edited. Shared by the fill response, the
+     * SaveOnly response (#156/A1) and the locked-vault auth response (A2).
+     */
+    fun saveInfo(usernameId: AutofillId, passwordId: AutofillId): SaveInfo =
+        SaveInfo.Builder(
+            SaveInfo.SAVE_DATA_TYPE_PASSWORD,
+            arrayOf(usernameId, passwordId),
+        ).build()
+
+    /**
+     * A FillResponse with ONLY SaveInfo and no dataset (#156/A1): the
+     * official pattern for "the service knows how to fill this screen but
+     * the user has no data for it" (developer.android.com/reference/android/
+     * service/autofill/SaveInfo). Arms the framework save flow on a site
+     * with no saved login; nothing is filled and nothing is saved without
+     * the confirmation UI.
+     */
+    fun buildSaveOnlyResponse(usernameId: AutofillId, passwordId: AutofillId): FillResponse =
+        FillResponse.Builder()
+            .setSaveInfo(saveInfo(usernameId, passwordId))
+            .build()
+
     /** Inline suggestion constraints handed over from the fill request. */
     data class InlineConfig(val spec: InlinePresentationSpec, val maxCount: Int)
 
@@ -87,12 +112,7 @@ object AutofillResponseFactory {
         if (added == 0) return BuiltFillResponse(null, 0, false)
         // The required ids are the form's username/password fields, so the
         // save request carries exactly the credentials the user edited.
-        response.setSaveInfo(
-            SaveInfo.Builder(
-                SaveInfo.SAVE_DATA_TYPE_PASSWORD,
-                arrayOf(usernameId, passwordId),
-            ).build()
-        )
+        response.setSaveInfo(saveInfo(usernameId, passwordId))
         return BuiltFillResponse(response.build(), added, inlineAdded)
     }
 
