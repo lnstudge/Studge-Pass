@@ -141,9 +141,17 @@ class FirefoxExt:
             log_output=args.geckolog,
         )
         self.driver = webdriver.Firefox(options=options, service=self.service)
-        # Session-lifetime (temporary) install is the default; `permanent`
-        # must NOT be passed.
-        self.driver.install_web_extension(str(args.xpi))
+        # Temporary (session-lifetime) install of the UNSIGNED build: the
+        # classic install_addon path allows it (the newer BiDi
+        # install_web_extension path refuses unsigned add-ons with
+        # ERROR_SIGNEDSTATE_REQUIRED even when xpinstall.signatures.required
+        # is false). install_addon is deprecated in selenium 4.55 — filter
+        # that warning only.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self.driver.install_addon(str(args.xpi), temporary=True)
         log("temporary add-on installed")
         self.popup_handle = None
         self.fixture_handle = None
