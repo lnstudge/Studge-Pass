@@ -1,11 +1,17 @@
 package com.studge.pass
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.background
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
@@ -17,15 +23,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.studge.pass.autofill.SaveConfirmActivity
+import com.studge.pass.autofill.SaveRequestRegistry
 import com.studge.pass.ui.AppState
 import com.studge.pass.ui.AppViewModel
 import com.studge.pass.ui.AutoLockManager
@@ -90,6 +103,16 @@ class MainActivity : FragmentActivity() {
                     onDispose { autoLock.stop() }
                 }
 
+                // A1 (work order 2027-01-02): without the notification
+                // permission no reminder can be posted, so a save draft the
+                // confirmation screen never opened is shown here instead —
+                // the next time the app is opened, while the draft is still
+                // valid (memory-only, 5-minute limit).
+                var pendingSaveId by remember { mutableStateOf<Long?>(null) }
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    pendingSaveId = SaveRequestRegistry.firstPendingUnopened()
+                }
+
                 // Any touch resets the idle timer (observed, never consumed).
                 Box(
                     modifier = Modifier.pointerInput(Unit) {
@@ -103,13 +126,29 @@ class MainActivity : FragmentActivity() {
                         }
                     },
                 ) {
-                    AppRoot(
-                        state = state,
-                        busy = busy,
-                        vaultUi = vaultUi,
-                        viewModel = viewModel,
-                        repository = repository,
-                    )
+                    Column(Modifier.fillMaxSize()) {
+                        val pending = pendingSaveId
+                        if (pending != null) {
+                            PendingSaveBanner(
+                                onReview = {
+                                    pendingSaveId = null
+                                    startActivity(
+                                        Intent(this@MainActivity, SaveConfirmActivity::class.java)
+                                            .putExtra(SaveConfirmActivity.EXTRA_SAVE_ID, pending),
+                                    )
+                                },
+                            )
+                        }
+                        Box(Modifier.weight(1f)) {
+                            AppRoot(
+                                state = state,
+                                busy = busy,
+                                vaultUi = vaultUi,
+                                viewModel = viewModel,
+                                repository = repository,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -121,6 +160,35 @@ class AppViewModelFactory(private val repository: VaultRepository) : ViewModelPr
         require(modelClass.isAssignableFrom(AppViewModel::class.java)) { "unknown ViewModel class" }
         @Suppress("UNCHECKED_CAST")
         return AppViewModel(repository) as T
+    }
+}
+
+/**
+ * A1 (work order 2027-01-02): shown when a save draft is still waiting and
+ * the confirmation screen never opened (notification permission missing or
+ * notification dismissed). The banner itself shows no website, username or
+ * password — "Review" opens the same confirmation screen, which does.
+ */
+@Composable
+private fun PendingSaveBanner(onReview: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(
+                horizontal = com.studge.pass.design.StudgeColors.space4,
+                vertical = com.studge.pass.design.StudgeColors.space2,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.pending_save_banner),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onReview) {
+            Text(stringResource(R.string.pending_save_review))
+        }
     }
 }
 

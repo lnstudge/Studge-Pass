@@ -96,6 +96,8 @@ class StudgeAutofillService : AutofillService() {
                     isUnlocked = unlocked,
                     matches = matches,
                     callerVerified = callerVerified,
+                    hasBothCredentialFields =
+                        parsed.usernameFieldId != null && parsed.passwordFieldId != null,
                 )
                 // DEBUG-only diagnostic for the R-1301 hostile-app test
                 // (AutofillHostileAppTest reads it back via logcat). Booleans
@@ -116,6 +118,21 @@ class StudgeAutofillService : AutofillService() {
                     FillDecision.UnverifiedCaller,
                     FillDecision.NoOrigin,
                     FillDecision.NoMatches -> callback.onSuccess(null)
+                    // #156/A1: no saved login for this origin, but the form
+                    // has both credential fields — arm the save flow with a
+                    // SaveInfo-only response (no dataset). Ids re-checked
+                    // here (defence in depth behind the decision).
+                    is FillDecision.SaveOnly -> {
+                        val usernameId = parsed.usernameFieldId
+                        val passwordId = parsed.passwordFieldId
+                        callback.onSuccess(
+                            if (usernameId != null && passwordId != null) {
+                                AutofillResponseFactory.buildSaveOnlyResponse(usernameId, passwordId)
+                            } else {
+                                null
+                            },
+                        )
+                    }
                     FillDecision.AuthRequired -> callback.onSuccess(authResponse(request, parsed))
                     is FillDecision.Fill -> callback.onSuccess(buildFillResponse(request, parsed, decision))
                 }
@@ -154,6 +171,14 @@ class StudgeAutofillService : AutofillService() {
                         // autofilled app's context; the activity performs the
                         // save itself and returns RESULT_OK (API 28 contract).
                         callback.onSuccess(pending.intentSender)
+                        // A1 (work order 2027-01-02): early Android 14 can
+                        // block that activity start from the browser context,
+                        // which would lose the login silently. The watchdog
+                        // runs in a process-lifetime scope (the system unbinds
+                        // this service right after the callback) and posts a
+                        // reminder notification ~3 s later if the draft was
+                        // never opened.
+                        SaveReminder.watch(this@StudgeAutofillService, id)
                     }
                 }
             } catch (e: CancellationException) {
@@ -220,9 +245,16 @@ class StudgeAutofillService : AutofillService() {
                 AutofillResponseFactory.inlinePresentation(this, label, inline.spec),
             )
         }
-        return FillResponse.Builder()
+        val responseBuilder = FillResponse.Builder()
             .addDataset(datasetBuilder.build())
-            .build()
+        // #156/A2: the locked answer also arms the save flow, so a new
+        // login can be saved after unlocking (the confirmation UI unlocks
+        // first when needed). Same condition as the SaveOnly answer: both
+        // credential fields present.
+        if (usernameId != null && passwordId != null) {
+            responseBuilder.setSaveInfo(AutofillResponseFactory.saveInfo(usernameId, passwordId))
+        }
+        return responseBuilder.build()
     }
 
     /**

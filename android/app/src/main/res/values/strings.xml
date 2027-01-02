@@ -151,4 +151,30 @@
     <string name="action_save">Save</string>
     <string name="action_dont_save">Don\'t save</string>
     <string name="save_failed">Could not save this login. You can add it from the app instead.</string>
+
+    <!-- A1 (work order 2027-01-02): save-reminder notification + autofill settings.
+         The notification text never contains the website, username or password. -->
+    <string name="save_reminder_channel">Save reminders</string>
+    <string name="save_reminder_title">Login not saved yet</string>
+    <string name="save_reminder_text">Tap to finish.</string>
+    <string name="settings_autofill_title">Autofill</string>
+    <string name="settings_autofill_status_on">Studge Pass is the autofill service on this device.</string>
+    <string name="settings_autofill_status_off">Studge Pass is not the autofill service on this device.</string>
+    <string name="settings_autofill_turn_on">Turn on autofill</string>
+    <string name="settings_notifications_title">Notifications</string>
+    <string name="settings_notifications_why">Some Android versions can block the save screen when you save a login from a browser. A notification is then the only way to tell you the login is still waiting.</string>
+    <string name="settings_notifications_allow">Allow notifications</string>
+    <string name="settings_notifications_granted">Notifications are allowed.</string>
+    <string name="pending_save_banner">A login is waiting to be saved.</string>
+    <string name="pending_save_review">Review</string>
+
+    <!-- A3 (work order 2027-01-02): duplicate check in the save confirmation -->
+    <string name="save_checking">Checking your vault…</string>
+    <string name="save_already_title">Already saved</string>
+    <string name="save_already_body">This login is already in your vault. Nothing was added.</string>
+    <string name="save_already_done">Done</string>
+    <string name="save_update_title">Update password?</string>
+    <string name="save_update_body">A login for %1$s with this username already exists.</string>
+    <string name="save_update_action">Update password</string>
+    <string name="save_as_new_action">Save as new</string>
 </resources>

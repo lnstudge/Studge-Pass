@@ -35,6 +35,7 @@ class FillDecisionTest {
             isUnlocked = true,
             matches = listOf(loginMatch),
             callerVerified = true,
+            hasBothCredentialFields = true,
         )
         assertEquals(FillDecision.NoOrigin, decision)
     }
@@ -43,15 +44,15 @@ class FillDecisionTest {
     fun emptySchemeOrDomainFailsClosed() {
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, "", "example.com", true, listOf(loginMatch), callerVerified = true),
+            decideFill(true, "", "example.com", true, listOf(loginMatch), callerVerified = true, hasBothCredentialFields = true),
         )
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, "https", "", true, listOf(loginMatch), callerVerified = true),
+            decideFill(true, "https", "", true, listOf(loginMatch), callerVerified = true, hasBothCredentialFields = true),
         )
         assertEquals(
             FillDecision.NoOrigin,
-            decideFill(true, null, "example.com", true, listOf(loginMatch), callerVerified = true),
+            decideFill(true, null, "example.com", true, listOf(loginMatch), callerVerified = true, hasBothCredentialFields = true),
         )
     }
 
@@ -64,19 +65,74 @@ class FillDecisionTest {
             isUnlocked = false,
             matches = listOf(loginMatch),
             callerVerified = true,
+            hasBothCredentialFields = true,
         )
         assertEquals(FillDecision.AuthRequired, decision)
     }
 
     @Test
     fun unlockedWithoutMatchesOffersNothing() {
-        val decision = decideFill(true, "https", "example.com", true, emptyList(), callerVerified = true)
+        val decision = decideFill(true, "https", "example.com", true, emptyList(), callerVerified = true,
+            hasBothCredentialFields = false)
         assertEquals(FillDecision.NoMatches, decision)
     }
 
     @Test
+    fun unlockedNewSiteWithBothFieldsArmsTheSaveFlow() {
+        // #156/A1: no login matches this origin, but the form has both
+        // credential fields — the answer must be a SaveInfo-only response
+        // (official pattern, developer.android.com/reference/android/
+        // service/autofill/SaveInfo), not null.
+        val decision = decideFill(true, "https", "newsite.example", true, emptyList(), callerVerified = true,
+            hasBothCredentialFields = true)
+        assertEquals(FillDecision.SaveOnly(PageOrigin("https", "newsite.example")), decision)
+    }
+
+    @Test
+    fun unlockedNewSiteWithOnlyNonLoginMatchesArmsTheSaveFlow() {
+        val decision = decideFill(true, "https", "newsite.example", true, listOf(noteMatch),
+            callerVerified = true, hasBothCredentialFields = true)
+        assertEquals(FillDecision.SaveOnly(PageOrigin("https", "newsite.example")), decision)
+    }
+
+    @Test
+    fun unlockedNewSiteMissingOneFieldStillOffersNothing() {
+        // A1 conditions: verified browser + valid origin + BOTH fields.
+        val decision = decideFill(true, "https", "newsite.example", true, emptyList(), callerVerified = true,
+            hasBothCredentialFields = false)
+        assertEquals(FillDecision.NoMatches, decision)
+    }
+
+    @Test
+    fun lockedNewSiteStillRequiresAuthNotSaveOnly() {
+        // A2: the locked answer is the auth dataset (which carries SaveInfo
+        // at the service level); the decision itself stays AuthRequired.
+        val decision = decideFill(true, "https", "newsite.example", false, emptyList(), callerVerified = true,
+            hasBothCredentialFields = true)
+        assertEquals(FillDecision.AuthRequired, decision)
+    }
+
+    @Test
+    fun unverifiedCallerNewSiteGetsNothingNotEvenSaveOnly() {
+        // A3: a hostile app must not arm a save flow on a forged origin.
+        val decision = decideFill(true, "https", "bank.example", true, emptyList(), callerVerified = false,
+            hasBothCredentialFields = true)
+        assertEquals(FillDecision.UnverifiedCaller, decision)
+    }
+
+    @Test
+    fun noOriginNewSiteGetsNothingNotEvenSaveOnly() {
+        // A3: mixed/missing origins (two different origins on one page)
+        // surface as hasWebOrigin=false and must not arm a save flow.
+        val decision = decideFill(false, null, null, true, emptyList(), callerVerified = true,
+            hasBothCredentialFields = true)
+        assertEquals(FillDecision.NoOrigin, decision)
+    }
+
+    @Test
     fun nonLoginKindsAreNotFillable() {
-        val decision = decideFill(true, "https", "example.com", true, listOf(noteMatch), callerVerified = true)
+        val decision = decideFill(true, "https", "example.com", true, listOf(noteMatch), callerVerified = true,
+            hasBothCredentialFields = false)
         assertEquals(FillDecision.NoMatches, decision)
     }
 
@@ -89,6 +145,7 @@ class FillDecisionTest {
             isUnlocked = true,
             matches = listOf(loginMatch, noteMatch),
             callerVerified = true,
+            hasBothCredentialFields = true,
         )
         val fill = decision as FillDecision.Fill
         assertEquals("https://example.com/", fill.origin.toUrl())
@@ -100,7 +157,8 @@ class FillDecisionTest {
         val many = (1..MAX_FILL_MATCHES + 3).map {
             loginMatch.copy(itemId = "%032x".format(it), title = "Item $it")
         }
-        val decision = decideFill(true, "https", "example.com", true, many, callerVerified = true)
+        val decision = decideFill(true, "https", "example.com", true, many, callerVerified = true,
+            hasBothCredentialFields = true)
         val fill = decision as FillDecision.Fill
         assertEquals(MAX_FILL_MATCHES, fill.matches.size)
     }
@@ -134,6 +192,7 @@ class FillDecisionTest {
             isUnlocked = true,
             matches = listOf(loginMatch),
             callerVerified = false,
+            hasBothCredentialFields = true,
         )
         assertEquals(FillDecision.UnverifiedCaller, decision)
     }
@@ -150,6 +209,7 @@ class FillDecisionTest {
             isUnlocked = false,
             matches = emptyList(),
             callerVerified = false,
+            hasBothCredentialFields = true,
         )
         assertEquals(FillDecision.UnverifiedCaller, decision)
     }

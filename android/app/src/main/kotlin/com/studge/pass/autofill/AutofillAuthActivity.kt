@@ -68,7 +68,6 @@ enum class AuthCancelReason {
     ORIGIN_NOT_ALLOWED,
     CALLER_NOT_VERIFIED,
     MISSING_FIELD_IDS,
-    NO_MATCHES,
     REVEAL_FAILED,
     BUILD_ERROR,
 }
@@ -226,7 +225,14 @@ class AutofillAuthActivity : FragmentActivity() {
         val bridge = AutofillVaultBridge()
         val matches = fillableMatches(bridge.matchesForUrl(origin))
         if (matches.isEmpty()) {
-            return BuildOutcome(null, AuthCancelReason.NO_MATCHES, 0, false)
+            // #156/A2: unlocked on a site with no saved login — arm the
+            // save flow with a SaveInfo-only response instead of
+            // cancelling, so the new login can be saved after this
+            // unlock. Both field ids were required above, so the SaveInfo
+            // is well-formed. Nothing is filled (no dataset) and nothing
+            // is saved without the confirmation UI.
+            val response = AutofillResponseFactory.buildSaveOnlyResponse(usernameId, passwordId)
+            return BuildOutcome(response, AuthCancelReason.NONE, 0, false)
         }
         val inline = readInlineConfig()
         // FillResponse exposes no dataset getter, so the factory reports the
