@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, Card, CopyButton, Field, Input, PasswordField, ProgressBar } from "@studge/design";
+import * as api from "../lib/api";
 
 export function Generator({
   onGenerate,
@@ -44,7 +45,12 @@ export function Generator({
         <ProgressBar segments={[{ value: 100, color: "var(--color-good)" }]} />
         <div className="sd-row">
           <Button onClick={regenerate}>{t("generator.regenerate")}</Button>
-          {password && <CopyButton value={password} label={t("generator.copy")} />}
+          {password && (
+            // S3 C3: a generated password is a secret — its copy goes
+            // through the Rust-side clipboard guard (marked write +
+            // hash-compared clear), not the webview's own clipboard write.
+            <CopyButton value={password} copyValue={api.copySecretText} label={t("generator.copy")} />
+          )}
         </div>
       </div>
     </Card>

@@ -2,7 +2,10 @@
 //! Studge Pass desktop app library: the testable API surface. The binary
 //! (`main.rs`) only wires Tauri to [`run`].
 
+use tauri::Manager;
+
 pub mod api;
+pub mod clipboard;
 mod commands;
 pub mod keystore;
 
@@ -14,7 +17,7 @@ pub fn run() {
     // before the UI comes up. Best effort; retried on every start.
     api::cleanup_legacy_password_entries(&home);
     let state = api::AppState::new(home);
-    let result = tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -25,6 +28,7 @@ pub fn run() {
             commands::list_items,
             commands::reveal_item,
             commands::copy_item,
+            commands::copy_secret_text,
             commands::item_view,
             commands::add_item,
             commands::update_item,
@@ -58,10 +62,24 @@ pub fn run() {
             commands::emergency_list,
             commands::emergency_revoke,
         ])
-        .run(tauri::generate_context!());
-    if let Err(error) = result {
-        // Startup failure only; the error never contains secret material.
-        eprintln!("studge-desktop: {error}");
-        std::process::exit(1);
+        .on_window_event(|window, event| {
+            // S3 C1: a copied secret must not survive the app. Best effort;
+            // the clear only fires while the clipboard still holds our copy.
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                api::clear_clipboard_on_exit(&window.state::<api::AppState>());
+            }
+        })
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|handle, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                api::clear_clipboard_on_exit(&handle.state::<api::AppState>());
+            }
+        }),
+        Err(error) => {
+            // Startup failure only; the error never contains secret material.
+            eprintln!("studge-desktop: {error}");
+            std::process::exit(1);
+        }
     }
 }

@@ -1,8 +1,10 @@
 // Pure UI state machine — unit-tested with vitest, no Tauri needed.
 //
-// Secret-handling rule: revealed/copied field values live in `clipboard`
-// only with a countdown; `clearSecrets` wipes them (called on lock and when
-// the countdown hits zero). TOTP codes and generated passwords are treated
+// Secret-handling rule: revealed field values live in `revealed` only until
+// lock/clearSecrets. Copied values NEVER enter JS state (S3 C1): the Rust
+// side writes the OS clipboard and clears it, hash-compared, at the end of
+// the countdown, on lock and on quit — `clipboard` here is display state
+// (field + countdown) only. TOTP codes and generated passwords are treated
 // the same way via `revealed`.
 
 import type { DeviceView, HealthView, ItemSummary, ItemView, KindView, Settings, ShareOverview } from "./api";
@@ -22,7 +24,7 @@ export interface UiState {
   activeIndex: number;
   revealed: string | null;
   totp: string | null;
-  clipboard: { value: string; field: string; secondsLeft: number } | null;
+  clipboard: { field: string; secondsLeft: number } | null;
   importResult: { imported: number; skipped: number } | null;
   health: HealthView | null;
   healthLoading: boolean;
@@ -71,7 +73,7 @@ export type Action =
   | { type: "select"; id: string; view: ItemView }
   | { type: "revealed"; value: string }
   | { type: "totp"; value: string | null }
-  | { type: "copied"; value: string; field: string }
+  | { type: "copied"; field: string }
   | { type: "tick" }
   | { type: "error"; message: string }
   | { type: "clearSecrets" }
@@ -126,10 +128,10 @@ export function reducer(state: UiState, action: Action): UiState {
     case "totp":
       return { ...state, totp: action.value };
     case "copied":
+      // Display state only — the secret itself never enters JS state (C1).
       return {
         ...state,
         clipboard: {
-          value: action.value,
           field: action.field,
           secondsLeft: state.settings.clipboard_seconds || CLIPBOARD_SECONDS,
         },
@@ -137,7 +139,8 @@ export function reducer(state: UiState, action: Action): UiState {
     case "tick": {
       if (!state.clipboard) return state;
       const secondsLeft = state.clipboard.secondsLeft - 1;
-      // Countdown reached zero: clear the clipboard value from state.
+      // Countdown reached zero: clear the display state. The OS clipboard
+      // itself is cleared by the Rust side's own timer (C1).
       return secondsLeft <= 0
         ? { ...state, clipboard: null }
         : { ...state, clipboard: { ...state.clipboard, secondsLeft } };

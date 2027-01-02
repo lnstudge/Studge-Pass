@@ -1,5 +1,6 @@
 {
   "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["offscreen"],
   "commands": {
     "fill-best-match": {
       "suggested_key": { "default": "Ctrl+Shift+F" },

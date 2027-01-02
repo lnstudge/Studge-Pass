@@ -4,8 +4,9 @@
 // gated on an explicitly typed 10-digit code (never auto-approves), the
 // lockout-guard banner renders on the Recovery screen and the home/health
 // banner only when the guard warns, the kit write never takes a path from
-// the frontend (Rust-side OS save dialog), and copying the confirmation code
-// clears the OS clipboard after the countdown.
+// the frontend (Rust-side OS save dialog), and copying the confirmation
+// code routes through the Rust-side clipboard guard (S3 C3) instead of the
+// webview writing the OS clipboard itself.
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -53,6 +54,7 @@ vi.mock("../src/lib/api", () => ({
     request_seed: "ee".repeat(32),
     confirmation_code: "1234567890",
   }),
+  copySecretText: vi.fn().mockResolvedValue(undefined),
   recoveryApprove: vi.fn().mockResolvedValue("ff".repeat(64)),
   recoveryCancel: vi.fn(),
   recoveryFinish: vi.fn(),
@@ -222,7 +224,7 @@ describe("Recovery screen (SPEC 10)", () => {
     expect(container.textContent).not.toContain("recovery.kitWritten");
   });
 
-  it("copying the confirmation code clears the OS clipboard after the countdown", async () => {
+  it("copying the confirmation code routes through the Rust clipboard guard", async () => {
     const { container } = mount(createElement(Recovery, { onError: () => undefined }));
     await act(async () => {
       await Promise.resolve();
@@ -237,22 +239,45 @@ describe("Recovery screen (SPEC 10)", () => {
     expect(codeEl?.textContent).toBe("1234567890");
     const copyBtn = codeEl!.nextElementSibling as HTMLButtonElement;
     expect(copyBtn.tagName).toBe("BUTTON");
-    vi.useFakeTimers();
-    try {
-      await act(async () => {
-        copyBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-        await Promise.resolve();
-      });
-      expect(writeText).toHaveBeenCalledWith("1234567890");
-      act(() => {
-        vi.advanceTimersByTime(31 * 1000);
-      });
-      expect(writeText).toHaveBeenCalledWith("");
-      // The code stays readable on screen (out-of-band flow); only the OS
-      // clipboard is cleared.
-      expect(container.querySelector(".sd-confirm-code")?.textContent).toBe("1234567890");
-    } finally {
-      vi.useRealTimers();
-    }
+    vi.mocked(api.copySecretText).mockClear();
+    await act(async () => {
+      copyBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    // S3 C3: the copy goes through the Rust-side guard (marked write +
+    // hash-compared clear at countdown end / lock / quit) — the webview
+    // never writes the OS clipboard itself.
+    expect(api.copySecretText).toHaveBeenCalledWith("1234567890");
+    expect(writeText).not.toHaveBeenCalled();
+    // The code stays readable on screen (out-of-band flow).
+    expect(container.querySelector(".sd-confirm-code")?.textContent).toBe("1234567890");
+  });
+
+  it("copying the request seed routes through the Rust clipboard guard", async () => {
+    const { container } = mount(createElement(Recovery, { onError: () => undefined }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      clickButton(container, "recovery.createRequest").dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    const seed = "ee".repeat(32);
+    // The seed input, then the first button after it in document order is
+    // its CopyButton.
+    const all = [...container.querySelectorAll("input, button")];
+    const idx = all.findIndex((el) => el instanceof HTMLInputElement && el.value === seed);
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const seedCopyBtn = all.slice(idx + 1).find((el) => el.tagName === "BUTTON") as HTMLButtonElement;
+    expect(seedCopyBtn).toBeDefined();
+    vi.mocked(api.copySecretText).mockClear();
+    await act(async () => {
+      seedCopyBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(api.copySecretText).toHaveBeenCalledWith(seed);
+    expect(writeText).not.toHaveBeenCalled();
   });
 });

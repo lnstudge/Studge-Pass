@@ -20,18 +20,18 @@ describe("ui state machine", () => {
   it("lock wipes revealed values and the clipboard", () => {
     let s: UiState = reducer(initialState, { type: "unlocked", items: [] });
     s = reducer(s, { type: "revealed", value: "hunter2" });
-    s = reducer(s, { type: "copied", value: "hunter2", field: "password" });
+    s = reducer(s, { type: "copied", field: "password" });
     expect(s.revealed).toBe("hunter2");
-    expect(s.clipboard?.value).toBe("hunter2");
+    expect(s.clipboard?.field).toBe("password");
     s = reducer(s, { type: "locked" });
     expect(s.unlocked).toBe(false);
     expect(s.revealed).toBeNull();
     expect(s.clipboard).toBeNull();
   });
 
-  it("clipboard countdown clears the value at zero", () => {
+  it("clipboard countdown clears the display state at zero", () => {
     let s: UiState = reducer(initialState, { type: "unlocked", items: [] });
-    s = reducer(s, { type: "copied", value: "secret", field: "password" });
+    s = reducer(s, { type: "copied", field: "password" });
     expect(s.clipboard?.secondsLeft).toBe(CLIPBOARD_SECONDS);
     for (let i = 0; i < CLIPBOARD_SECONDS; i++) s = reducer(s, { type: "tick" });
     expect(s.clipboard).toBeNull();
@@ -39,7 +39,7 @@ describe("ui state machine", () => {
 
   it("clearSecrets drops revealed and clipboard values", () => {
     let s: UiState = reducer(initialState, { type: "revealed", value: "x" });
-    s = reducer(s, { type: "copied", value: "x", field: "pin" });
+    s = reducer(s, { type: "copied", field: "pin" });
     s = reducer(s, { type: "clearSecrets" });
     expect(s.revealed).toBeNull();
     expect(s.clipboard).toBeNull();
@@ -86,7 +86,7 @@ describe("phase 7 flows", () => {
       type: "settings",
       settings: { auto_lock_minutes: 5, clipboard_seconds: 10, theme: "system", language: "en", hibp_enabled: false },
     });
-    const s = reducer(withSettings, { type: "copied", value: "v", field: "password" });
+    const s = reducer(withSettings, { type: "copied", field: "password" });
     expect(s.clipboard?.secondsLeft).toBe(10);
   });
 });

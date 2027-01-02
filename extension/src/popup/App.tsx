@@ -18,10 +18,14 @@ import { Globe, KeyRound, Lock, Plus, Search, Settings as SettingsIcon, ShieldCh
 import PasskeyPicker from "./PasskeyPicker";
 import { HealthPanel } from "./Health";
 import { SharePanel } from "./Share";
+import { copySecretViaBackground } from "../lib/copySecret";
 
 // All vault access goes through the background worker via runtime messages;
 // the popup never loads the wasm module and never receives the submitted
 // password (the save flow is committed by the worker, THREAT_MODEL R-0802).
+// S3 C5 / C7 (2027-01-02): secret copies go through the background (above),
+// which owns the clipboard write and the countdown clear — closing the
+// popup no longer strands the secret on the OS clipboard.
 
 interface Status {
   configured: boolean;
@@ -472,9 +476,14 @@ function ItemDetail({
           Show username
         </Button>
         {revealed?.field === "password" ? (
+          // S3 C5: the copy goes through the background (copyValue), which
+          // owns the clipboard write and the compare-then-clear at countdown
+          // end and on lock — surviving the popup closing. onExpire only
+          // wipes this popup's own copy of the secret.
           <CopyButton
             value={revealed.value}
             label="Copy password"
+            copyValue={copySecretViaBackground}
             onExpire={onClearRevealed}
           />
         ) : (
@@ -557,7 +566,10 @@ function Generator({ onBack }: { onBack: () => void }) {
       {value && (
         <div className="sd-row" style={{ gap: 8 }}>
           <code style={{ wordBreak: "break-all" }}>{value}</code>
-          <CopyButton value={value} label="Copy" onExpire={() => setValue(null)} />
+          {/* S3 C5: like the password copy — the background owns the write
+              and the countdown clear (copyValue); onExpire wipes the local
+              copy of the generated password. */}
+          <CopyButton value={value} label="Copy" copyValue={copySecretViaBackground} onExpire={() => setValue(null)} />
         </div>
       )}
       {error && <Banner variant="critical" title={error} />}

@@ -17,6 +17,8 @@ import {
   type Settings,
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
+import { isOwnExtensionUrl } from "./lib/origins";
+import { armCopyPersistent, clearArmed, clearOnLock, restoreArmed, type ArmedSnapshot, type ClipboardIo } from "./lib/clipboard";
 import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
 import { tokens } from "@studge/design/tokens";
 import {
@@ -195,6 +197,10 @@ browser.commands.onCommand.addListener((command) => {
 
 browser.alarms.create("studge-lock-tick", { periodInMinutes: 1 });
 browser.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === CLIP_ALARM) {
+    await clearArmedClipboardIfDue();
+    return;
+  }
   if (alarm.name !== "studge-lock-tick") return;
   for (const [id, p] of pendingWA) {
     if (Date.now() > p.expiresAt) pendingWA.delete(id);
@@ -217,18 +223,213 @@ browser.idle.onStateChanged.addListener(async (state) => {
 });
 
 async function doLock(): Promise<void> {
-  if (!core) return;
-  try {
-    core.lock();
-  } catch {
-    /* already locked */
+  // C5 (2027-01-02): lock the vault FIRST — core.lock() before any
+  // clipboard I/O — so locking never waits for the clipboard and the
+  // vault is never left unlocked while a busy clipboard is awaited. A
+  // copy that started before the lock re-checks `unlocked` right before
+  // its write (see copy-secret), so nothing is written after the lock.
+  if (core) {
+    try {
+      core.lock();
+    } catch {
+      /* already locked */
+    }
   }
+  // S3 C5: a copied secret must not survive the lock — clear the
+  // clipboard after the vault is locked (compare-then-clear), then drop
+  // the session. Chrome: the offscreen document owns the armed copy;
+  // Firefox: this page does.
+  if (hasOffscreen) {
+    await clearOffscreenOnLock();
+  } else {
+    await clearOnLock(clipboardIo);
+    // C2: the durable countdown state goes too — the key and hash must not
+    // outlive the lock in storage.session.
+    await clearDurableArmedState();
+  }
+  if (!core) return;
   await refreshBadge();
 }
+
+// ----- S3 C5: background-owned clipboard (countdown out of the popup) -----
+//
+// Chrome MV3: the service worker has no DOM, so clipboard I/O goes through
+// an offscreen document (reason CLIPBOARD) that owns the countdown, the
+// keyed hash and the clipboard I/O — it outlives the worker, whose own
+// timers die when Chrome kills it after ~30 s idle. Firefox: the background
+// page is a document and uses navigator.clipboard directly (clipboardWrite /
+// clipboardRead permissions, no focus needed — MDN "Interact with the
+// clipboard"). The keyed hash stays in memory only, never in storage.
+
+interface OffscreenCapable {
+  offscreen?: {
+    createDocument(o: { url: string; reasons: string[]; justification: string }): Promise<void>;
+    closeDocument?(): Promise<void>;
+  };
+  runtime: {
+    getURL(path: string): string;
+    getContexts?(o: { contextTypes: string[] }): Promise<{ documentUrl: string }[]>;
+  };
+}
+
+const chromeApi = (globalThis as { chrome?: OffscreenCapable }).chrome;
+const hasOffscreen = typeof chromeApi?.offscreen?.createDocument === "function";
+
+let offscreenReady: Promise<void> | null = null;
+// C6: the epoch of the last arm sent to the offscreen document and
+// whether an arm is in flight — the worker closes the document on an
+// offscreen-idle message only when the settled epoch matches the last
+// arm and no arm is in flight, so a close can never kill a newer copy's
+// countdown.
+let lastOffscreenArmEpoch: number | null = null;
+let offscreenArmInFlight = false;
+
+async function ensureOffscreen(): Promise<void> {
+  if (!hasOffscreen || !chromeApi?.offscreen) return;
+  if (offscreenReady) return offscreenReady;
+  offscreenReady = (async () => {
+    await chromeApi.offscreen!.createDocument({
+      url: chromeApi.runtime.getURL("offscreen.html"),
+      reasons: ["CLIPBOARD"],
+      justification: "Copy secrets to the OS clipboard and clear them after the countdown.",
+    });
+  })().catch((e) => {
+    if (/already exists|single offscreen/i.test(String(e))) {
+      // A previous worker life created it; it is usable as is.
+      offscreenReady = Promise.resolve();
+      return;
+    }
+    offscreenReady = null;
+    throw e;
+  });
+  return offscreenReady;
+}
+
+async function offscreenSend<T>(msg: Record<string, unknown>): Promise<T> {
+  await ensureOffscreen();
+  const res = (await browser.runtime.sendMessage({ target: "offscreen-clipboard", ...msg })) as
+    | { ok?: boolean; text?: string; error?: string }
+    | undefined;
+  if (!res || res.ok !== true) throw new Error(res?.error ?? "offscreen clipboard refused");
+  return res as T;
+}
+
+/** True when an offscreen document currently exists (without creating one). */
+async function offscreenExists(): Promise<boolean> {
+  if (!hasOffscreen || !chromeApi?.runtime.getContexts) return offscreenReady !== null;
+  try {
+    const contexts = await chromeApi.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+    });
+    return contexts.some((c) => isOwnExtensionUrl(c.documentUrl, "offscreen.html"));
+  } catch {
+    return offscreenReady !== null;
+  }
+}
+
+/** Clear-on-lock for Chrome: only if a document exists — never create one
+ *  just to clear (nothing can be armed without one). Best effort. */
+async function clearOffscreenOnLock(): Promise<void> {
+  if (!hasOffscreen) return;
+  try {
+    if (!(await offscreenExists())) return;
+    await offscreenSend({ op: "clearNow" });
+  } catch {
+    // best effort — locking must never fail because of the clipboard
+  }
+}
+
+const clipboardIo: ClipboardIo = {
+  // Firefox background page (a document): direct Clipboard API. Chrome never
+  // uses this object — its countdown lives in the offscreen document.
+  write: (text: string) => navigator.clipboard.writeText(text),
+  read: () => navigator.clipboard.readText(),
+};
+
+// ----- C2: Firefox durable clipboard countdown -----
+// Firefox stops the background page after ~30 s without events and the
+// page's timers and in-memory hash die with it (found on real Firefox 162:
+// the copied password was still on the clip after 90 s with the popup
+// closed). The countdown therefore ends via browser.alarms (browser-level,
+// wakes the page) and the HMAC key + hash + end time live in
+// browser.storage.session: in-memory only, never written to disk, and NOT
+// readable by content scripts (MDN storage.session: access is limited to
+// extension pages and service workers; content scripts get "Access to
+// storage is not allowed from this context" unless setAccessLevel opens it
+// up — this extension never calls setAccessLevel). The plaintext is never
+// stored: only the key and the hash. Approved for the key and hash only.
+const CLIP_ALARM = "studge-clipboard-clear";
+const ARMED_STORAGE_KEY = "studge.clipboardArmed";
+
+async function loadArmedSnapshot(): Promise<ArmedSnapshot | null> {
+  const got = await browser.storage.session.get(ARMED_STORAGE_KEY);
+  return (got[ARMED_STORAGE_KEY] as ArmedSnapshot | undefined) ?? null;
+}
+
+async function saveArmedSnapshot(s: ArmedSnapshot | null): Promise<void> {
+  if (s === null) await browser.storage.session.remove(ARMED_STORAGE_KEY);
+  else await browser.storage.session.set({ [ARMED_STORAGE_KEY]: s });
+}
+
+async function clearDurableArmedState(): Promise<void> {
+  try {
+    await saveArmedSnapshot(null);
+  } catch {
+    /* best effort */
+  }
+  try {
+    await browser.alarms.clear(CLIP_ALARM);
+  } catch {
+    /* best effort */
+  }
+}
+
+/** C2: run at page start and when the countdown alarm fires. If the end
+ *  time has passed, clear at once (compare-then-clear: a later user copy is
+ *  never wiped) and delete the snapshot after the clear. If it has not
+ *  passed yet (early alarm), re-arm for the remaining time. */
+export async function clearArmedClipboardIfDue(): Promise<void> {
+  let snap: ArmedSnapshot | null = null;
+  try {
+    snap = await loadArmedSnapshot();
+  } catch {
+    return; // storage unavailable: nothing durable to clear
+  }
+  if (snap === null) return;
+  if (Date.now() < snap.endsAt) {
+    try {
+      await browser.alarms.create(CLIP_ALARM, { when: snap.endsAt });
+    } catch {
+      /* best effort */
+    }
+    return;
+  }
+  try {
+    await restoreArmed(snap);
+    await clearArmed(clipboardIo);
+  } finally {
+    // Delete the key and hash after the clear (whether it cleared or the
+    // clip no longer held our copy — the armed copy is over either way).
+    try {
+      await saveArmedSnapshot(null);
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+// Page start: if the page was stopped and starts again past the end time,
+// clear at once (C2).
+void clearArmedClipboardIfDue();
 
 // Any validated message counts as user activity.
 function touch(): void {
   lastActivity = Date.now();
+}
+
+/** Test hook: the last user-activity timestamp (C6 auto-lock tests). */
+export function lastActivityForTests(): number {
+  return lastActivity;
 }
 
 // ----- Phase 9 passkeys (WebAuthn interception) -----
@@ -497,14 +698,19 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
   const msg = raw as Msg & { tabId?: number; frameId?: number };
   if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return { type: "error", error: "bad message" };
   if (sender.id !== browser.runtime.id) return undefined; // foreign extension/page: ignore
-  touch();
+  // C6: "clipboard-clear" and "offscreen-idle" come from the offscreen
+  // document at countdown end / settle — automatic clears, not user
+  // activity. They must not reset the auto-lock timer.
+  if (msg.type !== "clipboard-clear" && msg.type !== "offscreen-idle") touch();
 
   const isContent = CONTENT_TYPES.has(msg.type);
   if (isContent) {
     // Content-script message: must come from a real frame.
     if (!isValidSender(sender, browser.runtime.id)) return undefined;
-  } else if (!(sender.url ?? "").startsWith("chrome-extension://")) {
-    // Extension-page message must come from an extension page.
+  } else if (!isOwnExtensionUrl(sender.url)) {
+    // Extension-page message must come from one of THIS extension's own
+    // pages — any browser scheme (C1: chrome-extension:// in Chrome,
+    // moz-extension:// in Firefox; a hard-coded prefix ignored Firefox).
     return undefined;
   }
   const origin = senderOrigin(sender);
@@ -642,6 +848,102 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
       case "lock-now": {
         await doLock();
         return { type: "status", status: c.status() };
+      }
+      case "offscreen-idle": {
+        // C6: the offscreen document settled (cleared or no longer ours)
+        // and nothing is waiting to be cleared there — close it. Only
+        // when the settled epoch matches the last arm we sent and no arm
+        // is in flight, so the close can never kill a newer copy's
+        // countdown. Resetting offscreenReady lets the next copy recreate
+        // the document.
+        const epoch = (msg as unknown as { epoch?: number }).epoch;
+        if (
+          typeof epoch === "number" &&
+          epoch === lastOffscreenArmEpoch &&
+          !offscreenArmInFlight
+        ) {
+          try {
+            await chromeApi?.offscreen?.closeDocument?.();
+          } catch {
+            /* already closed */
+          }
+          offscreenReady = null;
+          lastOffscreenArmEpoch = null;
+        }
+        return { type: "ok" };
+      }
+      case "clipboard-clear": {
+        // S3 C5: only the offscreen document may ask for this — it has just
+        // compared the clip against its keyed hash and found our own copy.
+        // The popup can never clear blindly through this path.
+        // C1: exact comparison against our own offscreen.html — a check that
+        // only looks at how the URL ends accepts pages that merely end the
+        // same way.
+        if (!isOwnExtensionUrl(sender.url, "offscreen.html")) {
+          return { type: "error", error: "refused" };
+        }
+        // Chrome 157+: the worker's own Clipboard API write truly empties
+        // the clip. Older Chrome has no worker clipboard — the offscreen
+        // document falls back to its own mechanisms.
+        const clip = (globalThis as { navigator?: { clipboard?: { writeText(t: string): Promise<void> } } })
+          .navigator?.clipboard;
+        if (!clip || typeof clip.writeText !== "function") {
+          return { type: "error", error: "worker clipboard unavailable" };
+        }
+        try {
+          await clip.writeText("");
+          return { type: "ok" };
+        } catch (e) {
+          return { type: "error", error: String(e) };
+        }
+      }
+      case "copy-secret": {
+        // S3 C5: the popup delegates secret copies to the background so the
+        // countdown clear survives the popup closing. Refuse while locked
+        // (same rule as the desktop Rust side, S3 C3): nothing is written.
+        const { value, seconds } = msg as unknown as { value?: string; seconds?: number };
+        if (typeof value !== "string" || value.length === 0) {
+          return { type: "error", error: "empty secret" };
+        }
+        if (!c.status().unlocked) {
+          return { type: "error", error: "locked" };
+        }
+        try {
+          const secs = typeof seconds === "number" && seconds > 0 ? seconds : 30;
+          if (hasOffscreen) {
+            // Chrome: the offscreen document writes, arms the countdown and
+            // owns the keyed hash (it outlives this worker). C5: creating
+            // the document can take a moment and a lock can land in
+            // between — re-check `unlocked` AFTER it is ready, right
+            // before the write, so no copy slips in after the lock.
+            await ensureOffscreen();
+            if (!c.status().unlocked) {
+              return { type: "error", error: "locked" };
+            }
+            offscreenArmInFlight = true;
+            try {
+              const res = await offscreenSend<{ epoch?: number }>({ op: "arm", text: value, seconds: secs });
+              if (typeof res.epoch === "number") lastOffscreenArmEpoch = res.epoch;
+            } finally {
+              offscreenArmInFlight = false;
+            }
+          } else {
+            // Firefox (C2): arm with a serializable snapshot, keep key+hash+
+            // end time in storage.session and end the countdown with a
+            // browser alarm — both survive the page being stopped.
+            const snap = await armCopyPersistent(clipboardIo, value, secs);
+            try {
+              await saveArmedSnapshot(snap);
+              await browser.alarms.create(CLIP_ALARM, { when: snap.endsAt });
+            } catch {
+              // storage/alarms unavailable: the in-memory armed copy still
+              // compares and clears on lock; the countdown is best effort.
+            }
+          }
+          return { type: "ok" };
+        } catch (e) {
+          return { type: "error", error: String(e) };
+        }
       }
       case "unlock": {
         const { password } = msg as unknown as { password: string };

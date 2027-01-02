@@ -42,7 +42,8 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Clipboard countdown: one tick per second; at zero the value is wiped.
+  // Clipboard countdown: one tick per second; at zero the display state is
+  // wiped. The OS clipboard itself is cleared by the Rust side's own timer.
   useEffect(() => {
     if (!state.clipboard) return;
     const timer = setInterval(() => dispatch({ type: "tick" }), 1000);
@@ -84,9 +85,11 @@ export default function App() {
 
   const doCopy = async (id: string, field: string) => {
     try {
-      const value = await api.copyItem(id, field);
-      await navigator.clipboard.writeText(value);
-      dispatch({ type: "copied", value, field });
+      // The Rust side writes the OS clipboard and clears it (hash-compared)
+      // at the end of the countdown, on lock and on quit (S3 C1). No
+      // plaintext crosses IPC and the webview never touches the clipboard.
+      await api.copyItem(id, field);
+      dispatch({ type: "copied", field });
     } catch (e) {
       dispatch({ type: "error", message: String(e) });
     }

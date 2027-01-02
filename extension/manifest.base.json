@@ -22,7 +22,9 @@
     "contextMenus",
     "commands",
     "activeTab",
-    "idle"
+    "idle",
+    "clipboardRead",
+    "clipboardWrite"
   ],
   "optional_host_permissions": [
     "https://api.pwnedpasswords.com/*"

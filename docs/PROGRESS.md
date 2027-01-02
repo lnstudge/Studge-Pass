@@ -1794,6 +1794,81 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   clients verify STH signatures against the real log (D-1105, R-1101).
 
 
+## S3 work order part C — desktop/extension clipboard clearing (branch fix/desktop-clipboard-clear, draft PR #153)
+
+- **Status:** In review (draft PR #153, branch from main 5546a4c)
+- **Dates:** 2026-12-30 → 2026-12-31
+- **Decisions:** D-0624 (Rust-owned hash-compared clear), D-0625 (history/cloud marking), D-0626 (every secret copy button clears, compare-then-clear) · **Risks:** R-0702 + clipboard row + R-1115 corrected, R-1318 added
+
+### What changed
+
+- **C1 — the OS clipboard is actually cleared now.** Before, `doCopy` wrote
+  the secret with `navigator.clipboard.writeText` and the 30 s countdown
+  only cleared React state — the password stayed on the clipboard
+  indefinitely. Now the Rust side (`desktop/src-tauri/src/clipboard.rs`,
+  mirroring the CLI's `clear_clipboard.rs`) writes the secret itself,
+  returns no plaintext to JS, and clears the clipboard at the countdown
+  end, on lock and on quit — only while it still holds exactly what was
+  copied (random 32-byte key + BLAKE3 keyed hash, subtle constant-time
+  compare; epoch supersedes older timers), so a later user copy is never
+  wiped.
+- **C2 — secret writes are marked so history/cloud skip them.** Windows:
+  registered formats `CanIncludeInClipboardHistory` /
+  `CanUploadToCloudClipboard` (0 DWORD, OS-enforced; MS doc
+  https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats).
+  macOS: `org.nspasteboard.ConcealedType` (manager-honored, not
+  OS-enforced; Universal Clipboard not excluded — open follow-up). Linux:
+  `x-kde-passwordManagerHint` (manager-honored; X11 has no mechanism).
+- **C3 — every secret copy button audited and fixed.** Desktop: generator
+  password, recovery confirmation code + request seed, invite/safety codes
+  route through the new `copy_secret_text` command (same guard) via
+  CopyButton's `copyValue` prop. Extension popup: "Copy password" and
+  generator "Copy" gained `clearOnExpire`; `manifest.base.json` adds
+  `clipboardRead`. `CopyButton.clearOnExpire` is now compare-then-clear
+  (read back, wipe only if unchanged) — the old blind `writeText("")`
+  could wipe a later user copy. Ciphertext blobs and links keep no-clear
+  buttons (not secrets; accepted residual).
+
+### How to try it
+
+- Desktop: copy a password — the banner counts down; at zero the OS
+  clipboard is empty (paste somewhere to check). Copy, then copy something
+  else in another app before the countdown ends: the other app's text
+  survives. Lock or quit mid-countdown: the clipboard is cleared if it
+  still holds our copy. On Windows, Win+V history shows no Studge clip.
+- Tests: `cargo test -p studge-desktop --features test-keystore` (clipboard
+  guard unit + api tests); the real-OS-clipboard proofs are `#[ignore]`d —
+  run locally with
+  `cargo test -p studge-desktop --features test-keystore real_os_clipboard -- --ignored --test-threads=1`.
+  TS: `pnpm vitest run` in `desktop/`, `design/`, `extension/`.
+
+### Test results (local, GNU toolchain)
+
+- Red-first evidence captured for every fix (logs on the dev machine
+  D:/dev/tmp/c1-*, c2-*, c3-*): the App-level vitest failed pre-fix with
+  `writeText` called with the secret; the CopyButton compare-then-clear
+  tests failed pre-fix with the blind `writeText("")` wiping a later user
+  copy; the Windows format test failed pre-fix with the registered format
+  absent; the extension popup tests failed pre-fix with no clear at all.
+- Post-fix: cargo fmt clean, clippy `-D warnings` clean, full
+  `cargo test -p studge-desktop --features test-keystore` green
+  (lib 25 + flows 10 + shell 6), 4 real-OS-clipboard tests pass on
+  Windows, desktop vitest 29/29, design 122/122, extension 31/31, tsc +
+  eslint clean in all three packages.
+
+### Known gaps and open questions
+
+- Extension popup: the clear only runs while the popup is open (R-1318);
+  MV3 workers have no Clipboard API.
+- macOS Universal Clipboard (`.currentHostOnly`) is not set by arboard —
+  follow-up; macOS/Linux markings are manager-honored, not OS-enforced.
+- Windows `ExcludeClipboardContentFromMonitorProcessing` (same MS page)
+  not set — possible strengthening, founder to decide (noted in D-0625).
+- Hard kill between copy and clear leaves the clip until replaced (no
+  userspace timer survives that) — accepted residual in the S3 part C
+  self-attack review.
+- Displayed secrets (generated password, recovery codes/seeds) still live
+  in JS state while shown (R-0702 residual, by design).
 ## Merged: PR #149 — F1 hash-order replay test determinism (squash 64a7626c8450d06233cc3b2bd514c5084699da5b, 2026-12-30)
 
 - **What shipped:** `core/src/share/ops.rs` only (+55/−72). The F1 test
@@ -1920,3 +1995,105 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
 - **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
   (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
   `a3_http.log`). User-facing steps: docs/android-setup.md §6.
+
+## Part C (PR #153, fix/desktop-clipboard-clear) — C1/C3/C4 desktop clipboard (2027-01-02)
+
+Prompt: D:\dev\studge-vibe-notes\PROMPT-2027-01-01b.md, PART C steps C1-C4 (C2 CI wiring included here; C5 extension and C6 docs follow).
+
+- **C1 — one clipboard handle for the life of the app.** The old per-operation
+  factory built a fresh arboard handle for every call and dropped it when the
+  call returned — on X11 that loses clipboard ownership at once (the reported
+  Linux bug: nothing to paste, and the ignored real test failed at the first
+  read under Xvfb). Now `SharedClipboard = Arc<Mutex<Option<Box<dyn Clipboard>>>>`
+  holds ONE handle created at startup; copy, the countdown thread, lock and
+  quit all use it under one lock (`with_handle`). Lock order everywhere:
+  session -> clipboard handle -> slot. Wayland/macOS notes: Wayland uses the
+  same keep-the-handle-alive rule (arboard's Wayland backend also serves
+  requests from the live handle); macOS pasteboard writes are owned by the
+  pasteboard server, not the writer, so the handle lifetime matters less there
+  but the single handle is kept for uniformity and to avoid parallel opens.
+- **C3 — unlock-session check at write time, under the same lock.** `copy()`
+  now holds the session lock across the unlock check, the decrypt
+  (`reveal_locked`) and the clipboard write; `copy_secret_text()` refuses with
+  `Locked` while locked (it previously wrote with no session check at all);
+  `lock()` takes the session lock BEFORE the clipboard clear so the order
+  matches copy() (no ABBA deadlock, no slip between check and write).
+- **C4 — retry at countdown end.** A failed read/clear (another program holds
+  the clipboard) is retried up to 5 times, 300 ms apart (~1.2 s), instead of
+  giving up and leaving the secret in place. `ClearOutcome { Cleared, NotOurs,
+  Failed }` distinguishes "retry" from "never wipe a later user copy"
+  (NotOurs is never retried). Lock/quit clears stay single-attempt best
+  effort. This is product behaviour, not a test retry.
+- **C2 — real clipboard tests in CI.** `.github/workflows/ci.yml` runs the
+  previously-ignored `real_os_clipboard_*` tests: on ubuntu-latest under
+  `xvfb-run` (with xclip installed; the countdown test also reads the clip
+  from a SECOND process via xclip), on windows-latest directly (runner session
+  clipboard). macOS is not in the test matrix — not covered, stated here.
+- **Tests.** Red evidence on the pre-fix commit c3432d4 (scratch worktree,
+  tests ported to the old API): `copies_refuse_while_locked_and_write_nothing`
+  failed at `matches!(copy_secret_text(...), Err(Locked))` (the old code wrote
+  while locked) and `a_lock_racing_the_copy_cannot_slip_between_check_and_write`
+  failed at "a racing lock must not slip between the unlock check and the
+  write" (logs D:/dev/tmp/c3-red.txt, c3-red2.txt). Green on the fixed code:
+  desktop lib 32 passed / 0 failed, full `cargo test -p studge-desktop
+  --features test-keystore` all targets EXIT 0, clippy -D warnings EXIT 0,
+  fmt clean, and the four ignored real-OS-clipboard tests pass on the real
+  Windows clipboard (4/4, log D:/dev/tmp/c1-real.txt) — including
+  `real_os_clipboard_is_cleared_after_the_countdown` with the shared handle.
+  New unit tests: one-shared-handle instance counting (C1), retry-then-clear,
+  retry-never-wipes-user-copy, bounded retry window (C4), lock-racing-copy and
+  refuse-while-locked (C3).
+
+## Part C (PR #153, fix/desktop-clipboard-clear) — C5 extension countdown out of the popup + C6 docs (2027-01-02)
+
+- **C5 — the extension countdown now survives the popup closing.** The
+  popup's secret copy buttons delegate with a `copy-secret` message
+  (CopyButton `copyValue`); the popup never writes the OS clipboard for
+  secrets itself. Chrome: an **offscreen document** (reason CLIPBOARD)
+  owns the write, the countdown timer, the HMAC keyed hash and the
+  compare-then-clear at countdown end and on lock — it outlives the MV3
+  service worker, whose own timers die when Chrome kills it after ~30 s
+  idle (exactly when a 30 s countdown would fire). The worker only
+  forwards `arm`/`clearNow` and performs the final empty-write (below).
+  Firefox: the background page uses `navigator.clipboard` directly
+  (clipboardWrite/clipboardRead permissions, MDN "Interact with the
+  clipboard") — documentation-verified only; no real Firefox run was
+  possible in this environment.
+- **Empirical platform facts (proven on Chromium 160, headed and
+  headless, logs D:/dev/tmp/c5-*.txt).** An offscreen document is never
+  focused: `navigator.clipboard.writeText/readText` refuse with
+  "Document is not focused" (GoogleChrome/developer.chrome.com issue
+  #4660); the worker's own clipboard can write on Chrome 157+ but reads
+  are refused ("Read not supported in Worker"). `document.execCommand(
+  "copy")` and `execCommand("paste")` work in the unfocused offscreen
+  document with the clipboardWrite/clipboardRead permissions and are the
+  fallback for both directions. An empty execCommand copy is a no-op, so
+  the clear asks the worker to `writeText("")` (truly empties the clip on
+  Chrome 157+; the message is accepted only from the offscreen document),
+  then the document's own writeText, then copies a single space — the
+  secret is gone in every case; on Chrome < 157 the clip holds one space
+  instead of being empty (documented limit, D-0626/R-1318).
+- **Honest limits.** The keyed hash lives in memory only (never in
+  extension storage, per the work order): if the browser kills the
+  offscreen document mid-countdown (browser restart, extension reload)
+  the hash is gone and nothing is cleared — fail-safe, never wipes a clip
+  it cannot recognize. Browser writes are not OS-marked (D-0625's
+  Windows/macOS/Linux marking is desktop-only). Headless Chromium uses an
+  in-browser clipboard stub, so the e2e runs HEADED to read the real OS
+  clipboard.
+- **Tests.** Unit: `extension/tests/clipboard.test.ts` (8 tests: arm,
+  compare-then-clear, later-user-copy never wiped, stale epoch, lock
+  clear, refused read/write fail safe) and `extension/tests/popup-
+  clipboard.test.tsx` (popup delegates, never touches
+  navigator.clipboard, refused copy starts no countdown); manifest
+  permissions pinned in `extension/tests/manifest.test.ts`. E2E:
+  `extension/visual/clipboard.spec.ts` in a real headed Chromium with the
+  unpacked extension — copy the revealed password from the popup, CLOSE
+  the popup, wait past the 30 s countdown, read the clip from a separate
+  page AND from the OS (PowerShell Get-Clipboard on Windows): cleared;
+  second test: a later user copy is never wiped.
+- **C6 — docs corrected to what is really true.** D-0624 amended (one
+  shared handle, session-checked write, bounded retry — code 7dd2908),
+  D-0626 amended (C5 architecture above), clipboard row, R-0702, R-1115
+  and R-1318 rewritten in docs/THREAT_MODEL.md; Phase-12 self-attack item
+  10 answered.

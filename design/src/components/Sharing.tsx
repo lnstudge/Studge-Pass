@@ -16,6 +16,13 @@ export type SafetyCodePanelProps = {
   code: string;
   /** Whose key the other side should compare against. */
   otherLabel: string;
+  /**
+   * S3 C3: optional custom copy path for the code (the desktop app routes
+   * it through the Rust-side clipboard guard, which owns the OS clipboard
+   * and its hash-compared clear). When set, CopyButton never touches
+   * navigator.clipboard itself.
+   */
+  copyValue?: (value: string) => Promise<void>;
   className?: string;
 };
 
@@ -23,9 +30,10 @@ export type SafetyCodePanelProps = {
  * Safety-code panel (SPEC §9.4). The code is held in component state and
  * wiped when the copy countdown fires (same 30 s timeout as passwords,
  * CopyButton/COPY_SECONDS) — after expiry the digits are no longer in the
- * DOM and the OS clipboard is cleared (clearOnExpire).
+ * DOM and the OS clipboard is cleared: compare-then-clear via
+ * clearOnExpire, or the Rust-side guard when copyValue is given (S3 C3).
  */
-export function SafetyCodePanel({ code, otherLabel, className }: SafetyCodePanelProps) {
+export function SafetyCodePanel({ code, otherLabel, copyValue, className }: SafetyCodePanelProps) {
   const [shown, setShown] = useState<string | null>(code);
   return (
     <Card className={cx("sd-share-panel", className)}>
@@ -43,7 +51,7 @@ export function SafetyCodePanel({ code, otherLabel, className }: SafetyCodePanel
             {shown}
           </p>
           <div className="sd-row">
-            <CopyButton value={shown} label="Copy code" clearOnExpire onExpire={() => setShown(null)} />
+            <CopyButton value={shown} label="Copy code" clearOnExpire copyValue={copyValue} onExpire={() => setShown(null)} />
             <QrCode value={shown} label="Safety code QR" size={128} />
           </div>
         </>
@@ -67,6 +75,12 @@ export type InviteCardProps = {
   code: string;
   role: "editor" | "viewer";
   expiresAt: string;
+  /**
+   * S3 C3: optional custom copy path for the CODE (the desktop app routes
+   * it through the Rust-side clipboard guard). The link copy is unaffected
+   * (links are not secrets).
+   */
+  copyValue?: (value: string) => Promise<void>;
   className?: string;
 };
 
@@ -75,9 +89,10 @@ export type InviteCardProps = {
  * separately-copyable values; the QR encodes the code only, never the link —
  * the two travel by different channels, and the UI says so (D-1109).
  * Both copies wipe from the DOM after COPY_SECONDS; the code copy also
- * clears the OS clipboard (clearOnExpire) — the link does not.
+ * clears the OS clipboard (compare-then-clear via clearOnExpire, or the
+ * Rust-side guard when copyValue is given) — the link does not (S3 C3).
  */
-export function InviteCard({ link, code, role, expiresAt, className }: InviteCardProps) {
+export function InviteCard({ link, code, role, expiresAt, copyValue, className }: InviteCardProps) {
   const [linkShown, setLinkShown] = useState<string | null>(link);
   const [codeShown, setCodeShown] = useState<string | null>(code);
   return (
@@ -120,7 +135,7 @@ export function InviteCard({ link, code, role, expiresAt, className }: InviteCar
                 {codeShown}
               </p>
               <div className="sd-row">
-                <CopyButton value={codeShown} label="Copy code" clearOnExpire onExpire={() => setCodeShown(null)} />
+                <CopyButton value={codeShown} label="Copy code" clearOnExpire copyValue={copyValue} onExpire={() => setCodeShown(null)} />
                 <QrCode value={codeShown} label="Invite code QR (code only, never the link)" size={128} />
               </div>
             </>
