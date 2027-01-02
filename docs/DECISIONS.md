@@ -1670,6 +1670,54 @@ with the approved SPEC; the founder approves them by merging PR #47.
   look like damaged data and hide which key is missing).
 - **Status:** Approved by founder (2026-12-28).
 
+## D-0609 — Fields have no visible border at rest (design system refresh)
+
+- **Decision:** text fields keep a 1px **transparent** border at rest (so
+  nothing moves when the border appears) and show no visible border line;
+  the field is distinguished by its fill. On a card or sheet the field fills
+  with the page background so it stays visible. On focus the border uses
+  `--color-accent-text` (#465d0f light / #d0fa68 dark); the error border uses
+  `--color-critical`. A real border is restored under `forced-colors: active`
+  and `prefers-contrast: more`, and every field has a visible label above it.
+- **Measured fill contrast (recorded honestly):** the field fill against the
+  page background measures about **1.09:1 in light** and **1.13:1 in dark** —
+  far below WCAG 1.4.11's 3:1 non-text contrast. The field boundary is
+  therefore not perceivable by contrast alone at rest; perception relies on
+  the fill shape, the visible label and the focus border. **This choice can
+  be revisited** (for example by checking the Figma file for a stroke or
+  darkening the fill) without breaking anything built on it.
+- **Why:** the founder confirmed on 2026-12-30 that the borderless-at-rest
+  look matches the approved design, with the focus border and the
+  forced-colors / prefers-contrast borders kept.
+- **Status:** Approved by founder (2026-12-30); revisit allowed.
+
+## D-1319 — Token corrections after founder review of D-1317 merges
+
+- **Decision:** (1) `font.size.secret` = 36px is added back. D-1317 merged
+  the mockup's 36px secret display into the existing 39px (`3xl`); the
+  Figma specs show the generator password text is 354 units wide inside a
+  358-unit container at 36px, so at 39px it would need ~383 units and
+  overflow — the difference is visible and layout-breaking, so the real
+  size is restored as its own use-named token. (2) `brand.graphite`
+  (#161614) and `brand.lilac` (#C5B8FF) are removed and mapped to the
+  existing `brand.base` (#141517) and `brand.iris` (#C2BAFF): RGB distance
+  3.7 and 3.6 of a maximum 441, and WCAG contrast ratios differ by at most
+  0.15:1 on paper, ink, white and mint in both themes — imperceptible, with
+  identical AA verdicts. Nothing referenced either token. (3) The mockup's
+  32px "Settings" screen title is flagged, not changed: every other screen
+  uses an 18px app-bar title at the same position (y=76) and 27px is the
+  large-title role, so 32px looks like a mockup outlier. Recommendation:
+  build Settings with the standard 18px app-bar title; founder to confirm.
+- **Merged sizes kept (differ by at most 1px, per the founder's rule):**
+  21→22 (`title`), 26 and 28→27 (`screenTitle`), 15.96→16 (`md`, float
+  artifact), 23.56→24→25 (`xl`), 30→31 (`2xl`); radii 15/16.6/17→16
+  (`field`), 21→20 (`l`). Radius 17.2 appears only on third-party brand
+  icons, which the app does not render (monogram avatars, D-1317 rule 3).
+- **Why:** the founder's review rule for D-1317 — values more than 1px apart
+  may merge only when the difference is not visible; near-duplicate colours
+  may map only when a side-by-side shows no visible difference and WCAG AA
+  still passes.
+- **Status:** Proposed (shared components PR; founder reviews before merge).
 ## D-0627 — Autofill caller verification checks the CURRENT signing certificate only (A2 fix)
 
 - **Decision:** the verified-browser gate (`BrowserVerifier`) verifies the

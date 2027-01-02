@@ -26,6 +26,8 @@ export { TotpCode, totpAt, rfc6238TestSecret, TOTP_PERIOD_SECONDS } from "./comp
 export { MonogramAvatar } from "./components/MonogramAvatar";
 export { VaultListRow } from "./components/VaultListRow";
 export type { VaultListRowProps } from "./components/VaultListRow";
+export { HeroCard } from "./components/HeroCard";
+export type { HeroCardProps } from "./components/HeroCard";
 export { ScoreRing, ProgressBar } from "./components/ScoreRing";
 export { HealthDashboard } from "./components/HealthDashboard";
 export type { HealthDashboardProps, HealthReportView, HealthItemView, HealthActionView, HealthRootView } from "./components/HealthDashboard";
