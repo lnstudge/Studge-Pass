@@ -3,6 +3,7 @@
 import { mkdirSync, readFileSync, writeFileSync, cpSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { mergeManifests } from "./manifest-merge.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ext = join(here, "..");
@@ -13,14 +14,10 @@ if (browser !== "chrome" && browser !== "firefox") {
 
 const base = JSON.parse(readFileSync(join(ext, "manifest.base.json"), "utf8"));
 const specific = JSON.parse(readFileSync(join(ext, `manifest.${browser}.json`), "utf8"));
-// Shallow merge, but permissions arrays are unioned: a browser-specific
-// manifest may add permissions (Chrome adds "offscreen" for the S3 C5
-// clipboard document) without replacing the base set.
-const manifest = {
-  ...base,
-  ...specific,
-  permissions: [...new Set([...(base.permissions ?? []), ...(specific.permissions ?? [])])],
-};
+// Shallow merge; permissions are unioned then filtered by the
+// browser-specific permissionsRemove list (see manifest-merge.mjs — C8:
+// Firefox drops the "commands" permission, which it only warns about).
+const manifest = mergeManifests(base, specific);
 
 const dist = join(ext, "dist", browser);
 mkdirSync(join(dist, "icons"), { recursive: true });
