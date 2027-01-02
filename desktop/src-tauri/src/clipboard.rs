@@ -117,9 +117,10 @@ impl Clipboard for OsClipboard {
     }
 }
 
-/// Why a clear did not happen. The countdown retries only `Failed`
-/// (S3 C4: another program holds the clipboard for a moment); `NotOurs`
-/// must never be retried into wiping a copy the user made later.
+/// Why a clear did not happen. The countdown and the lock/quit clear
+/// retry only `Failed` (S3 C4: another program holds the clipboard for a
+/// moment); `NotOurs` must never be retried into wiping a copy the user
+/// made later.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClearOutcome {
     Cleared,
@@ -210,14 +211,29 @@ impl ClipboardSlot {
         }
     }
 
-    /// Lock / quit: invalidate every pending timer and clear if the
-    /// clipboard still holds the latest copy.
+    /// Lock / quit: clear if the clipboard still holds the latest copy.
+    /// C4 (2027-01-02): the guard is dropped and the pending timers
+    /// invalidated ONLY when the clear worked or the clip no longer
+    /// holds our copy. On a failed read/clear the guard stays armed, so
+    /// the caller's short retry (or a later lock) can still clear —
+    /// taking the guard before knowing the outcome used to leave the
+    /// secret on the clipboard forever.
     pub fn clear_now<C: Clipboard + ?Sized>(&mut self, clipboard: &mut C) -> ClearOutcome {
-        self.epoch = self.epoch.wrapping_add(1);
-        match self.guard.take() {
+        let outcome = match &self.guard {
             Some(guard) => guard.clear_if_unchanged(clipboard),
-            None => ClearOutcome::NotOurs,
+            None => return ClearOutcome::NotOurs,
+        };
+        match outcome {
+            ClearOutcome::Cleared | ClearOutcome::NotOurs => {
+                self.guard = None;
+                self.epoch = self.epoch.wrapping_add(1);
+            }
+            ClearOutcome::Failed => {
+                // Keep the guard and the epoch: the retry (or the still
+                // pending countdown timer) may still clear.
+            }
         }
+        outcome
     }
 }
 
@@ -313,13 +329,48 @@ fn spawn_countdown(
     });
 }
 
-/// Lock / quit: clear the clipboard if it still holds the latest copy.
-/// Best effort — a clipboard error must never block locking or quitting.
+/// Lock: clear the clipboard if it still holds the latest copy, with the
+/// same short retry as the countdown (C4) — a clipboard that is busy for
+/// a moment must not leave the secret. Best effort — a clipboard error
+/// must never block locking. The retry pauses happen outside any lock.
 pub fn clear_now(slot: &Arc<Mutex<ClipboardSlot>>, cb: &SharedClipboard) {
-    let _ = with_handle(cb, |clipboard| {
-        let mut slot = slot.lock().map_err(|_| ApiError::Internal)?;
-        Ok(slot.clear_now(clipboard))
-    });
+    for attempt in 0..CLEAR_RETRY_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(CLEAR_RETRY_DELAY);
+        }
+        let outcome = with_handle(cb, |clipboard| {
+            let mut slot = slot.lock().map_err(|_| ApiError::Internal)?;
+            Ok(slot.clear_now(clipboard))
+        });
+        match outcome {
+            Ok(ClearOutcome::Cleared) | Ok(ClearOutcome::NotOurs) => return,
+            Ok(ClearOutcome::Failed) | Err(_) => continue,
+        }
+    }
+}
+
+/// Quit (C4): the same clear, but the retry is bounded to about one
+/// second — the process is exiting and must not hang on a busy
+/// clipboard. The guard is kept on failure either way (honest limit: if
+/// the clip stayed busy the whole second the secret may remain; the
+/// countdown thread can still clear it before the process exits).
+pub fn clear_now_on_exit(slot: &Arc<Mutex<ClipboardSlot>>, cb: &SharedClipboard) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let outcome = with_handle(cb, |clipboard| {
+            let mut slot = slot.lock().map_err(|_| ApiError::Internal)?;
+            Ok(slot.clear_now(clipboard))
+        });
+        match outcome {
+            Ok(ClearOutcome::Cleared) | Ok(ClearOutcome::NotOurs) => return,
+            Ok(ClearOutcome::Failed) | Err(_) => {}
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep(CLEAR_RETRY_DELAY.min(deadline - now));
+    }
 }
 
 #[cfg(test)]
@@ -674,6 +725,129 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.reads, CLEAR_RETRY_ATTEMPTS);
         assert_eq!(s.clears, 0);
+    }
+
+    /// C4 (2027-01-02): a lock during a busy clipboard must not lose the
+    /// secret. clear_now keeps the guard when the clear could not be
+    /// verified, so the caller's short retry (or a later lock) can still
+    /// clear — the guard is dropped only when the clear worked or the
+    /// clip no longer holds our copy.
+    #[test]
+    fn clear_now_keeps_the_guard_when_the_read_fails() {
+        let mut slot = ClipboardSlot::default();
+        slot.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
+        let (cb, state) = fake("demo-only-password");
+        state.lock().unwrap().fail_reads = true;
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Failed);
+        assert_eq!(state.lock().unwrap().text, "demo-only-password");
+        // The guard is still armed: with the clipboard readable again the
+        // same clear_now clears.
+        state.lock().unwrap().fail_reads = false;
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::Cleared);
+        assert_eq!(state.lock().unwrap().text, "");
+    }
+
+    #[test]
+    fn clear_now_drops_the_guard_only_when_the_clear_worked_or_the_clip_is_not_ours() {
+        // NotOurs (a later user copy): the guard is finished — a later
+        // clear_now must not read or wipe anything, even if the clip
+        // later holds our old text again (that is the user's copy now).
+        let mut slot = ClipboardSlot::default();
+        slot.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
+        let (cb, state) = fake("user-copied-this");
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
+        let reads_after_first = state.lock().unwrap().reads;
+        state.lock().unwrap().text = "demo-only-password".to_string();
+        let outcome = with_handle(&cb, |c| Ok(slot.clear_now(c))).expect("outcome");
+        assert_eq!(outcome, ClearOutcome::NotOurs);
+        let s = state.lock().unwrap();
+        assert_eq!(s.reads, reads_after_first, "no guard left: no read at all");
+        assert_eq!(s.text, "demo-only-password", "never wiped without a guard");
+        assert_eq!(s.clears, 0);
+    }
+
+    /// C4: the lock clear uses the same short retry as the countdown — a
+    /// clipboard that is busy for a moment must not leave the secret
+    /// (the founder's repro: copy, one failed read, lock — the password
+    /// used to stay on the clip forever).
+    #[test]
+    fn clear_now_retries_a_busy_clipboard_then_clears() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("demo-only-password");
+        {
+            let mut s = slot.lock().unwrap();
+            s.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
+        }
+        state.lock().unwrap().read_failures_left = 2;
+        clear_now(&slot, &cb);
+        let s = state.lock().unwrap();
+        assert_eq!(s.text, "", "the retry must clear the secret");
+        assert_eq!(s.clears, 1);
+        assert_eq!(s.reads, 3, "two failed reads then the successful one");
+    }
+
+    /// C4: when the clipboard stays busy for the whole retry window the
+    /// clear gives up bounded — but the guard is KEPT, so a later lock
+    /// can still clear.
+    #[test]
+    fn clear_now_gives_up_bounded_but_keeps_the_guard() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("demo-only-password");
+        {
+            let mut s = slot.lock().unwrap();
+            s.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
+        }
+        state.lock().unwrap().fail_reads = true;
+        let start = std::time::Instant::now();
+        clear_now(&slot, &cb);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "bounded retry window, took {elapsed:?}"
+        );
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.reads, CLEAR_RETRY_ATTEMPTS);
+            assert_eq!(s.text, "demo-only-password");
+        }
+        // The guard survived: with the clipboard readable again a later
+        // clear_now still clears.
+        state.lock().unwrap().fail_reads = false;
+        clear_now(&slot, &cb);
+        assert_eq!(state.lock().unwrap().text, "");
+    }
+
+    /// C4: on quit the retry is bounded to about one second — the process
+    /// is exiting and must not hang on a busy clipboard.
+    #[test]
+    fn exit_clear_retries_for_at_most_about_one_second() {
+        let slot = Arc::new(Mutex::new(ClipboardSlot::default()));
+        let (cb, state) = fake("demo-only-password");
+        {
+            let mut s = slot.lock().unwrap();
+            s.arm(ClipboardGuard::new("demo-only-password").expect("guard"));
+        }
+        state.lock().unwrap().fail_reads = true;
+        let start = std::time::Instant::now();
+        clear_now_on_exit(&slot, &cb);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "exit clear must be bounded to about a second, took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "it did retry, took {elapsed:?}"
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(
+            s.text, "demo-only-password",
+            "honest limit: still busy, still there"
+        );
+        assert!(s.reads >= 2, "it retried at least once");
     }
 
     #[cfg(target_os = "windows")]

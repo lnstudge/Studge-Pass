@@ -430,9 +430,10 @@ pub fn lock(state: &AppState) -> Status {
 
 /// Quit hook (window close / app exit, wired in lib.rs): the same
 /// best-effort clipboard clear as lock — a copied secret must not survive
-/// the app, but a later copy by the user is never wiped.
+/// the app, but a later copy by the user is never wiped. C4: the retry is
+/// bounded to about one second so exit never hangs on a busy clipboard.
 pub fn clear_clipboard_on_exit(state: &AppState) {
-    clipboard::clear_now(&state.clipboard, &state.clipboard_handle);
+    clipboard::clear_now_on_exit(&state.clipboard, &state.clipboard_handle);
 }
 
 /// `status`: secret-free.
