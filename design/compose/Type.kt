@@ -20,7 +20,9 @@ object StudgeType {
     val fontSizeBodyLarge = 17.sp
     val fontSizeInput = 18.sp
     val fontSizeTitle = 22.sp
+    val fontSizePaneTitle = 24.sp
     val fontSizeScreenTitle = 27.sp
+    val fontSizeSecret = 36.sp
     val fontSizeCode = 48.sp
     val fontWeightRegular = 400
     val fontWeightMedium = 500

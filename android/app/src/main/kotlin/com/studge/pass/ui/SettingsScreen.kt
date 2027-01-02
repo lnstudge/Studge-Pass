@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.studge.pass.R
 import com.studge.pass.design.StudgeColors
+import com.studge.pass.design.StudgeType
 import com.studge.pass.ui.theme.PrimaryButton
 import com.studge.pass.vault.AuthKind
 
@@ -53,7 +54,8 @@ fun SettingsScreen(
     ) {
         Text(
             text = stringResource(R.string.settings_title),
-            style = MaterialTheme.typography.headlineMedium,
+            // E6: settings title is 18 px on Android (no 32 px token).
+            style = MaterialTheme.typography.titleMedium.copy(fontSize = StudgeType.fontSizeInput),
         )
         Spacer(Modifier.height(StudgeColors.space6))
 

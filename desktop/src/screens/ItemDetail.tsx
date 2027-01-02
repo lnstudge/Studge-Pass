@@ -34,7 +34,7 @@ export function ItemDetail({
           </IconButton>
           <div className="sd-row">
             <Button size="sm" onClick={onEdit}>{t("detail.edit")}</Button>
-            <Button size="sm" variant="danger" onClick={onDelete}>
+            <Button size="sm" variant="danger-text" onClick={onDelete}>
               <Trash2 size={16} aria-hidden="true" /> {t("detail.delete")}
             </Button>
           </div>
