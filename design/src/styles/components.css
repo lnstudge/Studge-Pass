@@ -7,12 +7,14 @@
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  min-height: 44px;
+  min-height: 56px;
   padding: 0 var(--space-4);
-  border-radius: var(--radius-m);
-  border: 1px solid var(--color-border);
-  background: var(--color-bg-raised);
+  border-radius: var(--radius-button);
+  border: 1px solid transparent;
+  background: var(--color-bg-sunken);
   color: var(--color-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
   font: inherit;
   font-weight: var(--font-weight-semibold);
   cursor: pointer;
@@ -20,7 +22,6 @@
     border-color var(--motion-duration-fast) var(--motion-easing-out),
     transform var(--motion-duration-fast) var(--motion-easing-out);
 }
-.sd-btn:hover { border-color: var(--color-fg-muted); }
 .sd-btn:active { transform: translateY(1px); }
 .sd-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .sd-btn--primary {
@@ -29,6 +30,40 @@
   color: var(--color-accent-fg);
 }
 .sd-btn--primary:hover { background: var(--color-accent-hover); border-color: transparent; }
+/* E2: keyboard focus stays clearly visible on buttons too. */
+.sd-btn:focus-visible, .sd-icon-btn:focus-visible {
+  outline: 2px solid var(--color-accent-text);
+  outline-offset: 2px;
+}
+/* E4: a disabled main button is pale lime, not outlined grey. */
+.sd-btn--primary:disabled {
+  background: var(--color-accent-subtle);
+  color: var(--color-fg-muted);
+  border-color: transparent;
+  opacity: 1;
+}
+/* E4: destructive actions (Move to trash, Sign out) are red text buttons. */
+.sd-btn--danger-text {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-critical);
+}
+.sd-btn--danger-text:hover { background: var(--color-bg-sunken); border-color: transparent; }
+/* E5: the main action of a form is full width (figma: 328 of the 368 popup). */
+.sd-stack > .sd-btn--primary { width: 100%; }
+/* E5b: form action areas whose main button is wrapped (row or plain div) —
+   the main action is full width and secondary actions sit below it
+   (figma edit-login: "Save changes" full width, red text button below). */
+.sd-form-actions { display: flex; flex-direction: column; gap: var(--space-3); }
+.sd-form-actions .sd-btn--primary { width: 100%; }
+/* E6: desktop pane titles — Geist SemiBold 24px per the export (TOKENS.md). */
+.sd-pane-title {
+  margin: 0;
+  font-size: var(--font-size-pane-title);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.045em;
+  color: var(--color-fg);
+}
 .sd-btn--danger {
   background: var(--color-critical);
   border-color: transparent;
@@ -62,23 +97,37 @@
   align-items: center;
   gap: var(--space-2);
   width: 100%;
-  min-height: 44px;
+  min-height: 54px;
   padding: 0 var(--space-3);
-  border-radius: var(--radius-m);
-  border: 1px solid var(--color-border);
+  border-radius: var(--radius-field);
+  border: 1px solid transparent;
   background: var(--color-bg-raised);
   color: var(--color-fg);
   font: inherit;
   transition: border-color var(--motion-duration-fast) var(--motion-easing-out),
     box-shadow var(--motion-duration-fast) var(--motion-easing-out);
 }
-.sd-input:hover, .sd-select-trigger:hover { border-color: var(--color-fg-muted); }
 .sd-input:focus, .sd-select-trigger:focus {
   outline: none;
-  border-color: var(--color-focus-ring);
-  box-shadow: 0 0 0 1px var(--color-focus-ring);
+  border-color: var(--color-accent-text);
 }
 .sd-input[aria-invalid="true"], .sd-select-trigger[aria-invalid="true"] { border-color: var(--color-critical); }
+/* E1: on a raised surface (card, dialog, sheet) the field is filled with the
+   page background so it stays visible (figma: field inside the white Sheet has
+   fill #F5F5F1, the page background). */
+.sd-card .sd-input, .sd-card .sd-select-trigger,
+.sd-dialog .sd-input, .sd-dialog .sd-select-trigger,
+.sd-sheet .sd-input, .sd-sheet .sd-select-trigger {
+  background: var(--color-bg);
+}
+/* E3: a real border when the user forces colors or asks for more contrast. */
+@media (forced-colors: active) {
+  .sd-input, .sd-select-trigger { border-color: CanvasText; background: Canvas; color: CanvasText; }
+  .sd-btn { border-color: ButtonText; }
+}
+@media (prefers-contrast: more) {
+  .sd-input, .sd-select-trigger { border-color: var(--color-fg); }
+}
 .sd-select-trigger { justify-content: space-between; }
 .sd-hint { font-size: var(--font-size-xs); color: var(--color-fg-muted); }
 .sd-error-text { font-size: var(--font-size-xs); color: var(--color-critical); }
@@ -382,6 +431,10 @@
 .sd-vault-row-title { font-weight: var(--font-weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-sub { font-size: var(--font-size-xs); color: var(--color-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sd-vault-row-text { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+/* C4 (2026-12-30): row tiles are white with dark letters in BOTH themes
+   (design export: #FFFFFF tile, also in dark). Letters stay locally
+   generated monograms — never fetched site logos (privacy rule). */
+.sd-vault-row .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
 
 /* One rounded panel with inset dividers, as in Studge 2FA. Children are the
    rows themselves or role wrappers around them. */
@@ -450,8 +503,12 @@
   transition: stroke-dashoffset var(--motion-duration-slow) var(--motion-easing-out),
     stroke var(--motion-duration-slow) var(--motion-easing-out);
 }
-.sd-score-ring-fg[data-tone="good"] { stroke: var(--color-good); }
-.sd-score-ring-fg[data-tone="warning"] { stroke: var(--color-warning); }
+/* C3 (2026-12-30): ring colours per the design export. Good and warning
+   scores use the olive accent in light mode and lime in dark mode (the
+   export renders 76 and 92 identically); bad scores keep red, and the
+   number itself turns red too — colour is never the only signal. */
+.sd-score-ring-fg[data-tone="good"],
+.sd-score-ring-fg[data-tone="warning"] { stroke: var(--color-accent-text); }
 .sd-score-ring-fg[data-tone="critical"] { stroke: var(--color-critical); }
 .sd-score-ring-label {
   position: absolute;
@@ -460,7 +517,8 @@
   align-items: center;
   line-height: var(--font-line-height-tight);
 }
-.sd-score-ring-value { font-size: var(--font-size-xl); font-weight: var(--font-weight-semibold); letter-spacing: var(--font-letter-spacing-tight); }
+.sd-score-ring-value { font-weight: var(--font-weight-semibold); letter-spacing: var(--font-letter-spacing-tight); }
+.sd-score-ring-value[data-tone="critical"] { color: var(--color-critical); }
 .sd-score-ring-caption { max-width: 8ch; text-align: center; font-size: var(--font-size-xs); color: var(--color-fg-muted); }
 
 .sd-progress { display: flex; height: 8px; border-radius: var(--radius-pill); overflow: hidden; background: var(--color-line); }
@@ -545,3 +603,113 @@
 
 /* Lucide outlines at the shared Studge weight. */
 .lucide { stroke-width: 1.8; }
+
+/* E9: hero card + item rows (figma extension App__vault / desktop VaultList).
+   The pattern is drawn with CSS gradients — no image, no network fetch. */
+.sd-hero-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-l);
+  background-color: var(--color-accent);
+  background-image: repeating-radial-gradient(
+    circle at 85% 60%,
+    transparent 0,
+    transparent 10px,
+    rgba(16, 17, 18, 0.07) 10px,
+    rgba(16, 17, 18, 0.07) 11px
+  );
+  color: var(--color-accent-fg);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 176px;
+}
+.sd-hero-card-head { display: flex; align-items: center; gap: var(--space-3); }
+.sd-hero-card-title { font-weight: var(--font-weight-bold); font-size: var(--font-size-lg); line-height: 1.2; }
+.sd-hero-card-sub { font-size: var(--font-size-sm); opacity: 0.75; }
+.sd-hero-card-body { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-top: auto; }
+.sd-hero-card-actions { display: flex; align-items: center; gap: var(--space-2); }
+
+/* E3b/c/d (2026-12-30): on the lime hero card the ring and its number are
+   dark in BOTH themes (the design has a dark ring on lime, never a green or
+   teal one), the logo sits on a white tile, and the hidden-password dots are
+   large and centred in line with the ring. */
+.sd-hero-card .sd-score-ring-fg,
+.sd-hero-card .sd-score-ring-fg[data-tone] { stroke: var(--color-accent-fg); }
+/* Design track: #465D0F at 22% opacity in both themes (a token cannot be
+   used — --color-accent-text flips to lime in dark mode). */
+.sd-hero-card .sd-score-ring-bg { stroke: rgba(70, 93, 15, 0.22); }
+.sd-hero-card .sd-score-ring-value,
+.sd-hero-card .sd-score-ring-value[data-tone] { color: var(--color-accent-fg); }
+.sd-hero-card .sd-avatar { background: #ffffff; color: var(--color-accent-fg); }
+/* C2: card dots are 3 + 3 large bullets (design: 39px Geist Mono SemiBold,
+   -1.75px tracking, dark #101112 in both themes). */
+.sd-hero-card .sd-password-dots {
+  font-size: 39px;
+  letter-spacing: -1.75px;
+  font-family: var(--font-family-mono), ui-monospace, monospace;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-accent-fg);
+}
+/* C1: icons on the lime card are dark in BOTH themes (design: copy icon
+   #101112 on lime). Was near-white in dark mode — 1.14:1, caught by
+   visual/hero-card-contrast.spec.ts. The focus ring must be dark too:
+   --color-accent-text is lime in dark mode and would be invisible here. */
+.sd-hero-card .sd-icon-btn { color: var(--color-accent-fg); }
+.sd-hero-card .sd-icon-btn:hover { background: rgba(16, 17, 18, 0.08); }
+.sd-hero-card .sd-icon-btn:focus-visible { outline-color: var(--color-accent-fg); }
+
+/* Hidden-password dots: decorative, the accessible name says "hidden". */
+.sd-password-dots {
+  letter-spacing: 0.35em;
+  font-size: var(--font-size-lg);
+  line-height: 1;
+  user-select: none;
+  white-space: nowrap;
+}
+.sd-vault-row .sd-password-dots {
+  font-size: 21px;
+  letter-spacing: -0.94px;
+  font-family: var(--font-family-mono), ui-monospace, monospace;
+  font-weight: var(--font-weight-semibold);
+}
+
+/* Dark pill (figma "Fill" / "Pinned" badge on the hero card). */
+.sd-pill-dark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border-radius: 999px;
+  background: var(--color-accent-fg);
+  color: var(--color-accent);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  border: none;
+  cursor: pointer;
+}
+.sd-pill-dark:disabled { opacity: 0.5; cursor: default; }
+.sd-pill-static { cursor: default; }
+.sd-hero-card-head--button {
+  background: none;
+  border: none;
+  padding: var(--space-1);
+  margin: calc(-1 * var(--space-1));
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  width: calc(100% + 2 * var(--space-1));
+  border-radius: var(--radius-m);
+}
+.sd-hero-card-head--button:hover { background: rgba(16, 17, 18, 0.05); }
+.sd-hero-card-head--button:focus-visible { outline: 2px solid var(--color-accent-text); outline-offset: 2px; }
+.sd-hero-card-head--button,
+.sd-hero-card-head--static {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: 1;
+  min-width: 0;
+}

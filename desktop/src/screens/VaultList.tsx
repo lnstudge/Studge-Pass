@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Banner, EmptyState, Input, ProgressBar, VaultListRow } from "@studge/design";
+import { Badge, Banner, EmptyState, Input, ProgressBar, VaultListRow } from "@studge/design";
 import { KeyRound, Lock } from "lucide-react";
 import type { ItemSummary } from "../lib/api";
 import { filterItems } from "../lib/state";
@@ -85,8 +85,15 @@ export function VaultList({
                 subtitle={t(`vault.kinds.${item.kind}`, { defaultValue: item.kind })}
                 selected={i === activeIndex}
                 feature={i === featured}
+                dots={item.kind === "login"}
+                dotsLabel={t("vault.passwordHidden")}
                 onClick={() => onSelect(item.id)}
-                trailing={<KeyRound size={16} className="sd-muted" aria-hidden="true" />}
+                trailing={
+                  <>
+                    {item.favourite && <Badge tone="accent">{t("vault.pinned")}</Badge>}
+                    <KeyRound size={16} className="sd-muted" aria-hidden="true" />
+                  </>
+                }
               />
             </div>
           ))}

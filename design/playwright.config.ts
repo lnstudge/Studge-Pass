@@ -16,6 +16,13 @@ export default defineConfig({
     deviceScaleFactor: 1,
     // Freeze animations (score ring, skeletons) for stable snapshots.
     reducedMotion: "reduce",
+    // E7: the TEST browser must never load extensions. Something on the dev
+    // PC injected a floating badge into pages and it ended up baked into
+    // committed snapshots; keep it out of the test browser only (the dev
+    // machine's own browsers and software are not touched).
+    launchOptions: {
+      args: ["--disable-extensions", "--disable-component-extensions-with-background-pages"],
+    },
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {

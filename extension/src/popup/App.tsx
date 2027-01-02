@@ -7,6 +7,7 @@ import {
   CopyButton,
   EmptyState,
   Field,
+  HeroCard,
   Input,
   MonogramAvatar,
   PasswordField,
@@ -92,6 +93,18 @@ const RECOVERY_STRINGS = {
   lockoutWarn: "Only one way to unlock remains. Save a recovery kit or arm guardians in the desktop app.",
   armed: "Guardian recovery is armed (epoch {epoch}). {ways} way(s) to unlock.",
 } as const;
+
+// E3f (2026-12-30): labels passed into the shared components come from the
+// app's own text, not from fixed strings inside the components.
+const POPUP_STRINGS = {
+  fill: "Fill",
+  pinned: "Pinned",
+  passwordHidden: "Password hidden",
+} as const;
+
+// E3e: hidden-password dots only on items that have a password (logins);
+// never on notes, cards, passkeys or identity items.
+const hasPassword = (kind: string): boolean => kind === "login";
 
 function MainApp() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -231,19 +244,36 @@ function MainApp() {
                   {context.matches.host}
                 </span>
               </div>
-              {context.matches.items.map((m) => (
-                <VaultListRow
-                  key={m.id}
-                  title={m.title}
-                  subtitle={m.username}
-                  trailing={
-                    <Button size="sm" variant="primary" onClick={() => void fill(m)}>
-                      Fill
-                    </Button>
-                  }
-                  onClick={() => setSelected(m)}
-                />
-              ))}
+              {context.matches.items.map((m, i) =>
+                i === 0 ? (
+                  <HeroCard
+                    key={m.id}
+                    title={m.title}
+                    username={m.username}
+                    favourite={m.favourite}
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
+                    fillLabel={POPUP_STRINGS.fill}
+                    pinnedLabel={POPUP_STRINGS.pinned}
+                    onOpen={() => setSelected(m)}
+                    onFill={() => void fill(m)}
+                  />
+                ) : (
+                  <VaultListRow
+                    key={m.id}
+                    title={m.title}
+                    subtitle={m.username}
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
+                    trailing={
+                      <Button size="sm" variant="primary" onClick={() => void fill(m)}>
+                        {POPUP_STRINGS.fill}
+                      </Button>
+                    }
+                    onClick={() => setSelected(m)}
+                  />
+                ),
+              )}
             </section>
           )}
 
@@ -307,7 +337,14 @@ function MainApp() {
                   <VaultListRow
                     title={m.title}
                     subtitle={m.username || m.urls[0] || m.kind}
-                    trailing={m.has_totp ? <Badge tone="accent">TOTP</Badge> : undefined}
+                    dots={hasPassword(m.kind)}
+                    dotsLabel={POPUP_STRINGS.passwordHidden}
+                    trailing={
+                      <>
+                        {m.favourite && <Badge tone="accent">{POPUP_STRINGS.pinned}</Badge>}
+                        {m.has_totp ? <Badge tone="accent">TOTP</Badge> : undefined}
+                      </>
+                    }
                     onClick={() => setSelected(m)}
                   />
                 </div>
@@ -628,10 +665,9 @@ function Settings({ onBack }: { onBack: () => void }) {
           { value: "dark", label: "Dark" },
         ]}
       />
-      <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
+      <div className="sd-form-actions">
         <Button
           variant="primary"
-          size="sm"
           onClick={async () => {
             await call({ type: "set-settings", settings });
             onBack();
@@ -639,6 +675,7 @@ function Settings({ onBack }: { onBack: () => void }) {
         >
           Save
         </Button>
+        <div className="sd-row" style={{ gap: 8, flexWrap: "wrap" }}>
         <Button
           size="sm"
           variant="ghost"
@@ -683,6 +720,7 @@ function Settings({ onBack }: { onBack: () => void }) {
         <Button size="sm" variant="ghost" onClick={onBack}>
           Back
         </Button>
+        </div>
       </div>
     </div>
   );
