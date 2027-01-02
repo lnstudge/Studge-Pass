@@ -33,8 +33,12 @@ use zeroize::Zeroizing;
 
 use crate::keystore;
 
+/// S3 verified local backup (work order 2026-12-30, part B): backend
+/// functions and their tests only — no screens, no sync wiring yet.
+pub mod backup;
+
 /// Errors surfaced to the frontend. Never contain secret material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
     #[error("locked")]
     Locked,
@@ -63,11 +67,123 @@ pub enum ApiError {
     /// signed revocation record (R-0107/R-0120, S5/S9) is REQUIRED first.
     #[error("Removing a member is not available yet")]
     RemovalDisabled,
+    /// S3 (B1/B2): the recovery kit must be confirmed before a backup.
+    #[error("confirm your recovery kit before making a backup")]
+    RecoveryKitNotConfirmed,
+    /// S3 (B2/B3): a backup file failed verification — integrity, schema,
+    /// signatures, keys or the content comparison. Never a reported success.
+    #[error("the backup file failed verification")]
+    BackupVerificationFailed,
+    /// S3 (B3): the backup belongs to a different account or vault.
+    #[error("this backup belongs to a different account or vault")]
+    BackupAccountMismatch,
+    /// S3 (B3): the backup's schema version is not supported by this build.
+    #[error("this backup's schema version is not supported by this build")]
+    BackupSchemaUnsupported,
+    /// S3 (B5): the guarded operation requires a verified backup of this vault.
+    #[error("a verified backup of this vault is required first")]
+    NoVerifiedBackup,
+    /// S3 (B3): the name is not a plain backup file of this vault's folder.
+    #[error("not a valid backup file of this vault")]
+    BackupFileInvalid,
+    /// S3 (B1): the vault is busy — another operation (for example a
+    /// restore) holds SQLite's lock. Transient: ask the user to retry.
+    #[error("the vault is busy with another operation; try again")]
+    VaultBusy,
+    /// S3 (B9): the disk is full — a write could not grow the database.
+    #[error("the disk is full; free space and try again")]
+    StorageFull,
+    /// S3 (B3): the config names an account but the vault file is gone.
+    /// Unlock must never silently create a new empty database instead.
+    /// Names only a way out that really exists (B4: init refuses when the
+    /// config already names an account, so "create a new account" is not
+    /// one — restoring a backup is).
+    #[error("the vault file is missing; restore a backup to recover the vault")]
+    VaultFileMissing,
+    /// S3 (B4): the recorded backup no longer contains every op now in the
+    /// live vault — a new backup is needed before the guarded operation.
+    #[error("a new backup is needed: the vault has changed since the last verified backup")]
+    NewBackupNeeded,
+    /// S3 (B3): the restore failed AND putting the old vault back failed
+    /// too. Names the kept file so the user can recover manually.
+    #[error("the restore failed and the old vault could not be put back; it is kept as {0}")]
+    RollbackFailed(String),
+    /// S3 (B2): the present vault could not be opened at all (damaged or a
+    /// newer schema), so the restore was refused before touching it. Names
+    /// the byte-for-byte copy that was kept.
+    #[error("the present vault could not be opened, so the restore was refused; a byte-for-byte copy is kept as {0}")]
+    PresentVaultUnreadable(String),
+    /// S3 B3 (2026-12-30c): the present vault could not be copied through
+    /// its own locked connection (too damaged), so the restore was refused
+    /// BEFORE anything was touched. No second-handle copy is attempted while
+    /// the lock is held — on POSIX, closing any handle to the file would
+    /// drop this process's fcntl locks on it.
+    #[error("the present vault is too damaged to copy, so the restore was refused before anything changed")]
+    PresentVaultUncopyable,
+    /// S3 B4 (2026-12-30c): the no-openable-vault restore path refuses when
+    /// the present vault file can still be opened — the normal (unlocked)
+    /// restore is the right tool there and keeps stronger guarantees.
+    #[error(
+        "the present vault file can still be opened; unlock and use the normal restore instead"
+    )]
+    PresentVaultOpenable,
+    /// S3 B4: the present vault file was written by a newer version of Studge
+    /// Pass and cannot be opened by this build (no downgrade path).
+    #[error("the present vault file was written by a newer version of Studge Pass and cannot be opened by this build")]
+    VaultFileNewerSchema,
+    /// S3 B4: the vault file exists but is damaged and cannot be opened.
+    /// Names only a way out that really exists (the B4 restore path).
+    #[error("the vault file is damaged and cannot be opened; restore a backup")]
+    VaultFileUnreadable,
+    /// B2 (2027-01-02): the vault file is there but this build cannot open
+    /// it (permissions, a read-only file, a directory in its place) — not
+    /// missing and not damage. Nothing was changed.
+    #[error(
+        "the vault file exists but cannot be opened (check its permissions); nothing was changed"
+    )]
+    VaultFileNotOpenable,
+    /// S3 B1 (2027-01-01b): the vault file opens but holds no account bundle
+    /// for the account the config names — it is empty, replaced or damaged.
+    #[error("the vault file does not hold this account's data; it may be empty, replaced or damaged — restore a backup to recover the vault")]
+    VaultFileNoAccountBundle,
+    /// S3 B1 (2027-01-01b): the vault file opens but its contents cannot be
+    /// read or verified (the bundle, the vault keys or the history are
+    /// damaged). Never a generic Internal.
+    #[error("the vault file is damaged and cannot be read; restore a backup to recover the vault")]
+    VaultFileDamaged,
+    /// S3 B1 (2027-01-01b): the present vault's account bundle is readable
+    /// but the given password does not open it — this can be a healthy vault
+    /// with a newer password, so it is never replaced silently.
+    #[error("the present vault is readable but this password does not open it (it may have a newer password); nothing was changed — unlock with its password and use the normal restore")]
+    PresentVaultPasswordDiffers,
+    /// S3 B4: init refuses when the config already names an account —
+    /// creating a new account would orphan the existing vault.
+    #[error("an account already exists on this computer; unlock it, or restore a backup of it")]
+    AccountExists,
+    /// S3 (B1): the vault changed while this write was being prepared (for
+    /// example a restore replaced it) — the write was refused with a clear
+    /// error, not silently lost.
+    #[error("the vault changed while this write was being prepared; retry the action")]
+    VaultChangedUnderneath,
+    /// S3 B5 (2026-12-30c): the restore FINISHED — the overwrite and the
+    /// post-verify succeeded, the live vault IS the restored backup — but
+    /// refreshing the in-memory session failed. The session is locked; the
+    /// user must unlock again against the restored vault. Never a generic
+    /// error that reads as "the restore failed".
+    #[error(
+        "the vault was restored from the backup, but the session could not be refreshed; please unlock again"
+    )]
+    RestoredUnlockAgain,
 }
 
 impl From<studge_core::CoreError> for ApiError {
-    fn from(_: studge_core::CoreError) -> Self {
-        ApiError::Internal
+    fn from(error: studge_core::CoreError) -> Self {
+        match error {
+            studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
+            studge_core::CoreError::StorageFull => ApiError::StorageFull,
+            studge_core::CoreError::UnknownParent => ApiError::VaultChangedUnderneath,
+            _ => ApiError::Internal,
+        }
     }
 }
 
@@ -192,6 +308,37 @@ fn write_config(home: &Path, cfg: &serde_json::Value) -> Result<(), ApiError> {
     std::fs::write(home.join("config.json"), bytes).map_err(|_| ApiError::Internal)
 }
 
+/// S3 (B4): opening the configured vault file must never surface a bare
+/// Internal — say what happened and name only ways out that really exist.
+fn open_present_vault(db_path: &Path) -> Result<SqliteStore, ApiError> {
+    // B1 (2027-01-01b): a zero-byte file is not a vault — refuse before
+    // opening it read-write, which would create a schema inside it.
+    if std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err(ApiError::VaultFileUnreadable);
+    }
+    // B3 (2027-01-01b): never create — a missing vault file is data loss,
+    // not a new empty database.
+    SqliteStore::open_existing(db_path).map_err(|error| match error {
+        studge_core::CoreError::VaultFileMissing => ApiError::VaultFileMissing,
+        studge_core::CoreError::VaultFileUnreadable => ApiError::VaultFileNotOpenable,
+        studge_core::CoreError::UnsupportedSchemaVersion => ApiError::VaultFileNewerSchema,
+        studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
+        studge_core::CoreError::StorageFull => ApiError::StorageFull,
+        _ => ApiError::VaultFileUnreadable,
+    })
+}
+
+/// B1 (2027-01-01b): a vault-file CONTENT failure while opening or
+/// unlocking — a clear error, never a generic Internal. Busy and full keep
+/// their own errors.
+fn vault_content_error(error: studge_core::CoreError) -> ApiError {
+    match error {
+        studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
+        studge_core::CoreError::StorageFull => ApiError::StorageFull,
+        _ => ApiError::VaultFileDamaged,
+    }
+}
+
 /// Every local account id (hex) that can be found: the config file plus every
 /// account record in the local store. Best effort — an unreadable source
 /// simply contributes nothing.
@@ -202,9 +349,14 @@ pub fn local_account_ids(home: &Path) -> Vec<String> {
             ids.push(a.to_string());
         }
     }
-    if let Ok(store) = SqliteStore::open(&home.join("studge.db")) {
-        if let Ok(list) = store.list_account_ids() {
-            ids.extend(list.iter().map(|id| hex(id)));
+    // S3 (B3): never create a new empty database as a side effect of
+    // listing accounts — only open a vault file that already exists.
+    let db_path = home.join("studge.db");
+    if db_path.is_file() {
+        if let Ok(store) = SqliteStore::open(&db_path) {
+            if let Ok(list) = store.list_account_ids() {
+                ids.extend(list.iter().map(|id| hex(id)));
+            }
         }
     }
     ids.sort();
@@ -235,6 +387,17 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
         return Err(ApiError::WrongCredentials);
     }
     std::fs::create_dir_all(&state.home).map_err(|_| ApiError::Internal)?;
+    // S3 (B4): never create a second account over a configured one — that
+    // would orphan the existing vault. Fail-closed: an unreadable config
+    // also refuses (read_config errors) rather than assuming no account.
+    let existing = read_config(&state.home)?;
+    if existing
+        .get("account_id")
+        .and_then(|v| v.as_str())
+        .is_some()
+    {
+        return Err(ApiError::AccountExists);
+    }
     let (mut bundle, secret_key, kit) = create_account(password)?;
     let device_seed: [u8; 32] =
         studge_core::crypto::random::array().map_err(|_| ApiError::Internal)?;
@@ -251,7 +414,7 @@ pub fn init(state: &AppState, password: &str) -> Result<InitInfo, ApiError> {
     bundle = account.seal()?;
 
     let store_path = state.home.join("studge.db");
-    let mut store = SqliteStore::open(&store_path).map_err(|_| ApiError::Internal)?;
+    let mut store = SqliteStore::open(&store_path).map_err(ApiError::from)?;
     store.put_bundle(&bundle)?;
     store.put_vault_key(
         &vault_id,
@@ -331,19 +494,25 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     // next start. sk:/dev: entries are untouched.
     cleanup_legacy_password_entries(&state.home);
 
-    let mut store =
-        SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    // S3 (B3): the config names an account, so a missing vault file is
+    // data loss — never silently create a new empty database here (that
+    // would turn "vault file missing" into a confusing "no account").
+    let db_path = state.home.join("studge.db");
+    if !db_path.is_file() {
+        return Err(ApiError::VaultFileMissing);
+    }
+    let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(|_| ApiError::Internal)?
-        .ok_or(ApiError::NoAccount)?;
+        .map_err(vault_content_error)?
+        .ok_or(ApiError::VaultFileNoAccountBundle)?;
     let account =
         unlock_account(password, &secret_key, &bundle).map_err(|_| ApiError::WrongCredentials)?;
     let account_key_bytes = Zeroizing::new(account.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
 
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(|_| ApiError::VaultFileDamaged)?;
     // S2-C.2: no silent drops — ops the DAG refuses stay on disk, the other
     // items stay readable, and the count is surfaced through Status.
     let (dag, rejected, newly_accepted) = load_dag(&store, vid, &devices)?;
@@ -351,12 +520,17 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
     // K2: every stored vault key is unwrapped and verified against its key
     // id (legacy rows are re-keyed); each op opens with the key it names.
     let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vid, &dag)
-        .map_err(|_| ApiError::Internal)?;
-    let materialised = materialise(&dag, &ring).map_err(|_| ApiError::Internal)?;
+        .map_err(vault_content_error)?;
+    let materialised = materialise(&dag, &ring).map_err(|_| ApiError::VaultFileDamaged)?;
     let items: Vec<Item> = materialised.items().cloned().collect();
     // The session keeps the write key (K2 stopgap until K4); reading goes
     // through the ring loaded in open_vault.
-    let vk = VaultKey::from_bytes(*ring.write_key().map_err(|_| ApiError::Internal)?.as_bytes());
+    let vk = VaultKey::from_bytes(
+        *ring
+            .write_key()
+            .map_err(|_| ApiError::VaultFileDamaged)?
+            .as_bytes(),
+    );
 
     let status = Status {
         configured: true,
@@ -584,23 +758,28 @@ fn open_vault(state: &AppState) -> Result<(Session, VaultCtx), ApiError> {
     let aid: [u8; 16] = hex_decode(&account_id_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
-    let mut store =
-        SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    // S3 (B3): same guard as unlock — a configured account with a missing
+    // vault file is data loss, never a fresh empty database.
+    let db_path = state.home.join("studge.db");
+    if !db_path.is_file() {
+        return Err(ApiError::VaultFileMissing);
+    }
+    let mut store = open_present_vault(&db_path)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(|_| ApiError::Internal)?
-        .ok_or(ApiError::NoAccount)?;
+        .map_err(vault_content_error)?
+        .ok_or(ApiError::VaultFileNoAccountBundle)?;
     let account_key_bytes = Zeroizing::new(session.account_key_bytes());
     let account_key = AccountKey::from_bytes(*account_key_bytes);
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(|_| ApiError::VaultFileDamaged)?;
     let vault_id = session.vault_id;
     let (dag, rejected_ops, newly_accepted) = load_dag(&store, vault_id, &devices)?;
     mark_newly_accepted(&mut store, vault_id, &newly_accepted)?;
     // K2: load every stored vault key (verified against its key id); each
     // op opens with the key it names.
     let ring = studge_core::oplog::load_vault_keyring(&mut store, &account_key, &vault_id, &dag)
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(vault_content_error)?;
     Ok((
         session,
         VaultCtx {
@@ -671,11 +850,11 @@ fn load_dag(
     // Signatures are still checked on both paths.
     let accepted: std::collections::BTreeSet<OpHash> = store
         .list_accepted_ops(&vault_id)
-        .map_err(|_| ApiError::Internal)?
+        .map_err(vault_content_error)?
         .into_iter()
         .collect();
-    for op in store.list_ops(&vault_id).map_err(|_| ApiError::Internal)? {
-        let hash = op.hash().map_err(|_| ApiError::Internal)?;
+    for op in store.list_ops(&vault_id).map_err(vault_content_error)? {
+        let hash = op.hash().map_err(vault_content_error)?;
         let result = if accepted.contains(&hash) {
             dag.add_accepted(op, devices)
         } else {
@@ -706,7 +885,7 @@ fn mark_newly_accepted(
     for hash in hashes {
         store
             .mark_op_accepted(&vault_id, hash)
-            .map_err(|_| ApiError::Internal)?;
+            .map_err(ApiError::from)?;
     }
     Ok(())
 }
@@ -792,7 +971,7 @@ fn commit_op(
     // so a crash between the writes leaves either all of them or none.
     ctx.store
         .commit_sync_point(&ctx.vault_id, &[stored], Some(&head), None, &[hash])
-        .map_err(|_| ApiError::Internal)?;
+        .map_err(ApiError::from)?;
     refresh_items(state, ctx)
 }
 
@@ -1037,10 +1216,10 @@ pub fn list_devices(state: &AppState) -> Result<Vec<DeviceView>, ApiError> {
     let aid: [u8; 16] = hex_decode(&session.account_id_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
-    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(ApiError::from)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(|_| ApiError::Internal)?
+        .map_err(ApiError::from)?
         .ok_or(ApiError::NoAccount)?;
     let account_key = AccountKey::from_bytes(session.account_key_bytes());
     let devices = studge_core::account::device_registry_from_bundle(&account_key, &bundle)
@@ -1152,8 +1331,7 @@ pub fn set_settings(state: &AppState, settings: Settings) -> Result<Settings, Ap
         .and_then(|c| c.get("hibp_enabled").and_then(|v| v.as_bool()))
         .unwrap_or(false);
     if was_enabled && !settings.hibp_enabled {
-        let mut store =
-            SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+        let mut store = SqliteStore::open(&state.home.join("studge.db")).map_err(ApiError::from)?;
         store
             .delete_meta(HIBP_CACHE_META_KEY)
             .map_err(|_| ApiError::Internal)?;
@@ -1254,8 +1432,7 @@ pub fn health_report(state: &AppState) -> Result<HealthView, ApiError> {
     let sites = embedded_sites().ok();
     let settings = get_settings(state);
     let (breached, hibp) = if settings.hibp_enabled {
-        let mut store =
-            SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+        let mut store = SqliteStore::open(&state.home.join("studge.db")).map_err(ApiError::from)?;
         match run_breach_check(session, &mut store, now_unix) {
             Ok((ids, ok)) => (ids, if ok { "ran" } else { "error" }.to_string()),
             Err(_) => (Default::default(), "error".to_string()),
@@ -1374,8 +1551,7 @@ fn with_share<R>(
 ) -> Result<R, ApiError> {
     let guard = state.session.lock().map_err(|_| ApiError::Internal)?;
     let session = guard.as_ref().ok_or(ApiError::Locked)?;
-    let mut store =
-        SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let mut store = SqliteStore::open(&state.home.join("studge.db")).map_err(ApiError::from)?;
     let account_id: [u8; 16] = hex_decode(&session.account_id_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -1570,6 +1746,22 @@ pub fn share_add_member(
     role: String,
     member_fingerprint_hex: String,
 ) -> Result<ShareOverview, ApiError> {
+    share_add_member_inner(state, member_hex, role, member_fingerprint_hex, &mut || {})
+}
+
+/// The share-add write with a hook that runs after the op is prepared and
+/// before it is written. Production passes a no-op; the B1 stale-write race
+/// test uses the hook to replace the vault's history in exactly that window
+/// (the window the store's compare-and-swap guard exists for). The hook is
+/// the same test pattern as the restore's `on_critical_point`.
+#[allow(clippy::too_many_arguments)]
+fn share_add_member_inner(
+    state: &AppState,
+    member_hex: String,
+    role: String,
+    member_fingerprint_hex: String,
+    before_write: &mut dyn FnMut(),
+) -> Result<ShareOverview, ApiError> {
     let member_id: [u8; 16] = hex_decode(&member_hex)?
         .try_into()
         .map_err(|_| ApiError::Internal)?;
@@ -1633,7 +1825,19 @@ pub fn share_add_member(
             new_epoch,
             &session.device_key(),
         )?;
-        store.put_op(&op).map_err(|_| ApiError::Internal)?;
+        before_write();
+        // S3 B1 (2026-12-30c): the guarded one-transaction commit — a write
+        // prepared from replaced history is refused (UnknownParent maps to
+        // VaultChangedUnderneath) and writes nothing.
+        store
+            .commit_sync_point(
+                &session.vault_id,
+                std::slice::from_ref(&op),
+                None,
+                None,
+                &[],
+            )
+            .map_err(ApiError::from)?;
         // Apply the op we just built so the returned overview is current.
         apply_membership_op(&mut view, &op, &session.vk, &ctx.identity.public_bytes())?;
         Ok(overview(&view))
@@ -1902,10 +2106,10 @@ pub fn recovery_kit_data(state: &AppState, password: &str) -> Result<KitDataView
         .ok_or(ApiError::NoAccount)?;
     let secret_key = SecretKey::decode(&sk_hex).map_err(|_| ApiError::WrongCredentials)?;
     let aid = id16(hex_decode(&account_id_hex)?)?;
-    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(|_| ApiError::Internal)?;
+    let store = SqliteStore::open(&state.home.join("studge.db")).map_err(ApiError::from)?;
     let bundle = store
         .get_bundle(&aid)
-        .map_err(|_| ApiError::Internal)?
+        .map_err(ApiError::from)?
         .ok_or(ApiError::NoAccount)?;
     // Verify the password before revealing anything (hard error on failure).
     let _ =
@@ -2294,9 +2498,100 @@ pub fn emergency_revoke(state: &AppState, grant_hex: &str) -> Result<(), ApiErro
     write_config(&state.home, &cfg)
 }
 
+/// Process-global `STUDGE_HOME` is read by the test keystore at call time,
+/// so every test in this binary that sets it must take this ONE lock.
+/// Per-module locks raced with each other and failed CI on ubuntu
+/// (`restore_upgrades_an_older_schema_and_refuses_a_newer_one` re-unlocked
+/// into another test's keystore home). The S3 backup tests in
+/// `api::backup::tests` take this same lock. Integration-test binaries are
+/// separate processes and keep their own locks.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B1 (work order 2026-12-30c): the stale-write race on the desktop
+    /// share-add path. An op prepared before a restore replaced the vault's
+    /// history must not be written afterwards: refused with a clear error,
+    /// nothing written — never an orphan op that is in neither the active
+    /// vault nor any kept copy. Needs the test-keystore feature (CI runs
+    /// `cargo test -p studge-desktop --features test-keystore`).
+    #[cfg(feature = "test-keystore")]
+    mod b1_stale_write {
+        use super::super::TEST_ENV_LOCK as ENV_LOCK;
+        use super::*;
+
+        /// Run-time-built test password (CodeQL: no credential literals).
+        fn pw() -> String {
+            ["pw"; 6].join("-")
+        }
+
+        fn demo_pw(n: u32) -> String {
+            [pw(), n.to_string()].join("-")
+        }
+
+        fn login_input(title: &str, password: &str) -> ItemInput {
+            ItemInput {
+                kind: "login".to_string(),
+                fields: vec![
+                    ("title".to_string(), title.to_string()),
+                    ("username".to_string(), "user@demo.example".to_string()),
+                    ("password".to_string(), password.to_string()),
+                ],
+                urls: vec!["https://demo.example".to_string()],
+                tags: vec!["demo".to_string()],
+                favourite: false,
+            }
+        }
+
+        #[test]
+        fn share_add_refuses_a_write_based_on_replaced_history() {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let home = dir.path().join("home");
+            std::env::set_var("STUDGE_HOME", &home);
+            let state = AppState::new(home.clone());
+            init(&state, &pw()).expect("init");
+            unlock(&state, &pw()).expect("unlock");
+            add_item(&state, login_input("A", &demo_pw(1))).expect("add");
+            let (session, _) = open_vault(&state).expect("open vault");
+            let vault_id = session.vault_id;
+
+            let member_id = [0x61u8; 16];
+            let fingerprint = [0x62u8; 32];
+            let db_path = home.join("studge.db");
+            let result = share_add_member_inner(
+                &state,
+                hex(&member_id),
+                "viewer".to_string(),
+                hex(&fingerprint),
+                &mut || {
+                    // The restore, in the exact window between the op's
+                    // preparation and its write: the history the op was
+                    // based on is replaced (ops and heads gone).
+                    let conn = rusqlite::Connection::open(&db_path).expect("open");
+                    conn.execute_batch("DELETE FROM ops; DELETE FROM heads;")
+                        .expect("replace history");
+                },
+            );
+            assert!(
+                matches!(result, Err(ApiError::VaultChangedUnderneath)),
+                "a write based on replaced history must be refused with VaultChangedUnderneath"
+            );
+            let store = SqliteStore::open(&db_path).expect("open store");
+            assert_eq!(
+                store.count_ops(&vault_id).expect("count"),
+                0,
+                "the refused write must not leave an op behind"
+            );
+            assert!(
+                store.get_head(&vault_id).expect("head").is_none(),
+                "the refused write must not leave a head behind"
+            );
+        }
+    }
 
     /// A2 (founder): guard tests for update/delete on a conflicted item.
     /// The guards themselves date from 1.5; these are their first
@@ -2304,10 +2599,8 @@ mod tests {
     /// `cargo test -p studge-desktop --features test-keystore`).
     #[cfg(feature = "test-keystore")]
     mod conflict_guard {
+        use super::super::TEST_ENV_LOCK as ENV_LOCK;
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
 
         /// Run-time-built test password (CodeQL: no credential literals).
         fn pw() -> String {
@@ -2397,7 +2690,7 @@ mod tests {
         /// the test-keystore helpers; it belongs to Part B, not A2.)
         #[test]
         fn removal_is_off_and_writes_nothing() {
-            let _guard = ENV_LOCK.lock().expect("env lock");
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("home");
             std::env::set_var("STUDGE_HOME", &home);
@@ -2416,7 +2709,7 @@ mod tests {
 
         #[test]
         fn update_and_delete_refuse_a_conflicted_item() {
-            let _guard = ENV_LOCK.lock().expect("env lock");
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().join("home");
             std::env::set_var("STUDGE_HOME", &home);

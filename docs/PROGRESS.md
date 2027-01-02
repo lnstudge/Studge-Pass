@@ -1920,3 +1920,59 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
 - **Evidence:** screenshots in `docs/screenshots/phase-13b-followup/`
   (FAKE data only); raw logs under `D:/dev/tmp/` (`a3shots/`, `a3_logcat*.txt`,
   `a3_http.log`). User-facing steps: docs/android-setup.md §6.
+
+## Work order 2027-01-02, Part B steps B1 + B2 (session 2027-01-02)
+- **B1 — the no-openable-vault restore no longer replaces a vault that works.**
+  `classify_present_vault` (desktop/src-tauri/src/api/backup.rs) now judges
+  the present vault with the SAME rules as unlock instead of the strict
+  backup check: the unlock load sequence (device registry → `load_dag` with
+  rejected ops TOLERATED → keyring → materialise → write key) runs on the
+  probe copy; if it succeeds the restore refuses with `PresentVaultOpenable`
+  (the normal restore is the way — proven working on the same vault in the
+  test). Environmental errors (busy, disk full, missing/unopenable probe,
+  newer schema) refuse with their own error; only content damage proceeds,
+  so the six open-but-useless cases still recover. The install phase also
+  probes the live file's WRITE lock before touching it
+  (`SqliteStore::probe_write_lock`: raw open, no initialise — no schema
+  creation, migration or journal recovery — BEGIN IMMEDIATE + ROLLBACK
+  writes nothing and leaves the file byte-identical, core test) and refuses
+  `VaultBusy`; only SQLITE_BUSY refuses (a corrupt file is not evidence of
+  another writer — core test pins this). Docs: D-0631, R-1324.
+- **B2 — a vault file that exists but cannot be opened is never called
+  missing.** `SqliteStore::open_existing` maps CANTOPEN to
+  `VaultFileMissing` only when the file is really absent;
+  present-but-unopenable (permissions, read-only file, directory in its
+  place) gives the new `CoreError::VaultFileUnreadable` → desktop
+  `ApiError::VaultFileNotOpenable`. Docs: D-0632, R-1325.
+- **Test first, red evidence:** D:/dev/tmp/b1-red-desktop.log (founder case:
+  pre-fix the restore went through — `Ok(RestoreWithoutVaultInfo{
+  item_count: 3, kept_present_vault_as: Some(..) })` — replacing the working
+  vault; busy live vault: `Err(Internal)` instead of `VaultBusy`; missing
+  probe: `Ok(())` proceeded as damage) and D:/dev/tmp/b2-red-core.log
+  (directory probe: `VaultFileMissing` pre-fix — the exact B2 bug).
+- **Green evidence:** core full suite 455 passed / 0 failed
+  (D:/dev/tmp/b-green-core.log) + probe tests 3/3 (b-green2-core.log);
+  desktop full suite 87 passed / 0 failed across all targets, lib 69 passed /
+  0 failed / 1 ignored (D:/dev/tmp/b-green2-desktop.log). The first green
+  iteration caught a real regression of my own — the install probe refused
+  corrupt files (3 pre-existing damage-case tests red,
+  D:/dev/tmp/b-green-desktop.log) — fixed by refusing only SQLITE_BUSY at
+  the install probe; `probe_write_lock_on_a_corrupt_file_is_not_a_busy_error`
+  pins the semantic. All six new desktop tests green, including the founder
+  case with the normal restore working on the same vault.
+- **B3 (explain only, not built):** answered in the work-order final report —
+  how a history-rejected op reaches a real vault (relay pull — the relay is
+  the attacker; pre-guard older writers; disk corruption/bit rot; device keys
+  that later become unknown to the registry — rejected ops stay on disk by
+  design, core test
+  `editing_beside_a_rejected_op_stays_valid_through_reopen_and_sync`) and the
+  proposal (explicit quarantine-with-consent plus tolerant backup reporting,
+  since the strict backup check is what blocks `create_verified_backup` for
+  such a vault).
+- **Known gaps / residuals:** SQLITE_IOERR mid-load is indistinguishable from
+  content damage in the current CoreError taxonomy (recorded in R-1324); the
+  read-only ATTRIBUTE does not block the read-write open on Windows
+  (empirical), so read-only-file tests are `cfg(unix)` and the directory case
+  is the platform-independent present-but-unopenable trigger; the install
+  probe narrows but cannot eliminate the check-then-rename race (a POSIX
+  rename cannot be made atomic with another process's lock).

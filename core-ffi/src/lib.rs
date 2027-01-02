@@ -101,15 +101,23 @@ pub enum FfiError {
     /// 1.7: an op failed DAG verification — never stored, never silent.
     #[error("an op failed verification and was not stored")]
     OpRejected,
+    /// S3 B1 (2026-12-30c): the write was prepared from history that has
+    /// since been replaced (a restore) — the store guard refused it and
+    /// wrote nothing.
+    #[error("the vault changed while this write was being prepared; retry the action")]
+    VaultChangedUnderneath,
     #[error("internal error")]
     Internal,
 }
 
 impl From<studge_core::CoreError> for FfiError {
-    fn from(_: studge_core::CoreError) -> Self {
+    fn from(error: studge_core::CoreError) -> Self {
         // CoreError's Display never contains secret material, but the FFI
         // error messages stay static so nothing can leak through them.
-        FfiError::Internal
+        match error {
+            studge_core::CoreError::UnknownParent => FfiError::VaultChangedUnderneath,
+            _ => FfiError::Internal,
+        }
     }
 }
 
@@ -397,10 +405,37 @@ fn export_store_from(app: &App) -> FResult<String> {
 fn import_store_into(app: &mut App, json: &str) -> FResult<()> {
     let snap: StoreSnapshot = serde_json::from_str(json).map_err(|_| FfiError::Internal)?;
     let mut store = MemoryStore::new();
-    for (vid_hex, cbor_hex) in &snap.ops {
+    // S3 B1 (2026-12-30c): ops and heads are written per vault through the
+    // guarded one-transaction commit — a snapshot whose ops reference
+    // missing parents (an orphan) or whose head names missing ops is
+    // refused with UnknownParent, and the live store is only swapped on
+    // success, so a refused import changes nothing.
+    let mut ops_by_vault: std::collections::BTreeMap<[u8; 16], Vec<StoredOp>> =
+        std::collections::BTreeMap::new();
+    for (_vid_hex, cbor_hex) in &snap.ops {
         let op = StoredOp::from_cbor(&hex_decode(cbor_hex)?).map_err(FfiError::from)?;
-        let _ = vid_hex;
-        store.put_op(&op).map_err(FfiError::from)?;
+        ops_by_vault
+            .entry(*op.op().vault_id())
+            .or_default()
+            .push(op);
+    }
+    let mut heads_by_vault: std::collections::BTreeMap<[u8; 16], VaultHead> =
+        std::collections::BTreeMap::new();
+    for (_vid_hex, cbor_hex) in &snap.heads {
+        let head = VaultHead::from_cbor(&hex_decode(cbor_hex)?).map_err(FfiError::from)?;
+        heads_by_vault.insert(*head.vault_id(), head);
+    }
+    for (vault_id, ops) in &ops_by_vault {
+        store
+            .commit_sync_point(vault_id, ops, heads_by_vault.get(vault_id), None, &[])
+            .map_err(FfiError::from)?;
+    }
+    // A head whose vault has no ops in the snapshot still needs its row —
+    // put_head's own guard refuses it if its ops are missing.
+    for (vault_id, head) in &heads_by_vault {
+        if !ops_by_vault.contains_key(vault_id) {
+            store.put_head(head).map_err(FfiError::from)?;
+        }
     }
     for (vid_hex, hash_hex) in &snap.accepted {
         let vid: [u8; 16] = hex_decode(vid_hex)?
@@ -421,10 +456,6 @@ fn import_store_into(app: &mut App, json: &str) -> FResult<()> {
         store
             .put_sync_state(&vid, &record)
             .map_err(FfiError::from)?;
-    }
-    for (_vid_hex, cbor_hex) in &snap.heads {
-        let head = VaultHead::from_cbor(&hex_decode(cbor_hex)?).map_err(FfiError::from)?;
-        store.put_head(&head).map_err(FfiError::from)?;
     }
     for (_aid_hex, cbor_hex) in &snap.bundles {
         let bundle = studge_core::account::AccountBundle::from_cbor(&hex_decode(cbor_hex)?)
@@ -680,11 +711,7 @@ fn commit_op(
     ctx.dag
         .add(stored.clone(), &ctx.devices)
         .map_err(|_| FfiError::OpRejected)?;
-    app.store.put_op(&stored).map_err(FfiError::from)?;
     let hash = stored.hash().map_err(FfiError::from)?;
-    app.store
-        .mark_op_accepted(&ctx.vault_id, &hash)
-        .map_err(FfiError::from)?;
     let head = VaultHead::create(
         &device_key,
         ctx.vault_id,
@@ -695,7 +722,12 @@ fn commit_op(
         now,
     )
     .map_err(FfiError::from)?;
-    app.store.put_head(&head).map_err(FfiError::from)?;
+    // S3 B1 (2026-12-30c): op, acceptance mark and head in ONE guarded
+    // transaction — a write prepared from replaced history is refused with a
+    // clear error and writes nothing.
+    app.store
+        .commit_sync_point(&ctx.vault_id, &[stored], Some(&head), None, &[hash])
+        .map_err(FfiError::from)?;
     refresh_items(app, ctx)
 }
 
@@ -2282,5 +2314,143 @@ mod tests {
                 Ok(())
             })
             .expect("re-keyed rows");
+    }
+
+    /// B1 (work order 2026-12-30c): an op prepared before a restore replaced
+    /// the store's history must not be written afterwards. The write goes
+    /// through the same guarded commit as every other writer: refused with a
+    /// clear error, nothing written — never an orphan op that is in neither
+    /// the active vault nor any kept copy (the item would be lost).
+    #[test]
+    fn commit_op_refuses_a_write_based_on_replaced_history() {
+        let (client, _init) = unlocked_client();
+        client
+            .add_item(login_input("A", &demo_value()))
+            .expect("add A");
+        let snap_h1 = client.export_store().expect("export h1");
+        client
+            .add_item(login_input("B", &demo_value()))
+            .expect("add B");
+
+        client
+            .with_app(|app| {
+                // Prepared BEFORE the restore: the vault context holds the
+                // DAG of the current history H2 (items A + B).
+                let (session, mut ctx) = open_vault(app)?;
+                let vault_id = ctx.vault_id;
+                let stale_parents = ctx.dag.heads();
+                assert!(!stale_parents.is_empty(), "H2 has heads");
+
+                // The restore: the store content is replaced with the older
+                // snapshot H1 (item A only).
+                import_store_into(app, &snap_h1)?;
+                let before = app.store.count_ops(&vault_id).map_err(FfiError::from)?;
+                assert!(
+                    stale_parents.iter().any(|p| {
+                        app.store
+                            .get_op(&vault_id, p)
+                            .map(|o| o.is_none())
+                            .unwrap_or(false)
+                    }),
+                    "at least one prepared parent is gone from the replaced history"
+                );
+
+                // The write prepared before the restore, attempted after it.
+                let item_id = [0x77; 16];
+                let item = build_item(&login_input("C", &demo_value()), vault_id, item_id)?;
+                let payload = item.to_payload_bytes().map_err(FfiError::from)?;
+                let result = commit_op(app, &mut ctx, &session, OpKind::Create, item_id, &payload);
+
+                assert!(
+                    result.is_err(),
+                    "a write based on replaced history must be refused, got {result:?}"
+                );
+                assert_eq!(
+                    app.store.count_ops(&vault_id).map_err(FfiError::from)?,
+                    before,
+                    "the refused write must not leave an op behind"
+                );
+                Ok(())
+            })
+            .expect("with_app");
+    }
+
+    /// B1: a store snapshot that carries an op whose parents are missing
+    /// (an orphan) must be refused on import — the import is a writer too,
+    /// and it must not recreate the damaged state the guard exists to
+    /// prevent. The store is left unchanged.
+    #[test]
+    fn import_store_refuses_a_snapshot_with_an_orphan_op() {
+        let (client, _init) = unlocked_client();
+        client
+            .add_item(login_input("A", &demo_value()))
+            .expect("add A");
+        let snap = client.export_store().expect("export");
+
+        // Craft a snapshot that also carries an op whose parent is missing.
+        let mut value: serde_json::Value = serde_json::from_str(&snap).expect("parse snapshot");
+        let vid_hex = value["ops"][0][0].as_str().expect("vid hex").to_string();
+        let vault_id: [u8; 16] = hex_decode(&vid_hex)
+            .expect("vid")
+            .try_into()
+            .expect("16 bytes");
+        let orphan = {
+            use studge_core::crypto::keys::{vault_key_id, VaultKey};
+            use studge_core::crypto::signing::{SigningKeyPair, Timestamp};
+            let vk = VaultKey::from_bytes([0x51; 32]);
+            let stranger = SigningKeyPair::from_seed([0x52; 32]);
+            let item_id = [0x53; 16];
+            let envelope = Op::seal_payload(&vk, &vault_id, &item_id, OpKind::Create, b"orphan")
+                .expect("seal");
+            Op::new(
+                vault_id,
+                [0x54; 16],
+                vec![[0xEE; 32]], // a parent that exists nowhere
+                2,
+                [0x55; 16],
+                Timestamp::now().expect("now"),
+                OpKind::Create,
+                Some(item_id),
+                envelope,
+                vault_key_id(&vk, &vault_id),
+            )
+            .expect("op")
+            .sign(&stranger)
+            .expect("sign")
+        };
+        let orphan_hash = orphan.hash().expect("hash");
+        value["ops"]
+            .as_array_mut()
+            .expect("ops array")
+            .push(serde_json::json!([
+                vid_hex,
+                hex(&orphan.to_cbor().expect("cbor"))
+            ]));
+        let crafted = serde_json::to_string(&value).expect("serialize");
+
+        let count = |client: &VaultClient| -> usize {
+            client
+                .with_app(|app| app.store.count_ops(&vault_id).map_err(FfiError::from))
+                .expect("count")
+        };
+        let before = count(&client);
+        let result = client.import_store(crafted);
+        assert!(
+            result.is_err(),
+            "an orphan-op snapshot must be refused, got {result:?}"
+        );
+        assert_eq!(count(&client), before, "a refused import changes nothing");
+        client
+            .with_app(|app| {
+                assert!(
+                    app.store
+                        .get_op(&vault_id, &orphan_hash)
+                        .map_err(FfiError::from)?
+                        .is_none(),
+                    "the orphan op must not be in the store"
+                );
+                Ok(())
+            })
+            .expect("orphan absent");
     }
 }

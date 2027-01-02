@@ -2711,6 +2711,17 @@ sealed class FfiException: kotlin.Exception() {
             get() = ""
     }
     
+    /**
+     * S3 B1 (2026-12-30c): the write was prepared from history that has
+     * since been replaced (a restore) — the store guard refused it and
+     * wrote nothing.
+     */
+    class VaultChangedUnderneath(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+    
     class Internal(
         ) : FfiException() {
         override val message
@@ -2741,7 +2752,8 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             6 -> FfiException.NoField()
             7 -> FfiException.ItemConflicted()
             8 -> FfiException.OpRejected()
-            9 -> FfiException.Internal()
+            9 -> FfiException.VaultChangedUnderneath()
+            10 -> FfiException.Internal()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -2777,6 +2789,10 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 4UL
             )
             is FfiException.OpRejected -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.VaultChangedUnderneath -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -2821,8 +2837,12 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 buf.putInt(8)
                 Unit
             }
-            is FfiException.Internal -> {
+            is FfiException.VaultChangedUnderneath -> {
                 buf.putInt(9)
+                Unit
+            }
+            is FfiException.Internal -> {
+                buf.putInt(10)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

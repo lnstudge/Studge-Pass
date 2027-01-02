@@ -51,7 +51,20 @@ impl LocalStore for MemoryStore {
 
     fn put_op(&mut self, op: &StoredOp) -> CoreResult<()> {
         let hash = op.hash()?;
-        self.ops.insert((*op.op().vault_id(), hash), op.clone());
+        let key = (*op.op().vault_id(), hash);
+        // Re-storing the same op is a no-op (trait contract).
+        if self.ops.contains_key(&key) {
+            return Ok(());
+        }
+        // S3 B1 (2026-12-30c): the same in-store guard as the SQLite store —
+        // every parent must already exist in this vault, otherwise the write
+        // is based on replaced history: UnknownParent, nothing written.
+        for parent in op.op().parents() {
+            if !self.ops.contains_key(&(*op.op().vault_id(), *parent)) {
+                return Err(CoreError::UnknownParent);
+            }
+        }
+        self.ops.insert(key, op.clone());
         Ok(())
     }
 
@@ -75,6 +88,19 @@ impl LocalStore for MemoryStore {
     }
 
     fn put_head(&mut self, head: &VaultHead) -> CoreResult<()> {
+        // Re-storing the identical head is a no-op.
+        if let Some(existing) = self.heads.get(head.vault_id()) {
+            if existing.to_cbor()? == head.to_cbor()? {
+                return Ok(());
+            }
+        }
+        // S3 B1: same in-store guard as the SQLite store — a head may only
+        // name ops that exist in this vault.
+        for tip in head.heads() {
+            if !self.ops.contains_key(&(*head.vault_id(), *tip)) {
+                return Err(CoreError::UnknownParent);
+            }
+        }
         self.heads.insert(*head.vault_id(), head.clone());
         Ok(())
     }
@@ -200,8 +226,39 @@ impl LocalStore for MemoryStore {
     ) -> CoreResult<()> {
         // In memory there is no crash between writes; apply in the same
         // order the SQLite store uses inside its transaction.
+        // S3 (B1): the same compare-and-swap guard as the SQLite store —
+        // every parent must exist in the store or in this batch, otherwise
+        // the write attaches to replaced history (UnknownParent).
+        let batch: std::collections::BTreeSet<OpHash> =
+            ops.iter().map(|op| op.hash()).collect::<CoreResult<_>>()?;
         for op in ops {
-            self.put_op(op)?;
+            for parent in op.op().parents() {
+                if batch.contains(parent) {
+                    continue;
+                }
+                if self.get_op(vault_id, parent)?.is_none() {
+                    return Err(CoreError::UnknownParent);
+                }
+            }
+        }
+        // S3 B1 (2026-12-30c): the head may only name ops in the store or
+        // this batch — checked here, before any mutation, so a refusal
+        // leaves the store untouched.
+        if let Some(head) = head {
+            for tip in head.heads() {
+                if batch.contains(tip) {
+                    continue;
+                }
+                if self.get_op(vault_id, tip)?.is_none() {
+                    return Err(CoreError::UnknownParent);
+                }
+            }
+        }
+        for op in ops {
+            // Direct insert: the batch guard above is order-independent, so
+            // the per-op put_op guard (store-only) must not re-run here.
+            let hash = op.hash()?;
+            self.ops.insert((*op.op().vault_id(), hash), op.clone());
         }
         if let Some(head) = head {
             self.put_head(head)?;
@@ -385,5 +442,86 @@ mod tests {
             store.get_meta("ui.theme").expect("meta").expect("value"),
             b"dark"
         );
+    }
+
+    /// B1 (2026-12-30c): the same in-store guard as the SQLite store —
+    /// put_op refuses an op whose parents are missing, put_head refuses a
+    /// head naming missing ops, and both write nothing.
+    #[test]
+    fn put_op_and_put_head_refuse_replaced_history() {
+        let identity = SigningKeyPair::from_seed([1u8; 32]);
+        let device = SigningKeyPair::from_seed([2u8; 32]);
+        let vk = VaultKey::from_bytes([3u8; 32]);
+        let mut store = MemoryStore::new();
+
+        let stored = op(&device, &vk);
+        store.put_op(&stored).expect("put");
+        let stored_hash = stored.hash().expect("hash");
+
+        // An op whose parent exists nowhere: refused, nothing written.
+        let stale = {
+            let payload = Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, b"x").expect("seal");
+            Op::new(
+                VAULT,
+                [7u8; 16],
+                vec![[0xEE; 32]],
+                2,
+                DEVICE,
+                at("2026-11-05T10:06:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        let err = store.put_op(&stale).expect_err("stale op must be refused");
+        assert_eq!(err, CoreError::UnknownParent);
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 1);
+
+        // An op whose parent IS present: accepted; re-store is a no-op.
+        let child = {
+            let payload = Op::seal_payload(&vk, &VAULT, &ITEM, OpKind::Update, b"y").expect("seal");
+            Op::new(
+                VAULT,
+                [8u8; 16],
+                vec![stored_hash],
+                2,
+                DEVICE,
+                at("2026-11-05T10:06:00Z"),
+                OpKind::Update,
+                Some(ITEM),
+                payload,
+                crate::crypto::keys::vault_key_id(&vk, &VAULT),
+            )
+            .expect("op")
+            .sign(&device)
+            .expect("sign")
+        };
+        store.put_op(&child).expect("child with present parent");
+        store.put_op(&child).expect("idempotent re-store");
+        assert_eq!(store.count_ops(&VAULT).expect("count"), 2);
+
+        // A head naming a missing op: refused, nothing written.
+        let stale_head = VaultHead::create(
+            &device,
+            VAULT,
+            DEVICE,
+            vec![[0xEE; 32]],
+            2,
+            2,
+            at("2026-11-05T10:07:00Z"),
+        )
+        .expect("head");
+        let err = store.put_head(&stale_head).expect_err("stale head refused");
+        assert_eq!(err, CoreError::UnknownParent);
+        assert!(store.get_head(&VAULT).expect("head").is_none());
+
+        // A head naming present ops: accepted.
+        let good_head = head(&device, stored_hash);
+        store.put_head(&good_head).expect("good head");
+        let _ = identity;
     }
 }

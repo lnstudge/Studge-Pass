@@ -47,7 +47,41 @@ pub fn run(password_stdin: bool) -> Result<()> {
     };
     let secret_key = SecretKey::decode(&secret_key_str).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let store = app.open_store()?;
+    // S3 B4 (2026-12-30c): the config names an account, so a missing vault
+    // file is data loss — never silently create a new empty database here.
+    // The CLI has no restore command yet, so the message names no way out
+    // that does not exist; it states what happened and what was refused.
+    let db_path = &app.store_path;
+    if !db_path.is_file() {
+        return Err(anyhow::anyhow!(
+            "the vault file is missing although the config names an account; \
+             refusing to create a new empty vault"
+        ));
+    }
+    let store = match app.open_store() {
+        Ok(store) => store,
+        Err(e) => {
+            // A busy vault keeps its own transient message; a file that
+            // vanished between the guard above and the open (B3) keeps the
+            // missing message; anything else at open time means the file is
+            // damaged or from a newer version.
+            if let Some(core_err) = e.downcast_ref::<studge_core::CoreError>() {
+                match core_err {
+                    studge_core::CoreError::StorageBusy => return Err(e),
+                    studge_core::CoreError::VaultFileMissing => {
+                        return Err(anyhow::anyhow!(
+                            "the vault file is missing although the config names an account; \
+                             refusing to create a new empty vault"
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "the vault file is damaged or was written by a newer version of Studge Pass"
+            ));
+        }
+    };
     let aid_bytes = hex_decode(&account_id)?;
     let mut aid = [0u8; 16];
     aid.copy_from_slice(&aid_bytes);

@@ -135,11 +135,7 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
     // the store, and the caller gets a specific error.
     dag.add(stored.clone(), &devices)
         .map_err(|e| anyhow::anyhow!("op failed verification and was not stored: {e}"))?;
-    store.put_op(&stored).map_err(|e| anyhow::anyhow!("{e}"))?;
     let hash = stored.hash().map_err(|e| anyhow::anyhow!("{e}"))?;
-    store
-        .mark_op_accepted(&vault_id, &hash)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // update head (the verified dag already contains the new op)
     let head = VaultHead::create(
@@ -152,7 +148,13 @@ pub fn run_with(args: AddLoginArgs) -> Result<()> {
         now,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    store.put_head(&head).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // S3 B1 (2026-12-30c): op, acceptance mark and head in ONE guarded
+    // transaction — a write prepared from replaced history is refused with a
+    // clear error and writes nothing, never silently lost as an orphan op.
+    store
+        .commit_sync_point(&vault_id, &[stored], Some(&head), None, &[hash])
+        .map_err(vault_util::map_store_err)?;
 
     println!("Added login: {}", title);
     Ok(())

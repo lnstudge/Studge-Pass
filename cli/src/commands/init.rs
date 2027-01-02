@@ -9,6 +9,15 @@ use studge_core::storage::LocalStore;
 pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) -> Result<()> {
     let app = App::new()?;
     let mut cfg = Config::load(&app.config_path)?;
+    // S3 B4 (2026-12-30c): refuse when the config already names an account —
+    // creating a new one would orphan the existing vault. Names only a way
+    // out that really exists on the CLI (unlock; the CLI has no restore
+    // command yet).
+    if cfg.account_id.is_some() {
+        return Err(anyhow::anyhow!(
+            "an account already exists on this computer; unlock it first"
+        ));
+    }
 
     let password = if password_stdin {
         let mut line = String::new();
@@ -42,8 +51,8 @@ pub fn run(relay: Option<String>, folder: Option<String>, password_stdin: bool) 
     let (vault_id, vk, vk_env) = account.create_vault().map_err(|e| anyhow::anyhow!("{e}"))?;
     bundle = account.seal().map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // store
-    let mut store = app.open_store()?;
+    // store — B3: init is the ONE command that may create the vault file
+    let mut store = app.create_store()?;
     store
         .put_bundle(&bundle)
         .map_err(|e| anyhow::anyhow!("{e}"))?;

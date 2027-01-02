@@ -128,6 +128,19 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Maps a store error to a clear CLI message. `UnknownParent` means the
+/// write was prepared from history that has since been replaced (a restore,
+/// or another writer) — the store's compare-and-swap guard refused it and
+/// wrote nothing; say so plainly instead of showing the raw core error.
+pub fn map_store_err(e: studge_core::CoreError) -> anyhow::Error {
+    match e {
+        studge_core::CoreError::UnknownParent => anyhow::anyhow!(
+            "the vault changed while this write was being prepared; retry the action"
+        ),
+        other => anyhow::anyhow!("{other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

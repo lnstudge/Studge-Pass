@@ -1718,6 +1718,333 @@ with the approved SPEC; the founder approves them by merging PR #47.
   may map only when a side-by-side shows no visible difference and WCAG AA
   still passes.
 - **Status:** Proposed (shared components PR; founder reviews before merge).
+## D-0610 — S3 verified local backup uses SQLite's own online backup API
+
+- **Decision:** the desktop local backup (S3, work order 2026-12-30 part B) is
+  a consistent snapshot of `studge.db` taken with SQLite's online backup API
+  (rusqlite's `backup` feature on the already-pinned rusqlite 0.44 — a feature
+  flag, not a new crate), written to a temp file in the same folder, flushed
+  (`sync_all`), then renamed to a unique name. An older backup is never
+  overwritten (unique timestamp+random names, an exists-check before the
+  rename, and `snapshot_to` refuses any target that already holds data). The
+  temp file is pre-created with the vault file's own permissions so the
+  ciphertext is restricted from its first byte.
+- **Why:** copying an open SQLite file can produce a torn mix of pages;
+  `VACUUM INTO` needs an exclusive lock and cannot run alongside writers; the
+  online backup API is SQLite's own answer for a consistent copy of a live
+  database, and it re-copies a source that changes mid-backup (tested:
+  `snapshot_includes_a_write_made_between_steps`).
+- **Options considered:** file copy of the open DB (rejected: torn copies);
+  `VACUUM INTO` (rejected: exclusive lock, no concurrent writers); a new
+  backup crate (rejected: supply-chain surface for something SQLite already
+  does).
+- **Status:** Proposed (S3 draft PR).
+
+## D-0611 — A backup counts only after read-only re-verification against the live vault
+
+- **Decision:** after the snapshot is renamed, the finished file is reopened
+  READ-ONLY and must pass: SQLite `integrity_check`, the schema-version check,
+  opening with the unlocked session's keys (the account bundle must unwrap
+  with the session's account key; every vault id in the file must be the
+  session's vault), signed-history verification (every op into the DAG, every
+  vault key against its key id, every item decrypting, the signed local head
+  verifying and naming only ops in the DAG), and an exact comparison of item
+  count, op count, Lamport clock and DAG heads with the live vault. Any
+  failure removes the file and returns a clear error — never a reported
+  success. A verification record (file name, counts, heads, local head) is
+  written into the live store's meta table only after all checks pass.
+- **Why:** "the file exists" is not "the backup works"; the record lets the
+  later guard re-verify the file standalone (against the record, not the live
+  vault, which may have moved on) and so detect a cut-off or changed file.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0612 — Restore works on a copy, keeps the present vault, and rolls back on any failure
+
+- **Decision:** restore verifies the backup on a working COPY in the same
+  folder (the original backup file is never opened for writing and never
+  modified — it stays the user's untouched recovery evidence; an older schema
+  migrates on the copy, a newer one is refused). The present vault is copied
+  to `studge.db.pre-restore-<timestamp>-<random>` BEFORE the swap and is never
+  auto-deleted. The verified working copy then takes the vault's place by
+  rename (one step on platforms whose rename replaces an existing target —
+  pinned by the core test `rename_replaces_an_existing_file_on_this_platform`;
+  a rename-aside fallback with rollback exists for other platforms). The
+  restored vault must then open successfully through the normal unlock path
+  and match the pre-swap verification; any failure at any point rolls the
+  present vault back to its expected path and resyncs the session. A different
+  account or vault, and an unsupported schema, are refused.
+- **Why:** B3 requires a failure at ANY point to leave the present vault
+  usable; working on a copy plus a keep-copy plus rollback gives that without
+  ever deleting user data.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0613 — A restore keeps the newest known server head, separate from the local head
+
+- **Decision:** the sync-state `pinned_head` (S2-C.1) is the newest known
+  SERVER head and stays strictly separate from the local head (heads table).
+  On restore, the pinned heads of the present vault and of the backup are both
+  read (each verified against its own store's account bundle). The strictly
+  newer head (by op count and Lamport clock) is written into the restored
+  vault's sync state; heads that cannot be ordered (equal counters, different
+  hashes — a possible fork) REFUSE the restore before any file is touched.
+  Unsynced local ops (the pending queue) are NOT merged: they remain in the
+  kept pre-restore file. An unreadable pin is NEVER silently treated as
+  absent: `RestoreInfo.server_head` reports `LostUnreadable` (B6, D-0617),
+  while the restore itself stays possible.
+- **Why:** B4 — a restore must never make the client forget what it has seen
+  from the server, so a server showing an older history afterwards is still
+  detected as a rollback. After the B5 engine fix, a restored client (pin
+  kept, ops not) gets `RollbackDetected` — not `OpVerificationFailed` — when
+  the server withholds the pinned ops after a complete pull (core tests
+  `b5_restored_client_old_server_reports_rollback`,
+  `b5_restored_client_honest_server_fast_forwards`,
+  `b5_restored_client_server_with_no_head_reports_rollback`,
+  `b5_fork_detection_is_not_weakened`). Merging pending ops would need
+  re-verification against the restored history; deferring that is the safest
+  undoable choice and is listed for the founder.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0614 — One guard function for the later sync code, re-verifying against the record and covering every live op
+
+- **Decision:** `require_verified_backup(state)` is the one backend guard the
+  later sync code must call before the first sync and before any local-vault
+  replacement (the unused `operation` parameter was removed — both operations
+  have the same rule). It refuses unless a verification record for this vault
+  exists in the store's meta, the named file exists, the file re-verifies
+  standalone on a working copy (older schemas may migrate there) with counts
+  and heads matching the RECORD, AND the backup contains EVERY op now in the
+  live vault — otherwise `NewBackupNeeded` ("a new backup is needed"). A
+  restore writes a fresh record for the file it restored from, so the guard
+  passes after a restore.
+- **Why:** B5 + the founder's B4 correction — a backup from months ago must
+  not allow the first sync although newer items are in no backup. Checking
+  the file against its record (not the live vault) is what still detects a
+  cut-off or changed backup file; the every-op rule is what makes "the user
+  edited items after the backup" demand a fresh backup instead of silently
+  passing. Test `guard_refuses_without_a_backup_and_detects_a_changed_file`.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0615 — The backup requires the existing recovery-kit-confirmed flag; no screens, no command wiring yet
+
+- **Decision:** `create_verified_backup` refuses unless the existing
+  `recovery_kit_confirmed` config flag (set by `recovery_kit_confirm`) is true
+  — this is the required "recovery kit confirmed" input prepared for the later
+  screen, which needs no new mechanism. The S3 functions are backend-only: no
+  Tauri commands are registered and no screen exists yet; the later screen
+  wires them. Only the latest backup per vault is recorded (older backup files
+  are never deleted but are no longer "the" verified backup for the guard).
+- **Why:** reusing the existing flag avoids a second confirmation mechanism
+  that could drift; keeping the PR backend-only matches the work order ("no
+  new screens… prepare a required input, do not design a screen").
+- **Status:** Proposed (S3 draft PR).
+
+## D-0616 — The restore overwrites the live database's content under SQLite's own lock instead of renaming files
+
+- **Decision:** the restore no longer swaps files. It holds SQLite's own
+  EXCLUSIVE lock on the live database (`locking_mode=EXCLUSIVE` plus a
+  self-undoing probe write; released with `locking_mode=NORMAL` + a read) for
+  the whole critical window — kept-copy snapshot → pin merge → overwrite →
+  post-verification → record — and overwrites the live database's CONTENT
+  through SQLite's online backup API (working copy → live connection). Every
+  writer, in this process or another one such as the CLI, is kept out for that
+  window: a save is either refused with the clear error `VaultBusy`
+  (`CoreError::StorageBusy`, mapped from SQLITE_BUSY) or lands in the kept
+  copy or the active vault. A failed overwrite leaves the live database
+  unchanged (SQLite rolls the destination transaction back; proven by test),
+  and a failure after the overwrite rolls the live database back from the
+  kept copy — a failed rollback returns `RollbackFailed(kept file name)`,
+  never an ignored error. A full disk maps to `StorageFull`.
+- **Why:** the founder reproduced a lost item with the rename design (a save
+  between the keep-copy and the rename landed in neither file). A file lock
+  follows the inode, so a rename swap cannot hold a lock over the name
+  `studge.db`, and Windows refuses to rename an open file at all; writing the
+  verified content into the live database while SQLite's own lock is held is
+  the approach that can actually be proven (spiked and tested, including a
+  second process and a thread saving continuously). Read-only commands also
+  return `VaultBusy` during the short critical window — accepted and
+  documented.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0617 — The restore result states the pinned-head fate and the kept-copy method
+
+- **Decision:** `RestoreInfo.server_head` is `Kept` / `NoneExisted` /
+  `LostUnreadable` (B6): an unreadable pin in the PRESENT vault is reported as
+  lost (taking precedence over a kept backup pin) instead of being silently
+  treated as "none". `RestoreInfo.kept_copy_method` is `SnapshotVerified` /
+  `SnapshotUnverified` / `ByteCopy` (B2, amended by D-0620): when the present
+  vault is too damaged for a verified snapshot, the kept copy's content is
+  unverified and the result says so.
+- **Why:** the founder's B2/B6 corrections — the user must be told when the
+  rollback protection was lost and when the kept copy is unverified.
+- **Status:** Proposed (S3 draft PR).
+
+## D-0618 — A present vault that cannot be opened at all refuses the restore, keeping a byte copy
+
+- **Decision:** if the present `studge.db` cannot be opened by this build at
+  all (damaged beyond opening, or a newer schema), the restore is REFUSED
+  before touching it — but a byte-for-byte copy is made first (flushed and
+  compared) and named in the error `PresentVaultUnreadable`. Likewise,
+  `unlock`/`open_vault` never create a new empty database when the config
+  already names an account: they return `VaultFileMissing` (B3).
+- **Why:** the locked content-overwrite design needs a writable, lockable
+  connection to the live database; without one, atomicity against concurrent
+  savers cannot be proven, so refusing (with the bytes preserved) is the
+  safest undoable choice. Listed for the founder.
+- **Amended by D-0621 (B4, 2026-12-30c):** refusing is no longer the only
+  outcome for a missing or unopenable present vault — the new
+  `restore_backup_without_vault` path restores a fully verified backup with
+  only the backup file + master password + Secret Key. The normal (unlocked)
+  restore keeps this refusal (it needs the lock). The `VaultFileMissing`
+  text no longer names "create a new account": `init` refuses when the
+  config already names an account (`AccountExists`), so that way out does
+  not exist.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0619 — A vault with orphan ops still backs up: the orphans are reported by id, never dropped or deleted
+
+- **Decision:** an op whose parents are missing from the store (an orphan —
+  the shape pre-guard writers left after a restore, B1 of 2026-12-30c) no
+  longer fails backup verification. The backup COMPLETES; `BackupInfo`
+  (and `RestoreInfo`, and the verification record the B5 guard re-checks)
+  carry `orphan_ops`: the orphan op ids as hash hex only, never contents.
+  The orphan stays in the live vault and inside the backup file — it is
+  never dropped silently and never deleted. `op_count`/`item_count` count
+  only the verified history. Any OTHER rejection (bad signature, unknown
+  device, a parent that exists but was itself rejected) still fails the
+  verification with `BackupVerificationFailed`.
+- **Why:** with the B1 guard in the store, new orphans cannot be written;
+  but a vault damaged BEFORE the guard (or by file-level corruption) would
+  otherwise refuse every backup forever (`BackupVerificationFailed` on each
+  attempt, even after new items are added) — the founder reproduced exactly
+  that. Refusing forever blocks the user's only safety net; silently
+  dropping the op would hide damage. Completing the backup with the ids
+  listed is the safe, explicit result: the bytes are preserved for forensics
+  and later repair, and the user is told precisely which ops are not part of
+  the verified history. Test: `backup_reports_orphan_ops_and_still_completes`.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0620 — The locked restore window never opens the live file through a second handle
+
+- **Decision:** while the restore holds SQLite's exclusive lock on the live
+  `studge.db`, no code path opens that file (or its `-wal`/`-shm`) through a
+  second handle — not `std::fs`, not a second connection. The kept copy of a
+  damaged present vault is the snapshot made through the locked connection
+  itself, reported as `KeptCopyMethod::SnapshotUnverified` (content not
+  verified, said so in the result). If the snapshot itself cannot be made
+  through the locked connection, the restore is REFUSED before anything is
+  touched (`PresentVaultUncopyable`; a full disk or busy database keeps its
+  own error). The byte-for-byte `std::fs` copy remains only where no lock is
+  held: the phase-2 early path (the present file cannot be opened at all,
+  D-0618) and the B4 no-openable-vault restore path.
+- **Why:** on POSIX, closing ANY handle to a file drops all of the process's
+  fcntl locks on that file. The old fallback (`byte_copy_kept` via
+  `std::fs::copy`/`read` while the connection held the lock) therefore
+  silently released the restore's lock in exactly the damaged-vault case —
+  the founder reproduced a second process writing during the restore on
+  Linux, its write then lost. Windows locks are handle-based and unaffected,
+  which is why the bug only showed on POSIX. Test:
+  `a_second_process_cannot_write_during_the_restore_of_a_damaged_vault`
+  (real second process, damaged present vault; fails before the fix).
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0621 — A verified backup restores without any openable vault; newest-ness is unprovable and the result says so
+
+- **Decision:** a new backend restore path (`restore_backup_without_vault`,
+  desktop) needs NO openable vault: the backup file name + master password +
+  Secret Key are enough. It refuses when the config names no account
+  (`NoAccount`); when the present vault file can still be opened
+  (`PresentVaultOpenable` — unlock and use the normal restore, which keeps
+  stronger guarantees: verified kept copy, pin merge, writer lockout); and
+  when the present file was written by a newer schema
+  (`VaultFileNewerSchema`, no downgrade path). Otherwise it verifies the
+  WHOLE backup on a working copy BEFORE anything changes: integrity, schema,
+  account match (the backup's bundle must be stored under the config's
+  account id and unwrap with the given credentials — a wrong password or
+  Secret Key is `WrongCredentials`, another account's backup is
+  `BackupAccountMismatch`), then full history verification with the derived
+  account key (the same checks as the normal restore, orphans reported per
+  D-0619). Only then does it install: any session is dropped (secrets
+  zeroized on drop), a byte-for-byte copy of any existing file is kept FIRST
+  and named in the result, stale `-wal`/`-shm`/`-journal` files are removed,
+  and the verified working copy is atomically renamed over `studge.db`. No
+  lock is held on this path (the present vault is missing or unopenable), so
+  the `std::fs` copy is safe here — D-0620's second-handle rule applies only
+  while a lock is held. Because the present vault could not be read,
+  newest-ness is UNPROVABLE: `RestoreWithoutVaultInfo.newest_proven` is
+  false and the server-head status follows the known rules (a present pin is
+  `Unreadable` when a damaged file existed; a kept pin comes from the backup
+  only). `unlock` never creates an empty vault (`VaultFileMissing`) and maps
+  open failures to clear errors (`VaultFileNewerSchema` / `VaultBusy` /
+  `VaultFileUnreadable`, never a bare `Internal`); `init` refuses when the
+  config already names an account (`AccountExists`), on desktop and CLI.
+  Error texts name only ways out that really exist.
+- **Why:** the founder reproduced being locked out of a damaged vault with no
+  way to restore — D-0618's refusal left no path at all once `unlock` itself
+  fails on the damaged file. Failing closed on an openable present vault
+  keeps the stronger normal-restore guarantees the default; the byte copy
+  preserves the damaged file as forensic evidence; stating newest-ness as
+  unprovable avoids claiming a guarantee this path cannot keep. Tests:
+  `restore_without_vault_*` (missing file, garbage file, truncated file,
+  wrong password, wrong Secret Key, another account's backup, changed backup
+  file, openable present vault, power loss at each of 9 steps),
+  `unlock_gives_a_clear_error_for_a_newer_schema_vault_file`,
+  `init_refuses_when_the_config_already_names_an_account` (desktop + CLI).
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0622 — A session-refresh failure after a finished restore reports "restored, please unlock again" and locks the session
+
+- **Decision:** in the normal restore, once the overwrite and the
+  post-verify have succeeded, the live vault IS the restored backup. If
+  refreshing the in-memory session from the locked connection then fails,
+  the restore does NOT return the generic refresh error (which reads as
+  "the restore failed" and would invite a retry into a worse state). It
+  returns `RestoredUnlockAgain` ("the vault was restored from the backup,
+  but the session could not be refreshed; please unlock again") and LOCKS
+  the session (`state.session = None`; secrets are zeroized on drop) so no
+  stale in-memory state survives against the replaced file. The kept copy
+  of the pre-restore vault remains on disk as always.
+- **Why:** a refresh failure after a finished restore was previously
+  reported as a generic error while the vault content had in fact been
+  replaced, and the stale session stayed in memory — the user was told the
+  restore failed when it had succeeded. Test:
+  `restore_reports_restored_unlock_again_when_the_session_refresh_fails`
+  (fail-point step 13; seen failing pre-fix with the generic `Internal`
+  error, passing post-fix; asserts the new error, the locked session, and
+  that the live vault is the restored backup).
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
+
+## D-0623 — The stale-history write guard lives inside the store, not in its callers
+
+- **Decision:** (B1 of 2026-12-30c; recorded here in the B6 docs pass — the
+  code landed in 047126d before this entry existed.) The check that refuses
+  an op or head write based on REPLACED history is enforced inside the store
+  itself, not only in `commit_sync_point`'s callers: `put_op` verifies every
+  parent exists in the SAME transaction as the insert (an idempotent
+  re-store of an identical op is a no-op checked first), `put_head` verifies
+  every op the head names, and `commit_sync_point` checks both the batched
+  ops' parents and the head tips in its guard phase — in the SQLite store
+  AND the memory store. A violating write fails with `CoreError::UnknownParent`
+  and writes nothing. All seven production writers (CLI add_login, CLI share
+  add, desktop share_add_member, core-ffi commit_op and import_store_into,
+  core-wasm commit_op and import_store_inner) additionally write op + head
+  through `commit_sync_point` in ONE transaction, so the op and the head that
+  names it can never land in different transactions. Because the guard is in
+  the store, no present or future caller can forget it — visibility/type
+  level enforcement, not a comment. By design NOT guarded: the core-internal
+  single-transaction replace primitives `replace_rebuilt_ops` (sync-engine
+  clock-held rebuild, replaces a known op set) and `commit_removal` (K3
+  member removal, currently OFF, no production caller) — they are atomic
+  replace primitives with their own invariants, not append paths.
+- **Why:** the founder reproduced a save lost when a restore replaced the
+  history between a writer's read and write phases (the writer's new op
+  named parents that no longer existed). Guarding only `commit_sync_point`
+  left every direct `put_op`/`put_head` caller unprotected; guarding only
+  the callers left the next caller one forgot away from the same bug.
+  Race tests with a real second writer seen failing pre-fix: the real CLI
+  binary (`add_login_refuses_a_write_based_on_replaced_history`), desktop
+  share add, core-ffi commit_op + import_store, core-wasm commit_op, and
+  store-level guard tests for both stores.
+- **Status:** Proposed (S3 draft PR) — listed for the founder.
 ## D-0627 — Autofill caller verification checks the CURRENT signing certificate only (A2 fix)
 
 - **Decision:** the verified-browser gate (`BrowserVerifier`) verifies the
@@ -1757,3 +2084,77 @@ with the approved SPEC; the founder approves them by merging PR #47.
   fingerprint — log D:/dev/tmp/a2-red.log), `noRotationSingleEntryHistoryIsTheCurrentSigner`,
   `multipleSignersReturnsAllCurrentSignersAndAllMustBeListed`,
   `wrongCertificateIsNotVerified`, `emptyOrNullSigningInfoFailsClosed`.
+
+## D-0631 — The no-openable-vault restore judges the present vault with unlock's rules; environmental errors refuse (work order 2027-01-02, B1)
+
+- **Decision:** `classify_present_vault` no longer runs the strict backup
+  check (`verify_store_with_keys`). It runs the same load sequence
+  `api::unlock` runs — device registry, `load_dag` (which TOLERATES
+  rejected ops and reports them), vault keyring, materialise, write key —
+  on the probe copy. If that load succeeds, unlock would work and the
+  restore refuses with `PresentVaultOpenable` (the normal restore is the
+  way for such a vault). Only content damage proceeds. Errors that say
+  nothing about damage — busy, disk full, a missing or unopenable probe
+  file, a newer schema — refuse with their own error, never proceed.
+- **Why:** the strict check fails on any rejected op, and every error of
+  it was treated as "damaged", so a vault unlock can still open (the
+  founder's reproduction: one rejected op beside healthy ones, unlock
+  shows the remaining items and reports rejected_ops 1) was replaced by
+  the restore — the newer item survived only in the kept copy. The install
+  phase also held no lock, so a vault another process was using could be
+  renamed over (on POSIX the rename succeeds over another process's
+  locks). Both are data loss.
+- **Install-phase guard:** before anything touches the live file,
+  `SqliteStore::probe_write_lock` checks for another process's WRITE lock
+  (raw open, no initialise — no schema creation, no migration, no journal
+  recovery; BEGIN IMMEDIATE + ROLLBACK writes nothing and leaves the file
+  byte-identical, proven by test). Only SQLITE_BUSY refuses; any other
+  probe error (a corrupt file — this path exists to replace those) is not
+  evidence of another writer.
+- **Options considered:** run the strict check but special-case rejected
+  ops (rejected: it duplicates unlock's tolerant load and drifts from it);
+  block the main thread in onCreate to pre-compute the judgment
+  (rejected: main-thread I/O); relax the strict backup check itself
+  (rejected here — that is B3, a separate proposal for the founder).
+- **Status:** Proposed (work-order Part B step B1, 2027-01-02); founder
+  review via draft PR #145.
+- **Tests:** `restore_without_vault_refuses_a_vault_unlock_can_still_open`
+  (red pre-fix: the restore went through, `Ok(RestoreWithoutVaultInfo{
+  item_count: 3, kept_present_vault_as: Some(..) })` — log
+  D:/dev/tmp/b1-red-desktop.log; green after, including the normal
+  restore working on the same vault), `restore_without_vault_refuses_a_busy_present_vault`
+  (red pre-fix: Err(Internal) on Windows, rename-over-lock on POSIX),
+  `classify_present_vault_refuses_a_busy_probe`,
+  `classify_present_vault_refuses_environmental_probe_errors`,
+  `classify_open_error_refuses_everything_that_is_not_damage`,
+  `judgment_env_refuses_environmental_errors_only`, core
+  `probe_write_lock_detects_a_held_lock_and_leaves_the_file_byte_identical`,
+  `probe_write_lock_on_a_corrupt_file_is_not_a_busy_error`,
+  `probe_write_lock_reports_a_missing_file`; the six open-but-useless
+  cases and the full core (455) + desktop suites re-run green.
+
+## D-0632 — A vault file that exists but cannot be opened is never reported as missing (work order 2027-01-02, B2)
+
+- **Decision:** `SqliteStore::open_existing` maps SQLITE_CANTOPEN to
+  `VaultFileMissing` only when the file is really not there
+  (`!path.exists()`); a present-but-unopenable file (permissions, a
+  read-only file opened read-write, a directory in its place) gives the
+  new `CoreError::VaultFileUnreadable`, which the desktop maps to
+  `ApiError::VaultFileNotOpenable` ("exists but cannot be opened; check
+  its permissions; nothing was changed").
+- **Why:** every "cannot open" error was called missing, so a vault file
+  without read permission was reported as missing — and in the
+  no-openable-vault restore the generic error arm treated it as damage
+  and proceeded to replace it. Wrong guidance plus data loss.
+- **Platform note:** on Windows the read-only ATTRIBUTE does not block
+  the read-write open in practice (verified empirically on the dev
+  machine), so the read-only-file tests are `cfg(unix)`; the directory
+  case is the platform-independent present-but-unopenable trigger and
+  real ACL denials still surface as CANTOPEN everywhere.
+- **Status:** Proposed (work-order Part B step B2, 2027-01-02); founder
+  review via draft PR #145.
+- **Tests:** core `open_existing_reports_unreadable_for_a_directory`
+  (red pre-fix: got VaultFileMissing — log D:/dev/tmp/b2-red-core.log),
+  `open_existing_reports_unreadable_not_missing_for_a_read_only_file`
+  (cfg(unix)), desktop `unlock_gives_a_clear_error_for_an_unopenable_vault_file`
+  (cfg(unix)) and `classify_present_vault_refuses_environmental_probe_errors`.

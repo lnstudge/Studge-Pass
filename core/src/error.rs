@@ -133,6 +133,30 @@ pub enum CoreError {
     #[error("local storage failed")]
     StorageFailure,
 
+    /// S3 (B1): the database is busy — another connection or process holds
+    /// the vault lock (for example a restore is running). Transient and
+    /// distinct from damage: the caller can ask the user to retry.
+    #[error("local storage is busy; another operation holds the vault lock")]
+    StorageBusy,
+
+    /// S3 (B9): the disk is full — a write could not grow the database.
+    /// Distinct from damage: freeing space and retrying can succeed.
+    #[error("local storage is full; free disk space and retry")]
+    StorageFull,
+
+    /// B3 (2027-01-01b): an open that never creates found no vault file.
+    /// Only init may create the file; every other open must fail here
+    /// instead of silently creating a new empty database.
+    #[error("the vault file is missing")]
+    VaultFileMissing,
+
+    /// B2 (2027-01-02): the file is there but cannot be opened — permissions,
+    /// a read-only file opened read-write, a directory in its place. Distinct
+    /// from missing (VaultFileMissing) and from content damage: it says
+    /// nothing about the data inside.
+    #[error("the vault file exists but cannot be opened")]
+    VaultFileUnreadable,
+
     /// A store was opened with a schema version this build does not know.
     #[error("unsupported storage schema version")]
     UnsupportedSchemaVersion,

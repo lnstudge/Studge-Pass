@@ -23,6 +23,6 @@ pub mod op;
 pub use dag::Dag;
 pub use devices::DeviceRegistry;
 pub use head::{check_head_update, verify_descends, HeadUpdate, VaultHead};
-pub use keyring::{load_vault_keyring, KeySource, VaultKeyRing};
+pub use keyring::{load_vault_keyring, load_vault_keyring_readonly, KeySource, VaultKeyRing};
 pub use materialise::{materialise, materialise_at, VaultState};
 pub use op::{hash_eq, Op, OpHash, OpId, OpKind, StoredOp};

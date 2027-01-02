@@ -63,7 +63,9 @@ js-sys = "0.3.106"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # bundled SQLite, same version as the relay so one copy of libsqlite3-sys
 # compiles into the workspace. sqlx has been removed from the relay (D-0401).
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+# "backup" (S3, D-0610): SQLite's own online backup API for the verified
+# local backup — a feature of the pinned rusqlite, not a new crate.
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 # reqwest removed: moved to studge-sync-transports (D-0501).
 
 [dev-dependencies]
