@@ -87,6 +87,26 @@ def os_clipboard_write(text: str) -> None:
         raise RuntimeError(f"Set-Clipboard failed: {r.stderr.strip()}")
 
 
+def find_firefox(explicit: str | None) -> str | None:
+    """Locate the Firefox binary: explicit arg, then common install paths."""
+    if explicit:
+        return explicit
+    import shutil
+
+    on_path = shutil.which("firefox")
+    if on_path:
+        return on_path
+    for candidate in (
+        r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+        "/usr/bin/firefox",
+        "/usr/lib/firefox/firefox",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 class FirefoxExt:
     def __init__(self, args):
         self.fixtures = args.fixtures.rstrip("/")
@@ -110,8 +130,9 @@ class FirefoxExt:
             profile.set_preference(k, v)
         options = Options()
         options.profile = profile
-        if args.firefox:
-            options.binary_location = args.firefox
+        binary = find_firefox(args.firefox)
+        if binary:
+            options.binary_location = binary
         if not args.headed:
             options.add_argument("-headless")
         self.service = Service(
@@ -120,7 +141,9 @@ class FirefoxExt:
             log_output=args.geckolog,
         )
         self.driver = webdriver.Firefox(options=options, service=self.service)
-        self.driver.install_web_extension(str(args.xpi), temporary=True)
+        # Session-lifetime (temporary) install is the default; `permanent`
+        # must NOT be passed.
+        self.driver.install_web_extension(str(args.xpi))
         log("temporary add-on installed")
         self.popup_handle = None
         self.fixture_handle = None

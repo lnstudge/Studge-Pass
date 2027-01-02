@@ -165,7 +165,7 @@ jobs:
         run: |
           curl -sSL -o geckodriver.zip https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip
           echo "4c23d54681d431b42575a66c3c89202a40add3ef45e64b94acac620a89774ad2  geckodriver.zip" | sha256sum -c -
-          tar -xf geckodriver.zip
+          python -c "import zipfile; zipfile.ZipFile('geckodriver.zip').extractall('.')"
       - name: Fixture site
         shell: bash
         run: |
@@ -180,7 +180,6 @@ jobs:
           python extension/tests/firefox/clipboard_firefox.py \
             --dist extension/dist/firefox \
             --geckodriver ./geckodriver.exe \
-            --firefox "C:/Program Files/Mozilla Firefox/firefox.exe" \
             --headed \
             --work ./ff-e2e \
             --geckolog ./ff-e2e/geckodriver.log
