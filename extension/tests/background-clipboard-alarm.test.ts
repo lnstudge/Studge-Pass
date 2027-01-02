@@ -239,4 +239,27 @@ describe("C2 wiring: Firefox durable countdown", () => {
     // The clear still happens, after the lock.
     expect(clip.text).toBe("");
   });
+
+  it("C6: clipboard-clear and offscreen-idle are not user activity for the auto-lock", async () => {
+    const bg = (await import("../src/background")) as unknown as {
+      lastActivityForTests: () => number;
+    };
+    const offscreenSender = { id: RUNTIME_ID, url: `${BASE}offscreen.html` };
+    const spy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      await send({ type: "popup-ready" }, popupSender);
+      expect(bg.lastActivityForTests()).toBe(1_000_000);
+      spy.mockReturnValue(2_000_000);
+      // Automatic offscreen messages must NOT touch the activity timer.
+      await send({ type: "clipboard-clear" }, offscreenSender);
+      await send({ type: "offscreen-idle", epoch: 1 }, offscreenSender);
+      expect(bg.lastActivityForTests()).toBe(1_000_000);
+      // A real user message still does.
+      spy.mockReturnValue(3_000_000);
+      await send({ type: "popup-ready" }, popupSender);
+      expect(bg.lastActivityForTests()).toBe(3_000_000);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

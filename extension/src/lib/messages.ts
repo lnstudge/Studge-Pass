@@ -39,6 +39,7 @@ export type Msg =
   // The value travels over in-memory messaging only, never to storage.
   | { type: "copy-secret"; value: string; seconds?: number }
   | { type: "clipboard-clear" }
+  | { type: "offscreen-idle"; epoch?: number }
   // Phase 10 health dashboard: the background worker runs the report and,
   // only when the opt-in HIBP setting is on AND the optional host permission
   // for api.pwnedpasswords.com is granted, the k-anonymity breach check.

@@ -264,6 +264,7 @@ async function doLock(): Promise<void> {
 interface OffscreenCapable {
   offscreen?: {
     createDocument(o: { url: string; reasons: string[]; justification: string }): Promise<void>;
+    closeDocument?(): Promise<void>;
   };
   runtime: {
     getURL(path: string): string;
@@ -275,6 +276,13 @@ const chromeApi = (globalThis as { chrome?: OffscreenCapable }).chrome;
 const hasOffscreen = typeof chromeApi?.offscreen?.createDocument === "function";
 
 let offscreenReady: Promise<void> | null = null;
+// C6: the epoch of the last arm sent to the offscreen document and
+// whether an arm is in flight — the worker closes the document on an
+// offscreen-idle message only when the settled epoch matches the last
+// arm and no arm is in flight, so a close can never kill a newer copy's
+// countdown.
+let lastOffscreenArmEpoch: number | null = null;
+let offscreenArmInFlight = false;
 
 async function ensureOffscreen(): Promise<void> {
   if (!hasOffscreen || !chromeApi?.offscreen) return;
@@ -417,6 +425,11 @@ void clearArmedClipboardIfDue();
 // Any validated message counts as user activity.
 function touch(): void {
   lastActivity = Date.now();
+}
+
+/** Test hook: the last user-activity timestamp (C6 auto-lock tests). */
+export function lastActivityForTests(): number {
+  return lastActivity;
 }
 
 // ----- Phase 9 passkeys (WebAuthn interception) -----
@@ -685,7 +698,10 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
   const msg = raw as Msg & { tabId?: number; frameId?: number };
   if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return { type: "error", error: "bad message" };
   if (sender.id !== browser.runtime.id) return undefined; // foreign extension/page: ignore
-  touch();
+  // C6: "clipboard-clear" and "offscreen-idle" come from the offscreen
+  // document at countdown end / settle — automatic clears, not user
+  // activity. They must not reset the auto-lock timer.
+  if (msg.type !== "clipboard-clear" && msg.type !== "offscreen-idle") touch();
 
   const isContent = CONTENT_TYPES.has(msg.type);
   if (isContent) {
@@ -833,6 +849,29 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
         await doLock();
         return { type: "status", status: c.status() };
       }
+      case "offscreen-idle": {
+        // C6: the offscreen document settled (cleared or no longer ours)
+        // and nothing is waiting to be cleared there — close it. Only
+        // when the settled epoch matches the last arm we sent and no arm
+        // is in flight, so the close can never kill a newer copy's
+        // countdown. Resetting offscreenReady lets the next copy recreate
+        // the document.
+        const epoch = (msg as unknown as { epoch?: number }).epoch;
+        if (
+          typeof epoch === "number" &&
+          epoch === lastOffscreenArmEpoch &&
+          !offscreenArmInFlight
+        ) {
+          try {
+            await chromeApi?.offscreen?.closeDocument?.();
+          } catch {
+            /* already closed */
+          }
+          offscreenReady = null;
+          lastOffscreenArmEpoch = null;
+        }
+        return { type: "ok" };
+      }
       case "clipboard-clear": {
         // S3 C5: only the offscreen document may ask for this — it has just
         // compared the clip against its keyed hash and found our own copy.
@@ -881,7 +920,13 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
             if (!c.status().unlocked) {
               return { type: "error", error: "locked" };
             }
-            await offscreenSend({ op: "arm", text: value, seconds: secs });
+            offscreenArmInFlight = true;
+            try {
+              const res = await offscreenSend<{ epoch?: number }>({ op: "arm", text: value, seconds: secs });
+              if (typeof res.epoch === "number") lastOffscreenArmEpoch = res.epoch;
+            } finally {
+              offscreenArmInFlight = false;
+            }
           } else {
             // Firefox (C2): arm with a serializable snapshot, keep key+hash+
             // end time in storage.session and end the countdown with a

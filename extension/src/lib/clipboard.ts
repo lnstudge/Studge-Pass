@@ -54,6 +54,41 @@ let epoch = 0;
 let armed: ArmedCopy | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 
+/** C6 (2027-01-02): how often a clear retries a failed read/write and the
+ *  pause between attempts — a few tries over a short period (~1.2 s),
+ *  the same shape as the desktop Rust side. Product behaviour, not a
+ *  test retry: another program can hold the clipboard open briefly, and
+ *  giving up would leave the secret in place. A different text (a later
+ *  user copy) or a stale epoch is NEVER retried. */
+const CLEAR_RETRY_ATTEMPTS = 5;
+const CLEAR_RETRY_DELAY_MS = 300;
+
+/** C6: hook called when an armed copy settles (cleared or no longer
+ *  ours) and nothing is armed any more, with the epoch that settled.
+ *  The Chrome offscreen document uses it to ask the worker to close the
+ *  document (only the worker can call chrome.offscreen.closeDocument). */
+let onSettled: ((epoch: number) => void) | null = null;
+
+export function setOnSettled(cb: ((epoch: number) => void) | null): void {
+  onSettled = cb;
+}
+
+function notifySettled(settledEpoch: number): void {
+  if (armed === null && onSettled) onSettled(settledEpoch);
+}
+
+/** The epoch of the currently armed copy, or null when nothing is armed. */
+export function armedEpoch(): number | null {
+  return armed === null ? null : armed.epoch;
+}
+
+function stopTimer(): void {
+  if (timer !== null) {
+    clearTimeout(timer);
+    timer = null;
+  }
+}
+
 async function hmac(key: CryptoKey, text: string): Promise<ArrayBuffer> {
   return crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text));
 }
@@ -126,41 +161,63 @@ export async function restoreArmed(s: ArmedSnapshot): Promise<void> {
 }
 
 /** Clear the clipboard only while it still holds exactly what we copied.
- *  Returns true when this call cleared it. A refused read, a different
- *  text (a later user copy) or a stale epoch all mean: leave it alone. */
+ *  Returns true when this call cleared it. C6: a failed read or write is
+ *  retried a few times over a short window (another program can hold the
+ *  clipboard open briefly); a different text (a later user copy), a stale
+ *  epoch or a superseded arm is never retried and never wiped. When the
+ *  clear worked or the clip is no longer ours the guard is dropped and
+ *  the settle hook fires; when the whole window was busy the guard is
+ *  KEPT so a later lock or countdown can still clear (honest limit,
+ *  same rule as the desktop Rust side). */
 export async function clearArmed(io: ClipboardIo, expectEpoch?: number): Promise<boolean> {
   const current = armed;
   if (current === null) return false;
   if (expectEpoch !== undefined && expectEpoch !== current.epoch) return false;
-  armed = null;
-  if (timer !== null) {
-    clearTimeout(timer);
-    timer = null;
+  for (let attempt = 0; attempt < CLEAR_RETRY_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, CLEAR_RETRY_DELAY_MS));
+    }
+    // Superseded while retrying (a newer copy armed): stop — never touch
+    // the newer copy's text.
+    if (armed !== current) return false;
+    let text: string;
+    try {
+      text = await io.read();
+    } catch {
+      continue; // busy clipboard: retry within the window
+    }
+    let actual: ArrayBuffer;
+    try {
+      actual = await hmac(current.key, text);
+    } catch {
+      continue;
+    }
+    const a = new Uint8Array(current.hash);
+    const b = new Uint8Array(actual);
+    let diff = a.length === b.length ? 0 : 1;
+    for (let i = 0; i < a.length && i < b.length; i++) diff |= a[i] ^ b[i];
+    if (diff !== 0) {
+      // Not ours — a later user copy. The armed copy is over: drop the
+      // guard, stop the timer, notify. Never retried, never wiped.
+      if (armed === current) armed = null;
+      stopTimer();
+      notifySettled(current.epoch);
+      return false;
+    }
+    try {
+      await io.write("");
+      if (armed === current) armed = null;
+      stopTimer();
+      notifySettled(current.epoch);
+      return true;
+    } catch {
+      continue; // busy clipboard: retry within the window
+    }
   }
-  let text: string;
-  try {
-    text = await io.read();
-  } catch {
-    return false;
-  }
-  let actual: ArrayBuffer;
-  try {
-    actual = await hmac(current.key, text);
-  } catch {
-    return false;
-  }
-  const a = new Uint8Array(current.hash);
-  const b = new Uint8Array(actual);
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  if (diff !== 0) return false;
-  try {
-    await io.write("");
-    return true;
-  } catch {
-    return false;
-  }
+  // Gave up after the retry window: keep the guard (a later lock or the
+  // still-pending countdown can retry) — but this timer already fired.
+  stopTimer();
+  return false;
 }
 
 /** Lock: invalidate any pending countdown and clear if the clip still

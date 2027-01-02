@@ -17,6 +17,7 @@ let messageListener: Listener | null = null;
  *  a lock landing while the document is being created. */
 let vaultUnlocked = true;
 const armMessages: unknown[] = [];
+let closeCalls = 0;
 
 const fakeBrowser = {
   runtime: {
@@ -32,7 +33,8 @@ const fakeBrowser = {
       const m = msg as { target?: string; op?: string };
       if (m?.target === "offscreen-clipboard") {
         armMessages.push(m);
-        return { ok: true };
+        // C6: the offscreen document answers an arm with its epoch.
+        return m?.op === "arm" ? { ok: true, epoch: 7 } : { ok: true };
       }
       return undefined;
     }),
@@ -108,6 +110,9 @@ const clip = { text: "" };
       // being created — the worst moment for a copy in flight.
       vaultUnlocked = false;
     },
+    closeDocument: async () => {
+      closeCalls += 1;
+    },
   },
   runtime: {
     getURL: (p: string) => `${BASE}${p}`,
@@ -138,6 +143,7 @@ beforeEach(() => {
   vaultUnlocked = true;
   armMessages.length = 0;
   clip.text = "";
+  closeCalls = 0;
 });
 
 describe("C5: no copy slips in after a lock (Chrome offscreen path)", () => {
@@ -158,5 +164,31 @@ describe("C5: no copy slips in after a lock (Chrome offscreen path)", () => {
     expect(res).toEqual({ type: "ok" });
     expect(armMessages).toHaveLength(1);
     expect((armMessages[0] as { op?: string }).op).toBe("arm");
+  });
+
+  it("C6: closes the offscreen document on offscreen-idle when the epoch matches the last arm", async () => {
+    const chromeObj = (globalThis as Record<string, unknown>).chrome as {
+      offscreen: { createDocument: () => Promise<void> };
+    };
+    chromeObj.offscreen.createDocument = async () => {};
+    await send({ type: "copy-secret", value: SECRET, seconds: 30 }, popupSender);
+    expect(armMessages).toHaveLength(1);
+    const offscreenSender = { id: RUNTIME_ID, url: `${BASE}offscreen.html` };
+    // The settled epoch matches the last arm (the mock answers epoch 7).
+    await send({ type: "offscreen-idle", epoch: 7 }, offscreenSender);
+    expect(closeCalls).toBe(1);
+  });
+
+  it("C6: refuses the close when the settled epoch is stale (a newer copy armed)", async () => {
+    const chromeObj = (globalThis as Record<string, unknown>).chrome as {
+      offscreen: { createDocument: () => Promise<void> };
+    };
+    chromeObj.offscreen.createDocument = async () => {};
+    await send({ type: "copy-secret", value: SECRET, seconds: 30 }, popupSender);
+    const offscreenSender = { id: RUNTIME_ID, url: `${BASE}offscreen.html` };
+    // A stale epoch (an older copy settled) must not close the document:
+    // a newer copy's countdown lives in it.
+    await send({ type: "offscreen-idle", epoch: 6 }, offscreenSender);
+    expect(closeCalls).toBe(0);
   });
 });

@@ -30,7 +30,7 @@
 // The plaintext exists only inside these calls — it is never stored. Only
 // the HMAC key and hash stay in memory (lib/clipboard.ts).
 
-import { armCopy, clearArmed, type ClipboardIo } from "./lib/clipboard";
+import { armCopy, armedEpoch, clearArmed, setOnSettled, type ClipboardIo } from "./lib/clipboard";
 
 interface ClipboardMsg {
   target?: string;
@@ -128,6 +128,19 @@ const io: ClipboardIo = {
   },
 };
 
+// C6 (2027-01-02): when the armed copy settles (cleared or no longer
+// ours) and nothing is waiting to be cleared, ask the worker to close
+// this document — an offscreen document cannot call
+// chrome.offscreen.closeDocument() itself, only the worker can. The
+// epoch lets the worker refuse the close if a newer copy armed in the
+// meantime. On a give-up (busy clipboard) the guard is kept, so no
+// settle fires and the document stays open — something is still waiting.
+setOnSettled((settledEpoch) => {
+  void chrome.runtime
+    .sendMessage({ type: "offscreen-idle", epoch: settledEpoch })
+    .catch(() => {});
+});
+
 chrome.runtime.onMessage.addListener((msg: ClipboardMsg, _sender, sendResponse) => {
   if (msg?.target !== "offscreen-clipboard") return undefined;
   void (async () => {
@@ -135,7 +148,9 @@ chrome.runtime.onMessage.addListener((msg: ClipboardMsg, _sender, sendResponse) 
       if (msg.op === "arm") {
         const seconds = typeof msg.seconds === "number" && msg.seconds > 0 ? msg.seconds : 30;
         await armCopy(io, typeof msg.text === "string" ? msg.text : "", seconds);
-        sendResponse({ ok: true });
+        // C6: the epoch lets the worker match a later offscreen-idle
+        // against the last arm it sent.
+        sendResponse({ ok: true, epoch: armedEpoch() });
       } else if (msg.op === "clearNow") {
         const cleared = await clearArmed(io);
         sendResponse({ ok: true, cleared });
