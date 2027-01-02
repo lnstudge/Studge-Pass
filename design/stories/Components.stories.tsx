@@ -63,7 +63,40 @@ export const Inputs: StoryObj = {
       <Field label="Vault name" error="Name is already used.">
         <Input defaultValue="Personal" invalid />
       </Field>
-      <PasswordField aria-label="Master password" placeholder="Master password" showStrength value="Tr0ub4dor&3-long!" onChange={() => {}} />
+      <Field label="Master password">
+        <PasswordField showStrength value="Tr0ub4dor&3-long!" onChange={() => {}} />
+      </Field>
+    </div>
+  ),
+};
+
+/** E4+C3 (2026-12-30): every ring configuration in use — vault row
+ *  (32/2.5/11), hero card (62/4/17), health dashboard (112, defaults) —
+ *  x scores 0/34/98/100. visual/score-ring-fit.spec.ts measures that the
+ *  number stays fully inside the ring's inner edge for every combination,
+ *  in both themes, and that a score of 98 still leaves a visible gap. */
+export const ScoreRingFit: StoryObj = {
+  render: () => (
+    <div className="sd-stack" style={{ maxWidth: 480 }}>
+      {[
+        { size: 32, strokeWidth: 2.5, valueSize: 11 },
+        { size: 62, strokeWidth: 4, valueSize: 17 },
+        { size: 112 },
+      ].map((cfg) => (
+        <div className="sd-row" key={cfg.size} data-ring-size={cfg.size}>
+          {[0, 34, 98, 100].map((score) => (
+            <ScoreRing
+              key={score}
+              score={score}
+              size={cfg.size}
+              strokeWidth={cfg.strokeWidth}
+              valueSize={cfg.valueSize}
+              showCaption={false}
+              caption={`Score ${score}`}
+            />
+          ))}
+        </div>
+      ))}
     </div>
   ),
 };
@@ -215,7 +248,7 @@ export const VaultRows: StoryObj = {
       <VaultListRow title="Tax portal" subtitle="asha@demo.example" />
       <VaultListRow title="Demo Bank" subtitle="user@demo.example" selected trailing={<KeyRound size={16} className="sd-muted" />} />
       <VaultListRow title="Passport" subtitle="Travel documents" trailing={<Badge tone="accent">Secure note</Badge>} />
-      <VaultListRow title="GitHub" subtitle="lnstudge" />
+      <VaultListRow title="GitHub" subtitle="alex.chen@example.com" />
       <VaultListRow title="Very long item title that must ellipsize instead of breaking the layout across two lines" subtitle="a very long subtitle as well" />
     </div>
   ),

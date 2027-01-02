@@ -38,7 +38,9 @@ export function Generator({
           />
           {t("generator.symbols")}
         </label>
-        <PasswordField aria-label={t("generator.title")} showStrength value={password} onChange={() => {}} />
+        <Field label={t("generator.generated")}>
+          <PasswordField showStrength value={password} onChange={() => {}} />
+        </Field>
         <ProgressBar segments={[{ value: 100, color: "var(--color-good)" }]} />
         <div className="sd-row">
           <Button onClick={regenerate}>{t("generator.regenerate")}</Button>

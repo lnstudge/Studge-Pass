@@ -18,6 +18,8 @@
     "empty": "No items yet",
     "emptyText": "Add one from the editor, or import from another manager. Everything is encrypted on this device first.",
     "add": "Add item",
+    "pinned": "Pinned",
+    "passwordHidden": "Password hidden",
     "noResults": "No items match “{{query}}”",
     "kinds": {
       "login": "Login",
@@ -59,6 +61,7 @@
     "symbols": "Symbols",
     "regenerate": "Regenerate",
     "copy": "Copy",
+    "generated": "Generated password",
     "passphrase": "Passphrase"
   },
   "import": {
