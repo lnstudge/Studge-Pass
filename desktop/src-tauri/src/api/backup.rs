@@ -4039,26 +4039,28 @@ mod tests {
     }
 
     /// B2 (2027-01-02): a vault file that is there but cannot be opened
-    /// must not be called missing. Unix-only: on Windows the read-only
-    /// ATTRIBUTE does not block the read-write open in practice (verified
-    /// empirically on the dev machine); the directory case is covered
-    /// platform-independently in core and in
+    /// must not be called missing. Unix-only: the trigger is mode 0o000
+    /// (no read permission — the founder's case); a merely read-only 0o444
+    /// file is opened read-only by SQLite's EACCES fallback, so it is not
+    /// this case (observed on the ubuntu CI runner). On Windows the
+    /// read-only ATTRIBUTE does not block the read-write open in practice
+    /// (verified empirically on the dev machine); the directory case is
+    /// covered platform-independently in core and in
     /// classify_present_vault_refuses_environmental_probe_errors.
     #[cfg(unix)]
     #[test]
     fn unlock_gives_a_clear_error_for_an_unopenable_vault_file() {
+        use std::os::unix::fs::PermissionsExt;
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_dir, state, _sk) = unlocked_home_with_kit(&["Alpha"]);
         lock(&state);
         let db = state.home.join("studge.db");
         let orig_perms = std::fs::metadata(&db).expect("meta").permissions();
-        let mut ro_perms = orig_perms.clone();
-        ro_perms.set_readonly(true);
-        std::fs::set_permissions(&db, ro_perms).expect("readonly");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))
+            .expect("no permission bits");
         let result = unlock(&state, &pw());
-        // Restore the ORIGINAL permissions captured above (not
-        // set_readonly(false): on Unix that makes the file world-writable,
-        // which clippy refuses).
+        // Restore the ORIGINAL permissions captured above so the tempdir
+        // cleanup can remove the file.
         std::fs::set_permissions(&db, orig_perms).expect("restore");
         assert_eq!(
             result,

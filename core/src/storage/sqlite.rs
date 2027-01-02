@@ -1188,33 +1188,39 @@ mod tests {
     }
 
     /// B2 (2027-01-02): a file that is THERE but cannot be opened must not
-    /// be reported as missing. A read-only file opened read-write is the
-    /// case the founder hit (permissions); it must give its own error.
-    /// Unix-only: on Windows the read-only ATTRIBUTE does not block this
-    /// open in practice (verified empirically on the dev machine), so the
-    /// directory test above is the platform-independent present-but-
-    /// unopenable case; real ACL denials still surface as CannotOpen.
+    /// be reported as missing. The founder's case is a vault file without
+    /// READ permission, so the trigger is mode 0o000: even a read-only
+    /// open fails. A merely read-only 0o444 file is NOT this case —
+    /// SQLite's unix VFS falls back from O_RDWR to O_RDONLY on EACCES and
+    /// opens it read-only (observed on the ubuntu CI runner, where the
+    /// first version of this test used set_readonly(true) and saw Ok(());
+    /// that fallback is recorded as a follow-up risk for the restore
+    /// judgment, which reads a 0o444 live vault fine and only fails at
+    /// the first write). Unix-only: on Windows the read-only ATTRIBUTE
+    /// does not block this open in practice (verified empirically on the
+    /// dev machine), so the directory test below is the
+    /// platform-independent present-but-unopenable case; real ACL denials
+    /// still surface as CannotOpen.
     #[cfg(unix)]
     #[test]
-    fn open_existing_reports_unreadable_not_missing_for_a_read_only_file() {
+    fn open_existing_reports_unreadable_not_missing_without_read_permission() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("ro.db");
         {
             let _created = SqliteStore::open(&path).expect("create a valid db");
         }
         let orig_perms = std::fs::metadata(&path).expect("meta").permissions();
-        let mut ro_perms = orig_perms.clone();
-        ro_perms.set_readonly(true);
-        std::fs::set_permissions(&path, ro_perms).expect("readonly");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("no permission bits");
         let result = SqliteStore::open_existing(&path);
         // Restore the ORIGINAL permissions captured above so the tempdir
-        // cleanup can remove the file. Not set_readonly(false): on Unix
-        // that makes the file world-writable, which clippy refuses.
+        // cleanup can remove the file.
         std::fs::set_permissions(&path, orig_perms).expect("restore");
         match result {
             Err(CoreError::VaultFileUnreadable) => {}
             Err(other) => panic!("expected VaultFileUnreadable, got {other:?}"),
-            Ok(_) => panic!("a read-only file must not open read-write"),
+            Ok(_) => panic!("a file with no permission bits must not open"),
         }
     }
 
