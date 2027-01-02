@@ -1202,14 +1202,15 @@ mod tests {
         {
             let _created = SqliteStore::open(&path).expect("create a valid db");
         }
-        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&path, perms).expect("readonly");
+        let orig_perms = std::fs::metadata(&path).expect("meta").permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&path, ro_perms).expect("readonly");
         let result = SqliteStore::open_existing(&path);
-        // Restore permissions so the tempdir cleanup can remove the file.
-        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(&path, perms).expect("rw");
+        // Restore the ORIGINAL permissions captured above so the tempdir
+        // cleanup can remove the file. Not set_readonly(false): on Unix
+        // that makes the file world-writable, which clippy refuses.
+        std::fs::set_permissions(&path, orig_perms).expect("restore");
         match result {
             Err(CoreError::VaultFileUnreadable) => {}
             Err(other) => panic!("expected VaultFileUnreadable, got {other:?}"),

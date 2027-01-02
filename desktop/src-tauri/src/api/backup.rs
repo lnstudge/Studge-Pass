@@ -1525,6 +1525,19 @@ mod tests {
         ["pw"; 6].join("-")
     }
 
+    /// Run-time-built dummy account/vault id (CodeQL: no credential
+    /// literals). The classify_present_vault refusal tests return at the
+    /// open or the bundle read, before the id is ever used.
+    fn dummy_id(seed: u8) -> [u8; 16] {
+        std::array::from_fn(|i| seed.wrapping_add((i as u8).wrapping_mul(31)))
+    }
+
+    /// Run-time-built dummy Secret Key hex (CodeQL: no credential
+    /// literals); never decoded on the refusal paths under test.
+    fn dummy_secret_key_hex() -> String {
+        ["ab"; 32].join("")
+    }
+
     fn login_input(title: &str, password: &str) -> ItemInput {
         ItemInput {
             kind: "login".to_string(),
@@ -3869,7 +3882,14 @@ mod tests {
             .expect("hold the lock");
         // The credentials are never reached: the open itself is busy.
         assert_eq!(
-            classify_present_vault(&probe, [0u8; 16], [0u8; 16], "x", "x", false),
+            classify_present_vault(
+                &probe,
+                dummy_id(1),
+                dummy_id(2),
+                &pw(),
+                &dummy_secret_key_hex(),
+                false
+            ),
             Err(ApiError::VaultBusy)
         );
         drop(holder);
@@ -3915,7 +3935,14 @@ mod tests {
         // The probe copy vanished — environmental, must refuse.
         let missing = dir.path().join("gone.db");
         assert_eq!(
-            classify_present_vault(&missing, [0u8; 16], [0u8; 16], "x", "x", false),
+            classify_present_vault(
+                &missing,
+                dummy_id(1),
+                dummy_id(2),
+                &pw(),
+                &dummy_secret_key_hex(),
+                false
+            ),
             Err(ApiError::VaultFileNotOpenable),
             "a missing probe must refuse, not proceed as damage"
         );
@@ -3925,7 +3952,14 @@ mod tests {
         let dir_probe = dir.path().join("dir.db");
         std::fs::create_dir(&dir_probe).expect("mkdir");
         assert_eq!(
-            classify_present_vault(&dir_probe, [0u8; 16], [0u8; 16], "x", "x", false),
+            classify_present_vault(
+                &dir_probe,
+                dummy_id(1),
+                dummy_id(2),
+                &pw(),
+                &dummy_secret_key_hex(),
+                false
+            ),
             Err(ApiError::VaultFileNotOpenable),
             "an unopenable probe must refuse, not proceed as damage"
         );
@@ -3933,7 +3967,14 @@ mod tests {
         let garbage = dir.path().join("garbage.db");
         std::fs::write(&garbage, b"not a database at all").expect("write");
         assert_eq!(
-            classify_present_vault(&garbage, [0u8; 16], [0u8; 16], "x", "x", false),
+            classify_present_vault(
+                &garbage,
+                dummy_id(1),
+                dummy_id(2),
+                &pw(),
+                &dummy_secret_key_hex(),
+                false
+            ),
             Ok(()),
             "garbage content is damage and proceeds"
         );
@@ -4010,13 +4051,15 @@ mod tests {
         let (_dir, state, _sk) = unlocked_home_with_kit(&["Alpha"]);
         lock(&state);
         let db = state.home.join("studge.db");
-        let mut perms = std::fs::metadata(&db).expect("meta").permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&db, perms).expect("readonly");
+        let orig_perms = std::fs::metadata(&db).expect("meta").permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&db, ro_perms).expect("readonly");
         let result = unlock(&state, &pw());
-        let mut perms = std::fs::metadata(&db).expect("meta").permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(&db, perms).expect("rw");
+        // Restore the ORIGINAL permissions captured above (not
+        // set_readonly(false): on Unix that makes the file world-writable,
+        // which clippy refuses).
+        std::fs::set_permissions(&db, orig_perms).expect("restore");
         assert_eq!(
             result,
             Err(ApiError::VaultFileNotOpenable),
