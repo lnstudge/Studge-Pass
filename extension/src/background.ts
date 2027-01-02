@@ -223,9 +223,22 @@ browser.idle.onStateChanged.addListener(async (state) => {
 });
 
 async function doLock(): Promise<void> {
-  // S3 C5: a copied secret must not survive the lock — clear the clipboard
-  // first (compare-then-clear), then drop the session. Chrome: the offscreen
-  // document owns the armed copy; Firefox: this page does.
+  // C5 (2027-01-02): lock the vault FIRST — core.lock() before any
+  // clipboard I/O — so locking never waits for the clipboard and the
+  // vault is never left unlocked while a busy clipboard is awaited. A
+  // copy that started before the lock re-checks `unlocked` right before
+  // its write (see copy-secret), so nothing is written after the lock.
+  if (core) {
+    try {
+      core.lock();
+    } catch {
+      /* already locked */
+    }
+  }
+  // S3 C5: a copied secret must not survive the lock — clear the
+  // clipboard after the vault is locked (compare-then-clear), then drop
+  // the session. Chrome: the offscreen document owns the armed copy;
+  // Firefox: this page does.
   if (hasOffscreen) {
     await clearOffscreenOnLock();
   } else {
@@ -235,11 +248,6 @@ async function doLock(): Promise<void> {
     await clearDurableArmedState();
   }
   if (!core) return;
-  try {
-    core.lock();
-  } catch {
-    /* already locked */
-  }
   await refreshBadge();
 }
 
@@ -865,7 +873,14 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
           const secs = typeof seconds === "number" && seconds > 0 ? seconds : 30;
           if (hasOffscreen) {
             // Chrome: the offscreen document writes, arms the countdown and
-            // owns the keyed hash (it outlives this worker).
+            // owns the keyed hash (it outlives this worker). C5: creating
+            // the document can take a moment and a lock can land in
+            // between — re-check `unlocked` AFTER it is ready, right
+            // before the write, so no copy slips in after the lock.
+            await ensureOffscreen();
+            if (!c.status().unlocked) {
+              return { type: "error", error: "locked" };
+            }
             await offscreenSend({ op: "arm", text: value, seconds: secs });
           } else {
             // Firefox (C2): arm with a serializable snapshot, keep key+hash+

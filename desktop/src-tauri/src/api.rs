@@ -406,15 +406,23 @@ pub fn unlock(state: &AppState, password: &str) -> Result<Status, ApiError> {
 
 /// `lock`: drop the in-memory session (secrets are zeroized on drop).
 pub fn lock(state: &AppState) -> Status {
-    // Lock order (S3 C3 2027-01-02): session -> clipboard handle -> slot,
-    // the same order copy() uses, so a lock racing a copy can neither
-    // deadlock nor slip between the unlock check and the clipboard write.
-    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    // C5 (2027-01-02): lock the vault FIRST — take the session out and
+    // release the session lock — and only then clear the clipboard, so
+    // locking never waits for the clipboard and the vault is never left
+    // unlocked while a busy clipboard is being waited on. A racing copy
+    // still cannot slip a write in after the lock: copy() checks the
+    // session under this same lock, and any copy that completed before
+    // the drop is armed in the clipboard slot and cleared below.
+    let account_id = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let account_id = guard.as_ref().map(|s| s.account_id_hex.clone());
+        guard.take();
+        account_id
+    };
     // S3 C1: a copied secret must not survive the lock. Best effort, and
-    // only while the clipboard still holds what we copied.
+    // only while the clipboard still holds what we copied. Runs OUTSIDE
+    // the session lock (C5).
     clipboard::clear_now(&state.clipboard, &state.clipboard_handle);
-    let account_id = guard.as_ref().map(|s| s.account_id_hex.clone());
-    guard.take();
     let configured = account_id.is_some()
         || read_config(&state.home)
             .map(|c| c.get("account_id").is_some())
@@ -2782,6 +2790,107 @@ mod tests {
             );
             // The write itself was legitimate: the vault was unlocked.
             assert_eq!(fake.lock().unwrap().text, demo_pw(3));
+        }
+
+        /// C5 (2027-01-02): locking must never wait for the clipboard —
+        /// the vault is locked FIRST and only then is the clipboard
+        /// cleared. The fake clipboard blocks inside the clear's read;
+        /// while that read is blocked, the session must already be
+        /// dropped and the session lock free. The old code held the
+        /// session lock across the clear, so the vault stayed unlocked
+        /// for as long as the clipboard was busy.
+        #[test]
+        fn lock_drops_the_session_before_touching_the_clipboard() {
+            let _guard = ENV_LOCK.lock().expect("env lock");
+            let (_dir, mut state, _fake) = unlocked_state();
+
+            // A clipboard whose read blocks on a gate the test opens.
+            struct Gate {
+                open: StdMutex<bool>,
+                cv: std::sync::Condvar,
+            }
+            struct BlockingClipboard {
+                text: Arc<StdMutex<String>>,
+                entered: std::sync::mpsc::Sender<()>,
+                gate: Arc<Gate>,
+            }
+            impl Clipboard for BlockingClipboard {
+                fn get_text(&mut self) -> Result<String, String> {
+                    let _ = self.entered.send(());
+                    let mut open = self.gate.open.lock().unwrap();
+                    while !*open {
+                        open = self.gate.cv.wait(open).unwrap();
+                    }
+                    Ok(self.text.lock().unwrap().clone())
+                }
+                fn set_text(&mut self, text: &str) -> Result<(), String> {
+                    *self.text.lock().unwrap() = text.to_string();
+                    Ok(())
+                }
+                fn clear(&mut self) -> Result<(), String> {
+                    self.text.lock().unwrap().clear();
+                    Ok(())
+                }
+                fn set_secret_text(&mut self, text: &str) -> Result<(), String> {
+                    *self.text.lock().unwrap() = text.to_string();
+                    Ok(())
+                }
+            }
+
+            let text = Arc::new(StdMutex::new(String::new()));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let gate = Arc::new(Gate {
+                open: StdMutex::new(false),
+                cv: std::sync::Condvar::new(),
+            });
+            let handle: clipboard::SharedClipboard =
+                Arc::new(StdMutex::new(Some(Box::new(BlockingClipboard {
+                    text: Arc::clone(&text),
+                    entered: entered_tx,
+                    gate: Arc::clone(&gate),
+                }))));
+            state.clipboard_handle = handle;
+            let state = Arc::new(state);
+
+            let summary = add_item(&state, login_input("A", &demo_pw(4))).expect("add");
+            copy(&state, &summary.id, "password").expect("copy");
+            assert_eq!(*text.lock().unwrap(), demo_pw(4));
+
+            // Run lock() on a thread; its clear blocks inside get_text.
+            let lock_state = Arc::clone(&state);
+            let lock_thread = std::thread::spawn(move || lock(&lock_state));
+
+            // Wait until the clear is blocked inside the clipboard read.
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the clear must reach the clipboard read");
+
+            // While the clipboard is still blocked: the vault must ALREADY
+            // be locked and the session lock must be FREE.
+            {
+                let session = state
+                    .session
+                    .try_lock()
+                    .expect("C5: the session lock must be free while the clear is blocked");
+                assert!(
+                    session.is_none(),
+                    "C5: the vault must be locked before the clipboard is touched"
+                );
+            }
+
+            // Let the clear finish; lock() returns and the clip is cleared.
+            {
+                let mut open = gate.open.lock().unwrap();
+                *open = true;
+                gate.cv.notify_all();
+            }
+            let status = lock_thread.join().expect("lock thread");
+            assert!(!status.unlocked);
+            assert_eq!(
+                *text.lock().unwrap(),
+                "",
+                "the clear still happens after the lock"
+            );
         }
 
         #[test]

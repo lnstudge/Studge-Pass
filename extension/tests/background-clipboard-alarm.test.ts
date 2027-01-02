@@ -95,8 +95,13 @@ const fakeCore = {
   status: () => ({ unlocked: true, item_count: 0 }),
   matches_for_url: (url: string) => ({ host: new URL(url).host, items: [] }),
   import_store: () => undefined,
-  lock: () => undefined,
+  lock: () => {
+    events.push("core.lock");
+  },
 };
+
+/** C5 test hook: records the order of vault-lock vs clipboard I/O. */
+const events: string[] = [];
 
 vi.mock("../src/lib/wasm", () => ({
   loadCore: async () => fakeCore,
@@ -117,7 +122,10 @@ const clip = { text: "" };
 const writeText = vi.fn(async (t: string) => {
   clip.text = t;
 });
-const readText = vi.fn(async () => clip.text);
+const readText = vi.fn(async () => {
+  events.push("clip.read");
+  return clip.text;
+});
 
 async function send(raw: unknown, sender: unknown): Promise<unknown> {
   if (!messageListener) throw new Error("worker listener not registered");
@@ -135,6 +143,7 @@ beforeEach(() => {
   sessionStore.clear();
   createdAlarms.clear();
   clip.text = "";
+  events.length = 0;
   writeText.mockClear();
   readText.mockClear();
   resetArmedForTests();
@@ -216,5 +225,18 @@ describe("C2 wiring: Firefox durable countdown", () => {
     await send({ type: "lock-now" }, popupSender);
     expect(sessionStore.has(ARMED_KEY)).toBe(false);
     expect(createdAlarms.has(CLIP_ALARM)).toBe(false);
+  });
+
+  it("C5: lock-now locks the vault BEFORE any clipboard I/O", async () => {
+    await send({ type: "copy-secret", value: SECRET, seconds: 30 }, popupSender);
+    events.length = 0; // ignore the copy's own write
+    await send({ type: "lock-now" }, popupSender);
+    const lockIdx = events.indexOf("core.lock");
+    const readIdx = events.indexOf("clip.read");
+    expect(lockIdx).toBeGreaterThanOrEqual(0);
+    expect(readIdx).toBeGreaterThanOrEqual(0);
+    expect(lockIdx).toBeLessThan(readIdx);
+    // The clear still happens, after the lock.
+    expect(clip.text).toBe("");
   });
 });
