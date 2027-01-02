@@ -176,6 +176,32 @@ class AutofillFlowsSmokeTest {
     }
 
     /**
+     * Wait for OUR Compose UI, pumping the virtual Compose clock on every
+     * poll (the class note above: a bare poll reads a FROZEN accessibility
+     * tree). Needed since the save confirmation shows a brief "Checking your
+     * vault…" state first (A3 duplicate check, work order 2027-01-02): the
+     * confirm form now appears through a recomposition, not the initial
+     * composition, so only a pumped wait sees it. System windows (the save
+     * dialog, the picker) keep using [waitForObject] — they are not Compose.
+     */
+    private fun waitForComposeObject(
+        selector: BySelector,
+        timeoutMillis: Long,
+        what: String,
+    ): UiObject2 {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            composeRule.waitForIdle()
+            val obj = device.findObject(selector)
+            if (obj != null) return obj
+            Thread.sleep(300L)
+        }
+        captureTimeoutEvidence("missing-$what")
+        dumpHierarchy("missing-$what")
+        throw AssertionError("timed out waiting for compose UI object: $what")
+    }
+
+    /**
      * Capture framework evidence at the moment of a timeout, before any
      * cleanup runs (D1): dumpsys autofill, input_method and window, the full
      * view hierarchy, a screenshot, the keyboard state and the focused field.
@@ -479,8 +505,8 @@ class AutofillFlowsSmokeTest {
                 3_000, "system dialog save button",
             )
             sysSave.click()
-            waitForObject(By.textContains("Save this login"), 15_000, "save confirmation")
-            waitForObject(By.text("Save"), 10_000, "save button").click()
+            waitForComposeObject(By.textContains("Save this login"), 15_000, "save confirmation")
+            waitForComposeObject(By.text("Save"), 10_000, "save button").click()
             // The save lands in the shared session; poll the item count.
             val deadline = System.currentTimeMillis() + 15_000
             var itemsAfter = itemsBefore
@@ -815,8 +841,8 @@ class AutofillFlowsSmokeTest {
                 testPassword2(),
             )
             systemSaveDialog(positive = true)
-            waitForObject(By.textContains("Save this login"), 15_000, "save confirmation")
-            waitForObject(By.text("Save"), 10_000, "save button").click()
+            waitForComposeObject(By.textContains("Save this login"), 15_000, "save confirmation")
+            waitForComposeObject(By.text("Save"), 10_000, "save button").click()
             val deadlineA = System.currentTimeMillis() + 15_000
             var afterA = beforeA
             while (System.currentTimeMillis() < deadlineA) {
@@ -851,14 +877,14 @@ class AutofillFlowsSmokeTest {
             systemSaveDialog(positive = true)
             // The confirmation UI unlocks first when the vault is locked.
             val unlockTitle = context.getString(R.string.unlock_to_save_title)
-            waitForObject(By.textContains(unlockTitle), 25_000, "unlock-to-save screen")
+            waitForComposeObject(By.textContains(unlockTitle), 25_000, "unlock-to-save screen")
             val field = authRoot(unlockTitle)?.findObject(By.clazz("android.widget.EditText"))
             assertNotNull("password field inside the unlock-to-save window", field)
             field!!.text = testPassword()
             composeRule.waitForIdle()
             tapUnlockWhenSettled(unlockTitle)
-            waitForObject(By.textContains("Save this login"), 25_000, "save confirmation after unlock")
-            waitForObject(By.text("Save"), 10_000, "save button").click()
+            waitForComposeObject(By.textContains("Save this login"), 25_000, "save confirmation after unlock")
+            waitForComposeObject(By.text("Save"), 10_000, "save button").click()
             val deadlineC = System.currentTimeMillis() + 15_000
             var afterC = beforeC
             while (System.currentTimeMillis() < deadlineC) {
