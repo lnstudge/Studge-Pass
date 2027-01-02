@@ -858,6 +858,20 @@ fn restore_without_vault_inner(
     // missing or unopenable), so std::fs is safe here; B3's second-handle
     // rule applies only while a lock is held.
     let install = (|| -> Result<(Option<String>, bool), ApiError> {
+        // B1 (2027-01-02): refuse when another process holds a WRITE lock
+        // on the live file — never rename over a vault someone is using.
+        // The probe opens no store (no initialise: no schema creation, no
+        // migration, no journal recovery) and writes nothing. Only SQLITE_BUSY
+        // is evidence of another writer: any other probe error (a corrupt
+        // file — this path exists to replace those — or a race) is not, and
+        // the probe copy already proved the file readable moments ago.
+        if present_existed {
+            if let Err(e) = SqliteStore::probe_write_lock(&db_path) {
+                if matches!(e, studge_core::CoreError::StorageBusy) {
+                    return Err(ApiError::VaultBusy);
+                }
+            }
+        }
         // Drop any session first: the vault file is about to be replaced and
         // a live session would desync from it. Secrets are zeroized on drop.
         let session_dropped = {
@@ -937,15 +951,102 @@ fn restore_without_vault_inner(
     })
 }
 
-/// B1 (2027-01-01b): judge whether the present vault (opened on a probe
-/// COPY) can REALLY be used. Returns `Err` to refuse the restore, `Ok(())`
-/// to proceed. Refuse only when ALL of this holds: the account bundle is
-/// there, belongs to the account the config names, the given password and
-/// Secret Key open it, and the keys and the history load. A readable bundle
-/// the credentials do not open can be a healthy vault with a newer
-/// password — refused with its own error unless the caller explicitly
-/// passed `replace_anyway`. A newer schema stays refused. A busy file is
-/// refused: never replace a vault another process is using.
+/// B1 (2027-01-02): map a probe-open error to refuse-vs-proceed. Only
+/// content damage proceeds (this restore path's case); everything that says
+/// nothing about damage — busy, full, missing, unopenable, a newer schema —
+/// refuses, never goes on.
+fn classify_open_error(error: studge_core::CoreError) -> Result<(), ApiError> {
+    match error {
+        studge_core::CoreError::UnsupportedSchemaVersion => Err(ApiError::VaultFileNewerSchema),
+        studge_core::CoreError::StorageBusy => Err(ApiError::VaultBusy),
+        studge_core::CoreError::StorageFull => Err(ApiError::StorageFull),
+        studge_core::CoreError::VaultFileMissing | studge_core::CoreError::VaultFileUnreadable => {
+            Err(ApiError::VaultFileNotOpenable)
+        }
+        // Content damage (garbage, truncated): this path's case — proceed.
+        _ => Ok(()),
+    }
+}
+
+/// B1 (2027-01-02): the outcome of judging the present vault with UNLOCK's
+/// rules. `Openable` means unlock would work; `Damage` means the load failed
+/// on the content (this restore path's case); `Refuse` carries an
+/// environmental error that says nothing about damage.
+enum PresentJudgment {
+    Openable,
+    Damage,
+    Refuse(ApiError),
+}
+
+/// B1 (2027-01-02): map a load error inside the judgment. Busy, full and
+/// unopenable refuse; everything else is content damage.
+fn judgment_env(error: studge_core::CoreError) -> PresentJudgment {
+    match error {
+        studge_core::CoreError::StorageBusy => PresentJudgment::Refuse(ApiError::VaultBusy),
+        studge_core::CoreError::StorageFull => PresentJudgment::Refuse(ApiError::StorageFull),
+        studge_core::CoreError::VaultFileMissing | studge_core::CoreError::VaultFileUnreadable => {
+            PresentJudgment::Refuse(ApiError::VaultFileNotOpenable)
+        }
+        _ => PresentJudgment::Damage,
+    }
+}
+
+/// B1 (2027-01-02): judge the present vault with the SAME rules as unlock —
+/// the load sequence `api::unlock` runs, which TOLERATES rejected ops (it
+/// surfaces them via `Status.rejected_ops`). The old code ran the strict
+/// backup check (`verify_store_with_keys`), which fails on any rejected op,
+/// and treated every error of it as "damaged" — so a vault unlock can still
+/// open (the founder's reproduction: one rejected op beside healthy ones,
+/// unlock shows the remaining items and reports rejected_ops 1) was replaced
+/// by the restore, the newer item surviving only in the kept copy. Now: if
+/// this load succeeds, unlock would work and the vault is refused with
+/// `PresentVaultOpenable`; environmental errors refuse; only content damage
+/// proceeds.
+fn judge_present_vault(
+    probe: &SqliteStore,
+    vid: [u8; 16],
+    account_key: &AccountKey,
+    bundle: &studge_core::account::AccountBundle,
+) -> PresentJudgment {
+    let devices = match studge_core::account::device_registry_from_bundle(account_key, bundle) {
+        Ok(devices) => devices,
+        Err(e) => return judgment_env(e),
+    };
+    // load_dag already maps through vault_content_error: busy and full keep
+    // their own ApiError, everything else is VaultFileDamaged (content).
+    // Rejected ops are tolerated here exactly as unlock tolerates them.
+    let (dag, _rejected, _newly_accepted) = match load_dag(probe, vid, &devices) {
+        Ok(loaded) => loaded,
+        Err(ApiError::VaultBusy) => return PresentJudgment::Refuse(ApiError::VaultBusy),
+        Err(ApiError::StorageFull) => return PresentJudgment::Refuse(ApiError::StorageFull),
+        Err(_) => return PresentJudgment::Damage,
+    };
+    let ring = match studge_core::oplog::load_vault_keyring_readonly(probe, account_key, &vid, &dag)
+    {
+        Ok(ring) => ring,
+        Err(e) => return judgment_env(e),
+    };
+    if materialise(&dag, &ring).is_err() {
+        return PresentJudgment::Damage;
+    }
+    // unlock also requires a write key (it maps its absence to VaultFileDamaged).
+    if ring.write_key().is_err() {
+        return PresentJudgment::Damage;
+    }
+    PresentJudgment::Openable
+}
+
+/// B1 (2027-01-01b, judged with unlock's rules since 2027-01-02): judge
+/// whether the present vault (opened on a probe COPY) can REALLY be used.
+/// Returns `Err` to refuse the restore, `Ok(())` to proceed. Refuse when the
+/// account bundle is there, belongs to the account the config names, the
+/// given password and Secret Key open it, and the unlock-rule load succeeds
+/// (rejected ops tolerated, exactly as unlock tolerates them). A readable
+/// bundle the credentials do not open can be a healthy vault with a newer
+/// password — refused with its own error unless the caller explicitly passed
+/// `replace_anyway`. A newer schema stays refused. Errors that say nothing
+/// about damage (busy, disk full, a file that cannot be read) refuse, never
+/// go on; only content damage proceeds.
 fn classify_present_vault(
     probe_path: &Path,
     aid: [u8; 16],
@@ -956,22 +1057,14 @@ fn classify_present_vault(
 ) -> Result<(), ApiError> {
     let probe = match SqliteStore::open_existing(probe_path) {
         Ok(store) => store,
-        Err(studge_core::CoreError::UnsupportedSchemaVersion) => {
-            return Err(ApiError::VaultFileNewerSchema)
-        }
-        Err(studge_core::CoreError::StorageBusy) => return Err(ApiError::VaultBusy),
-        // Unopenable (garbage, truncated, torn without its journal): this
-        // path's case — proceed.
-        Err(_) => return Ok(()),
+        Err(e) => return classify_open_error(e),
     };
     let bundle = match probe.get_bundle(&aid) {
         Ok(Some(bundle)) => bundle,
         // No bundle for the config's account: empty, replaced or damaged —
         // not usable, proceed.
         Ok(None) => return Ok(()),
-        Err(studge_core::CoreError::StorageBusy) => return Err(ApiError::VaultBusy),
-        // An unparseable bundle is damaged, not "readable" — proceed.
-        Err(_) => return Ok(()),
+        Err(e) => return classify_open_error(e),
     };
     if bundle.account_id() != &aid {
         // Another account's file, not the one the config names — proceed.
@@ -991,11 +1084,10 @@ fn classify_present_vault(
         }
     };
     let account_key = AccountKey::from_bytes(account.account_key_bytes());
-    // The keys and the history must load, too — otherwise the vault opens
-    // but is useless (damaged op bodies, deleted vault keys).
-    match verify_store_with_keys(&probe, aid, vid, &account_key) {
-        Ok(_) => Err(ApiError::PresentVaultOpenable),
-        Err(_) => Ok(()),
+    match judge_present_vault(&probe, vid, &account_key, &bundle) {
+        PresentJudgment::Openable => Err(ApiError::PresentVaultOpenable),
+        PresentJudgment::Damage => Ok(()),
+        PresentJudgment::Refuse(e) => Err(e),
     }
 }
 
@@ -3686,5 +3778,249 @@ mod tests {
         );
         unlock(&state, &pw()).expect("unlock after restore");
         assert_eq!(sorted_titles(&state), vec!["Alpha"]);
+    }
+
+    /// B1 (2027-01-02): flip one byte inside the TIP op's signature. The
+    /// CBOR still parses and the op hash (which covers the unsigned op
+    /// only) is unchanged, but the signature check fails — so load_dag
+    /// reports the op as rejected and TOLERATES it. This is the founder's
+    /// reproduced vault shape: unlock still works and reports
+    /// rejected_ops 1.
+    fn reject_tip_op_signature(state: &AppState) {
+        let db = state.home.join("studge.db");
+        let vid = vault_id_of(state);
+        let conn = rusqlite::Connection::open(&db).expect("raw open");
+        let (hash, body): (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT hash, body FROM ops WHERE vault_id = ?1 ORDER BY lamport DESC LIMIT 1",
+                rusqlite::params![vid.to_vec()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("tip op");
+        let stored = studge_core::oplog::op::StoredOp::from_cbor(&body).expect("parse tip op");
+        let sig = stored.signature();
+        let pos = body
+            .windows(sig.len())
+            .position(|w| w == &sig[..])
+            .expect("signature located in the stored CBOR");
+        let mut corrupted = body.clone();
+        corrupted[pos + 7] ^= 0x01;
+        conn.execute(
+            "UPDATE ops SET body = ?1 WHERE vault_id = ?2 AND hash = ?3",
+            rusqlite::params![corrupted, vid.to_vec(), hash],
+        )
+        .expect("write corrupted tip op");
+        conn.close().expect("close");
+    }
+
+    /// B1 (2027-01-02), the founder's reproduction: a vault unlock CAN
+    /// still open — one op the history rejects beside healthy ones — must
+    /// be REFUSED with PresentVaultOpenable, never replaced. Pre-fix
+    /// classify_present_vault ran the strict backup check, treated its
+    /// failure on the rejected op as "damaged" and let the restore replace
+    /// the working vault (the newer item survived only in the kept copy).
+    #[test]
+    fn restore_without_vault_refuses_a_vault_unlock_can_still_open() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha", "Beta", "Gamma"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        reject_tip_op_signature(&state);
+
+        // The reproduction, asserted: unlock works, shows the remaining
+        // items and reports exactly one rejected op.
+        let status = unlock(&state, &pw()).expect("unlock still works");
+        assert_eq!(status.rejected_ops, 1, "exactly one op is rejected");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta"]);
+        lock(&state);
+
+        let db = state.home.join("studge.db");
+        let before = std::fs::read(&db).expect("read");
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
+            Err(ApiError::PresentVaultOpenable),
+            "a vault unlock can still open must never be replaced"
+        );
+        assert_eq!(
+            std::fs::read(&db).expect("read"),
+            before,
+            "the present vault is untouched"
+        );
+
+        // The normal restore is the way for such a vault — and it works.
+        unlock(&state, &pw()).expect("unlock for the normal restore");
+        restore_verified_backup(&state, &info.file_name).expect("normal restore works");
+        assert_eq!(sorted_titles(&state), vec!["Alpha", "Beta", "Gamma"]);
+    }
+
+    /// B1 (2027-01-02): a busy probe during the check says nothing about
+    /// damage — classify must refuse, never proceed.
+    #[test]
+    fn classify_present_vault_refuses_a_busy_probe() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, _sk) = unlocked_home_with_kit(&["Alpha"]);
+        lock(&state);
+        let probe = state.home.join("probe-busy.db");
+        std::fs::copy(state.home.join("studge.db"), &probe).expect("copy");
+        // Another connection holds an exclusive lock on the probe file.
+        let holder = rusqlite::Connection::open(&probe).expect("holder open");
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .expect("hold the lock");
+        // The credentials are never reached: the open itself is busy.
+        assert_eq!(
+            classify_present_vault(&probe, [0u8; 16], [0u8; 16], "x", "x", false),
+            Err(ApiError::VaultBusy)
+        );
+        drop(holder);
+    }
+
+    /// B1 (2027-01-02): a busy PRESENT vault says nothing about damage —
+    /// the restore must refuse before anything touches the file, even when
+    /// the content looks useless (here: the bundle row deleted, one of the
+    /// six cases that normally proceeds). Pre-fix the install renamed over
+    /// the locked file without any lock check.
+    #[test]
+    fn restore_without_vault_refuses_a_busy_present_vault() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, sk) = unlocked_home_with_kit(&["Alpha"]);
+        let info = create_verified_backup(&state).expect("backup");
+        lock(&state);
+        damage_vault_sql(&state, "DELETE FROM bundles");
+        let db = state.home.join("studge.db");
+        let holder = rusqlite::Connection::open(&db).expect("holder open");
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .expect("hold the lock");
+        let before = std::fs::read(&db).expect("read");
+        assert_eq!(
+            restore_backup_without_vault(&state, &info.file_name, &pw(), &sk, false),
+            Err(ApiError::VaultBusy),
+            "a busy present vault must refuse, never be replaced"
+        );
+        assert_eq!(
+            std::fs::read(&db).expect("read"),
+            before,
+            "the busy vault is untouched"
+        );
+        drop(holder);
+    }
+
+    /// B1 (2027-01-02): probe errors that say nothing about damage must
+    /// refuse; only content damage proceeds (this path's case).
+    #[test]
+    fn classify_present_vault_refuses_environmental_probe_errors() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The probe copy vanished — environmental, must refuse.
+        let missing = dir.path().join("gone.db");
+        assert_eq!(
+            classify_present_vault(&missing, [0u8; 16], [0u8; 16], "x", "x", false),
+            Err(ApiError::VaultFileNotOpenable),
+            "a missing probe must refuse, not proceed as damage"
+        );
+        // Present but unopenable (a directory in the file's place) —
+        // environmental, must refuse. Platform-independent: unlike the
+        // read-only attribute, a directory fails the open everywhere.
+        let dir_probe = dir.path().join("dir.db");
+        std::fs::create_dir(&dir_probe).expect("mkdir");
+        assert_eq!(
+            classify_present_vault(&dir_probe, [0u8; 16], [0u8; 16], "x", "x", false),
+            Err(ApiError::VaultFileNotOpenable),
+            "an unopenable probe must refuse, not proceed as damage"
+        );
+        // Content damage (garbage) still proceeds — this path's case.
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, b"not a database at all").expect("write");
+        assert_eq!(
+            classify_present_vault(&garbage, [0u8; 16], [0u8; 16], "x", "x", false),
+            Ok(()),
+            "garbage content is damage and proceeds"
+        );
+    }
+
+    /// B1 (2027-01-02): the open-error mapping refuses everything that says
+    /// nothing about damage — including a full disk mid-check, which cannot
+    /// be injected deterministically into the probe connection (it is
+    /// internal), so the mapping itself is tested here.
+    #[test]
+    fn classify_open_error_refuses_everything_that_is_not_damage() {
+        use studge_core::CoreError;
+        assert_eq!(
+            classify_open_error(CoreError::StorageBusy),
+            Err(ApiError::VaultBusy)
+        );
+        assert_eq!(
+            classify_open_error(CoreError::StorageFull),
+            Err(ApiError::StorageFull),
+            "a full disk during the check must refuse, never proceed"
+        );
+        assert_eq!(
+            classify_open_error(CoreError::VaultFileMissing),
+            Err(ApiError::VaultFileNotOpenable)
+        );
+        assert_eq!(
+            classify_open_error(CoreError::VaultFileUnreadable),
+            Err(ApiError::VaultFileNotOpenable)
+        );
+        assert_eq!(
+            classify_open_error(CoreError::UnsupportedSchemaVersion),
+            Err(ApiError::VaultFileNewerSchema)
+        );
+        assert_eq!(classify_open_error(CoreError::StorageFailure), Ok(()));
+    }
+
+    /// B1 (2027-01-02): the judgment's load-error mapping refuses the
+    /// environmental errors and treats everything else as content damage.
+    #[test]
+    fn judgment_env_refuses_environmental_errors_only() {
+        use studge_core::CoreError;
+        assert!(matches!(
+            judgment_env(CoreError::StorageBusy),
+            PresentJudgment::Refuse(ApiError::VaultBusy)
+        ));
+        assert!(matches!(
+            judgment_env(CoreError::StorageFull),
+            PresentJudgment::Refuse(ApiError::StorageFull)
+        ));
+        assert!(matches!(
+            judgment_env(CoreError::VaultFileUnreadable),
+            PresentJudgment::Refuse(ApiError::VaultFileNotOpenable)
+        ));
+        assert!(matches!(
+            judgment_env(CoreError::StorageFailure),
+            PresentJudgment::Damage
+        ));
+        assert!(matches!(
+            judgment_env(CoreError::OpVerificationFailed),
+            PresentJudgment::Damage
+        ));
+    }
+
+    /// B2 (2027-01-02): a vault file that is there but cannot be opened
+    /// must not be called missing. Unix-only: on Windows the read-only
+    /// ATTRIBUTE does not block the read-write open in practice (verified
+    /// empirically on the dev machine); the directory case is covered
+    /// platform-independently in core and in
+    /// classify_present_vault_refuses_environmental_probe_errors.
+    #[cfg(unix)]
+    #[test]
+    fn unlock_gives_a_clear_error_for_an_unopenable_vault_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_dir, state, _sk) = unlocked_home_with_kit(&["Alpha"]);
+        lock(&state);
+        let db = state.home.join("studge.db");
+        let mut perms = std::fs::metadata(&db).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db, perms).expect("readonly");
+        let result = unlock(&state, &pw());
+        let mut perms = std::fs::metadata(&db).expect("meta").permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&db, perms).expect("rw");
+        assert_eq!(
+            result,
+            Err(ApiError::VaultFileNotOpenable),
+            "a present-but-unopenable vault file must not be called missing"
+        );
     }
 }

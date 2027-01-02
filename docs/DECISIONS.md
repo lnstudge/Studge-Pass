@@ -2084,3 +2084,77 @@ with the approved SPEC; the founder approves them by merging PR #47.
   fingerprint — log D:/dev/tmp/a2-red.log), `noRotationSingleEntryHistoryIsTheCurrentSigner`,
   `multipleSignersReturnsAllCurrentSignersAndAllMustBeListed`,
   `wrongCertificateIsNotVerified`, `emptyOrNullSigningInfoFailsClosed`.
+
+## D-0631 — The no-openable-vault restore judges the present vault with unlock's rules; environmental errors refuse (work order 2027-01-02, B1)
+
+- **Decision:** `classify_present_vault` no longer runs the strict backup
+  check (`verify_store_with_keys`). It runs the same load sequence
+  `api::unlock` runs — device registry, `load_dag` (which TOLERATES
+  rejected ops and reports them), vault keyring, materialise, write key —
+  on the probe copy. If that load succeeds, unlock would work and the
+  restore refuses with `PresentVaultOpenable` (the normal restore is the
+  way for such a vault). Only content damage proceeds. Errors that say
+  nothing about damage — busy, disk full, a missing or unopenable probe
+  file, a newer schema — refuse with their own error, never proceed.
+- **Why:** the strict check fails on any rejected op, and every error of
+  it was treated as "damaged", so a vault unlock can still open (the
+  founder's reproduction: one rejected op beside healthy ones, unlock
+  shows the remaining items and reports rejected_ops 1) was replaced by
+  the restore — the newer item survived only in the kept copy. The install
+  phase also held no lock, so a vault another process was using could be
+  renamed over (on POSIX the rename succeeds over another process's
+  locks). Both are data loss.
+- **Install-phase guard:** before anything touches the live file,
+  `SqliteStore::probe_write_lock` checks for another process's WRITE lock
+  (raw open, no initialise — no schema creation, no migration, no journal
+  recovery; BEGIN IMMEDIATE + ROLLBACK writes nothing and leaves the file
+  byte-identical, proven by test). Only SQLITE_BUSY refuses; any other
+  probe error (a corrupt file — this path exists to replace those) is not
+  evidence of another writer.
+- **Options considered:** run the strict check but special-case rejected
+  ops (rejected: it duplicates unlock's tolerant load and drifts from it);
+  block the main thread in onCreate to pre-compute the judgment
+  (rejected: main-thread I/O); relax the strict backup check itself
+  (rejected here — that is B3, a separate proposal for the founder).
+- **Status:** Proposed (work-order Part B step B1, 2027-01-02); founder
+  review via draft PR #145.
+- **Tests:** `restore_without_vault_refuses_a_vault_unlock_can_still_open`
+  (red pre-fix: the restore went through, `Ok(RestoreWithoutVaultInfo{
+  item_count: 3, kept_present_vault_as: Some(..) })` — log
+  D:/dev/tmp/b1-red-desktop.log; green after, including the normal
+  restore working on the same vault), `restore_without_vault_refuses_a_busy_present_vault`
+  (red pre-fix: Err(Internal) on Windows, rename-over-lock on POSIX),
+  `classify_present_vault_refuses_a_busy_probe`,
+  `classify_present_vault_refuses_environmental_probe_errors`,
+  `classify_open_error_refuses_everything_that_is_not_damage`,
+  `judgment_env_refuses_environmental_errors_only`, core
+  `probe_write_lock_detects_a_held_lock_and_leaves_the_file_byte_identical`,
+  `probe_write_lock_on_a_corrupt_file_is_not_a_busy_error`,
+  `probe_write_lock_reports_a_missing_file`; the six open-but-useless
+  cases and the full core (455) + desktop suites re-run green.
+
+## D-0632 — A vault file that exists but cannot be opened is never reported as missing (work order 2027-01-02, B2)
+
+- **Decision:** `SqliteStore::open_existing` maps SQLITE_CANTOPEN to
+  `VaultFileMissing` only when the file is really not there
+  (`!path.exists()`); a present-but-unopenable file (permissions, a
+  read-only file opened read-write, a directory in its place) gives the
+  new `CoreError::VaultFileUnreadable`, which the desktop maps to
+  `ApiError::VaultFileNotOpenable` ("exists but cannot be opened; check
+  its permissions; nothing was changed").
+- **Why:** every "cannot open" error was called missing, so a vault file
+  without read permission was reported as missing — and in the
+  no-openable-vault restore the generic error arm treated it as damage
+  and proceeded to replace it. Wrong guidance plus data loss.
+- **Platform note:** on Windows the read-only ATTRIBUTE does not block
+  the read-write open in practice (verified empirically on the dev
+  machine), so the read-only-file tests are `cfg(unix)`; the directory
+  case is the platform-independent present-but-unopenable trigger and
+  real ACL denials still surface as CANTOPEN everywhere.
+- **Status:** Proposed (work-order Part B step B2, 2027-01-02); founder
+  review via draft PR #145.
+- **Tests:** core `open_existing_reports_unreadable_for_a_directory`
+  (red pre-fix: got VaultFileMissing — log D:/dev/tmp/b2-red-core.log),
+  `open_existing_reports_unreadable_not_missing_for_a_read_only_file`
+  (cfg(unix)), desktop `unlock_gives_a_clear_error_for_an_unopenable_vault_file`
+  (cfg(unix)) and `classify_present_vault_refuses_environmental_probe_errors`.

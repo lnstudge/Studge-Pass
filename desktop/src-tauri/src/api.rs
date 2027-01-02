@@ -135,6 +135,13 @@ pub enum ApiError {
     /// Names only a way out that really exists (the B4 restore path).
     #[error("the vault file is damaged and cannot be opened; restore a backup")]
     VaultFileUnreadable,
+    /// B2 (2027-01-02): the vault file is there but this build cannot open
+    /// it (permissions, a read-only file, a directory in its place) — not
+    /// missing and not damage. Nothing was changed.
+    #[error(
+        "the vault file exists but cannot be opened (check its permissions); nothing was changed"
+    )]
+    VaultFileNotOpenable,
     /// S3 B1 (2027-01-01b): the vault file opens but holds no account bundle
     /// for the account the config names — it is empty, replaced or damaged.
     #[error("the vault file does not hold this account's data; it may be empty, replaced or damaged — restore a backup to recover the vault")]
@@ -313,6 +320,7 @@ fn open_present_vault(db_path: &Path) -> Result<SqliteStore, ApiError> {
     // not a new empty database.
     SqliteStore::open_existing(db_path).map_err(|error| match error {
         studge_core::CoreError::VaultFileMissing => ApiError::VaultFileMissing,
+        studge_core::CoreError::VaultFileUnreadable => ApiError::VaultFileNotOpenable,
         studge_core::CoreError::UnsupportedSchemaVersion => ApiError::VaultFileNewerSchema,
         studge_core::CoreError::StorageBusy => ApiError::VaultBusy,
         studge_core::CoreError::StorageFull => ApiError::StorageFull,

@@ -150,6 +150,13 @@ pub enum CoreError {
     #[error("the vault file is missing")]
     VaultFileMissing,
 
+    /// B2 (2027-01-02): the file is there but cannot be opened — permissions,
+    /// a read-only file opened read-write, a directory in its place. Distinct
+    /// from missing (VaultFileMissing) and from content damage: it says
+    /// nothing about the data inside.
+    #[error("the vault file exists but cannot be opened")]
+    VaultFileUnreadable,
+
     /// A store was opened with a schema version this build does not know.
     #[error("unsupported storage schema version")]
     UnsupportedSchemaVersion,

@@ -108,11 +108,58 @@ impl SqliteStore {
             rusqlite::Error::SqliteFailure(inner, _)
                 if inner.code == rusqlite::ErrorCode::CannotOpen =>
             {
-                CoreError::VaultFileMissing
+                // B2 (2027-01-02): CannotOpen covers both a missing file and
+                // a present-but-unopenable one (permissions, a read-only
+                // file opened read-write, a directory in its place). Say
+                // missing only when the file is really not there.
+                if path.exists() {
+                    CoreError::VaultFileUnreadable
+                } else {
+                    CoreError::VaultFileMissing
+                }
             }
             _ => map_storage_err(e),
         })?;
         Self::initialise(connection)
+    }
+
+    /// B1 (2027-01-02): probe whether another connection holds a WRITE lock
+    /// on the file, without opening a store. No `initialise` runs, so the
+    /// probe cannot create a schema, migrate an older one or trigger journal
+    /// recovery, and BEGIN IMMEDIATE + ROLLBACK writes nothing — the file
+    /// stays byte-identical (proven by test). Used by the no-openable-vault
+    /// restore before it replaces the live file: a busy file means another
+    /// process is using it and the restore must refuse, never rename over it.
+    pub fn probe_write_lock(path: &Path) -> CoreResult<()> {
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| match &e {
+            rusqlite::Error::SqliteFailure(inner, _)
+                if inner.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                if path.exists() {
+                    CoreError::VaultFileUnreadable
+                } else {
+                    CoreError::VaultFileMissing
+                }
+            }
+            _ => map_storage_err(e),
+        })?;
+        // Same wait bound as `lock_exclusive`: a transient lock (another
+        // process mid-write) clears instead of causing a spurious refusal.
+        connection
+            .busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(map_storage_err)?;
+        // BEGIN IMMEDIATE takes the RESERVED lock: it fails with SQLITE_BUSY
+        // when another connection holds a write lock, and writes nothing
+        // itself; ROLLBACK releases an acquired lock without a trace.
+        let result = connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK;");
+        let _ = connection.close();
+        result.map_err(map_storage_err)
     }
 
     /// An in-memory SQLite store (tests).
@@ -1138,6 +1185,114 @@ mod tests {
             Ok(_) => panic!("a missing file must not open"),
         }
         assert!(!path.exists(), "the open must never create the file");
+    }
+
+    /// B2 (2027-01-02): a file that is THERE but cannot be opened must not
+    /// be reported as missing. A read-only file opened read-write is the
+    /// case the founder hit (permissions); it must give its own error.
+    /// Unix-only: on Windows the read-only ATTRIBUTE does not block this
+    /// open in practice (verified empirically on the dev machine), so the
+    /// directory test above is the platform-independent present-but-
+    /// unopenable case; real ACL denials still surface as CannotOpen.
+    #[cfg(unix)]
+    #[test]
+    fn open_existing_reports_unreadable_not_missing_for_a_read_only_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ro.db");
+        {
+            let _created = SqliteStore::open(&path).expect("create a valid db");
+        }
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).expect("readonly");
+        let result = SqliteStore::open_existing(&path);
+        // Restore permissions so the tempdir cleanup can remove the file.
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).expect("rw");
+        match result {
+            Err(CoreError::VaultFileUnreadable) => {}
+            Err(other) => panic!("expected VaultFileUnreadable, got {other:?}"),
+            Ok(_) => panic!("a read-only file must not open read-write"),
+        }
+    }
+
+    /// B2 (2027-01-02): a directory in the file's place is present but
+    /// unopenable — its own error, never "missing".
+    #[test]
+    fn open_existing_reports_unreadable_for_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        match SqliteStore::open_existing(dir.path()) {
+            Err(CoreError::VaultFileUnreadable) => {}
+            Err(other) => panic!("expected VaultFileUnreadable, got {other:?}"),
+            Ok(_) => panic!("a directory must not open"),
+        }
+    }
+
+    /// B1 (2027-01-02): the write-lock probe detects a held write lock and
+    /// writes NOTHING — the file stays byte-identical, so judging a live
+    /// vault cannot modify it (no schema creation, no migration, no journal
+    /// recovery: no initialise runs at all).
+    #[test]
+    fn probe_write_lock_detects_a_held_lock_and_leaves_the_file_byte_identical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.db");
+        let before = {
+            let _created = SqliteStore::open(&path).expect("create a valid db");
+            std::fs::read(&path).expect("read")
+        };
+        // No holder: the probe passes and the file is untouched.
+        SqliteStore::probe_write_lock(&path).expect("probe passes with no holder");
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            before,
+            "the probe must not modify the file"
+        );
+        // A holder with an exclusive lock: the probe refuses with StorageBusy.
+        let holder = rusqlite::Connection::open(&path).expect("holder open");
+        holder
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .expect("hold the lock");
+        match SqliteStore::probe_write_lock(&path) {
+            Err(CoreError::StorageBusy) => {}
+            Err(other) => panic!("expected StorageBusy, got {other:?}"),
+            Ok(()) => panic!("a held write lock must refuse"),
+        }
+        drop(holder);
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            before,
+            "the refused probe must not modify the file either"
+        );
+    }
+
+    /// B1 (2027-01-02): the probe reports a missing file as missing.
+    #[test]
+    fn probe_write_lock_reports_a_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        match SqliteStore::probe_write_lock(&dir.path().join("gone.db")) {
+            Err(CoreError::VaultFileMissing) => {}
+            Err(other) => panic!("expected VaultFileMissing, got {other:?}"),
+            Ok(()) => panic!("a missing file must not probe successfully"),
+        }
+    }
+
+    /// B1 (2027-01-02): on a CORRUPT file the probe fails with something
+    /// that is NOT StorageBusy — BEGIN IMMEDIATE reads the header, and a
+    /// garbage header is not evidence of another writer. The no-openable-
+    /// vault restore relies on exactly this: only SQLITE_BUSY refuses.
+    #[test]
+    fn probe_write_lock_on_a_corrupt_file_is_not_a_busy_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("garbage.db");
+        std::fs::write(&path, b"this is not a sqlite database at all").expect("write");
+        match SqliteStore::probe_write_lock(&path) {
+            Err(CoreError::StorageBusy) => {
+                panic!("a corrupt file must not read as another writer's lock")
+            }
+            Err(_) => {} // any non-busy error: the file is corrupt, not busy
+            Ok(()) => panic!("a corrupt file must not probe successfully"),
+        }
     }
 
     /// B3: an existing file opens normally through the never-create open.
