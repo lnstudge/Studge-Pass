@@ -5,9 +5,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import {
   armCopy,
+  armCopyPersistent,
   clearArmed,
   clearOnLock,
   resetArmedForTests,
+  restoreArmed,
   type ClipboardIo,
 } from "../src/lib/clipboard";
 
@@ -115,5 +117,53 @@ describe("background-owned clipboard countdown (S3 C5)", () => {
     expect(await clearArmed(io)).toBe(false);
     expect(state.text).toBe("user-text");
     expect(state.writes).toEqual([]);
+  });
+});
+
+describe("C2: durable armed snapshot (Firefox countdown survives page death)", () => {
+  it("armCopyPersistent returns a snapshot that restores compare-then-clear after a page death", async () => {
+    const { io, state } = fakeIo();
+    const snap = await armCopyPersistent(io, SECRET, 30);
+    expect(state.text).toBe(SECRET);
+    // The page is stopped and started again: all in-memory state is gone.
+    resetArmedForTests();
+    expect(await clearArmed(io)).toBe(false);
+    expect(state.text).toBe(SECRET);
+    // Re-hydrate from the snapshot (what the alarm / page-start path does).
+    await restoreArmed(snap);
+    expect(await clearArmed(io)).toBe(true);
+    expect(state.text).toBe("");
+    expect(state.writes).toEqual([SECRET, ""]);
+  });
+
+  it("the snapshot never contains the plaintext", async () => {
+    const { io } = fakeIo();
+    const snap = await armCopyPersistent(io, SECRET, 30);
+    expect(JSON.stringify(snap)).not.toContain(SECRET);
+    expect(snap.keyRaw.length).toBeGreaterThan(0);
+    expect(snap.hash.length).toBeGreaterThan(0);
+    expect(snap.endsAt).toBeGreaterThan(Date.now());
+    expect(snap.epoch).toBeGreaterThan(0);
+  });
+
+  it("a restored snapshot never wipes a later user copy", async () => {
+    const { io, state } = fakeIo();
+    const snap = await armCopyPersistent(io, SECRET, 30);
+    resetArmedForTests();
+    await restoreArmed(snap);
+    state.text = "user-copied-this";
+    expect(await clearArmed(io)).toBe(false);
+    expect(state.text).toBe("user-copied-this");
+    expect(state.writes).toEqual([SECRET]);
+  });
+
+  it("armCopyPersistent sets no in-page timer: the durable countdown is the browser alarm", async () => {
+    vi.useFakeTimers();
+    const { io, state } = fakeIo();
+    await armCopyPersistent(io, SECRET, 30);
+    vi.advanceTimersByTime(60_000);
+    // No setTimeout was armed, so nothing fired in-page.
+    expect(state.writes).toEqual([SECRET]);
+    expect(state.text).toBe(SECRET);
   });
 });

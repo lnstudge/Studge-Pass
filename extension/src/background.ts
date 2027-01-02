@@ -18,7 +18,7 @@ import {
 } from "./lib/store";
 import { isValidSender, senderOrigin, type FillRequest, type Msg } from "./lib/messages";
 import { isOwnExtensionUrl } from "./lib/origins";
-import { armCopy, clearOnLock, type ClipboardIo } from "./lib/clipboard";
+import { armCopyPersistent, clearArmed, clearOnLock, restoreArmed, type ArmedSnapshot, type ClipboardIo } from "./lib/clipboard";
 import { runBreachCheck, HIBP_PERMISSION } from "./lib/hibp";
 import { tokens } from "@studge/design/tokens";
 import {
@@ -197,6 +197,10 @@ browser.commands.onCommand.addListener((command) => {
 
 browser.alarms.create("studge-lock-tick", { periodInMinutes: 1 });
 browser.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === CLIP_ALARM) {
+    await clearArmedClipboardIfDue();
+    return;
+  }
   if (alarm.name !== "studge-lock-tick") return;
   for (const [id, p] of pendingWA) {
     if (Date.now() > p.expiresAt) pendingWA.delete(id);
@@ -226,6 +230,9 @@ async function doLock(): Promise<void> {
     await clearOffscreenOnLock();
   } else {
     await clearOnLock(clipboardIo);
+    // C2: the durable countdown state goes too — the key and hash must not
+    // outlive the lock in storage.session.
+    await clearDurableArmedState();
   }
   if (!core) return;
   try {
@@ -322,6 +329,82 @@ const clipboardIo: ClipboardIo = {
   write: (text: string) => navigator.clipboard.writeText(text),
   read: () => navigator.clipboard.readText(),
 };
+
+// ----- C2: Firefox durable clipboard countdown -----
+// Firefox stops the background page after ~30 s without events and the
+// page's timers and in-memory hash die with it (found on real Firefox 162:
+// the copied password was still on the clip after 90 s with the popup
+// closed). The countdown therefore ends via browser.alarms (browser-level,
+// wakes the page) and the HMAC key + hash + end time live in
+// browser.storage.session: in-memory only, never written to disk, and NOT
+// readable by content scripts (MDN storage.session: access is limited to
+// extension pages and service workers; content scripts get "Access to
+// storage is not allowed from this context" unless setAccessLevel opens it
+// up — this extension never calls setAccessLevel). The plaintext is never
+// stored: only the key and the hash. Approved for the key and hash only.
+const CLIP_ALARM = "studge-clipboard-clear";
+const ARMED_STORAGE_KEY = "studge.clipboardArmed";
+
+async function loadArmedSnapshot(): Promise<ArmedSnapshot | null> {
+  const got = await browser.storage.session.get(ARMED_STORAGE_KEY);
+  return (got[ARMED_STORAGE_KEY] as ArmedSnapshot | undefined) ?? null;
+}
+
+async function saveArmedSnapshot(s: ArmedSnapshot | null): Promise<void> {
+  if (s === null) await browser.storage.session.remove(ARMED_STORAGE_KEY);
+  else await browser.storage.session.set({ [ARMED_STORAGE_KEY]: s });
+}
+
+async function clearDurableArmedState(): Promise<void> {
+  try {
+    await saveArmedSnapshot(null);
+  } catch {
+    /* best effort */
+  }
+  try {
+    await browser.alarms.clear(CLIP_ALARM);
+  } catch {
+    /* best effort */
+  }
+}
+
+/** C2: run at page start and when the countdown alarm fires. If the end
+ *  time has passed, clear at once (compare-then-clear: a later user copy is
+ *  never wiped) and delete the snapshot after the clear. If it has not
+ *  passed yet (early alarm), re-arm for the remaining time. */
+export async function clearArmedClipboardIfDue(): Promise<void> {
+  let snap: ArmedSnapshot | null = null;
+  try {
+    snap = await loadArmedSnapshot();
+  } catch {
+    return; // storage unavailable: nothing durable to clear
+  }
+  if (snap === null) return;
+  if (Date.now() < snap.endsAt) {
+    try {
+      await browser.alarms.create(CLIP_ALARM, { when: snap.endsAt });
+    } catch {
+      /* best effort */
+    }
+    return;
+  }
+  try {
+    await restoreArmed(snap);
+    await clearArmed(clipboardIo);
+  } finally {
+    // Delete the key and hash after the clear (whether it cleared or the
+    // clip no longer held our copy — the armed copy is over either way).
+    try {
+      await saveArmedSnapshot(null);
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+// Page start: if the page was stopped and starts again past the end time,
+// clear at once (C2).
+void clearArmedClipboardIfDue();
 
 // Any validated message counts as user activity.
 function touch(): void {
@@ -785,7 +868,17 @@ browser.runtime.onMessage.addListener((async (raw: unknown, sender: Sender) => {
             // owns the keyed hash (it outlives this worker).
             await offscreenSend({ op: "arm", text: value, seconds: secs });
           } else {
-            await armCopy(clipboardIo, value, secs);
+            // Firefox (C2): arm with a serializable snapshot, keep key+hash+
+            // end time in storage.session and end the countdown with a
+            // browser alarm — both survive the page being stopped.
+            const snap = await armCopyPersistent(clipboardIo, value, secs);
+            try {
+              await saveArmedSnapshot(snap);
+              await browser.alarms.create(CLIP_ALARM, { when: snap.endsAt });
+            } catch {
+              // storage/alarms unavailable: the in-memory armed copy still
+              // compares and clears on lock; the countdown is best effort.
+            }
           }
           return { type: "ok" };
         } catch (e) {
