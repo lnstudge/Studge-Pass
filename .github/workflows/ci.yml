@@ -135,6 +135,56 @@ jobs:
       - name: Playwright E2E (extension loaded, fixture site)
         run: pnpm --filter studge-extension exec playwright install chromium && pnpm --filter studge-extension exec playwright test visual/
 
+  extension-firefox:
+    name: browser extension Firefox e2e (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Enable pnpm (version pinned by packageManager)
+        run: corepack enable
+      - name: Rust toolchain (wasm target)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen-cli (matches wasm-bindgen 0.2.130)
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build firefox bundle
+        run: pnpm --filter studge-extension build:firefox
+      - name: Python + selenium (pinned)
+        run: pip install selenium==4.55.0
+      - name: geckodriver 0.36.0 (pinned version + checksum)
+        shell: bash
+        run: |
+          curl -sSL -o geckodriver.zip https://github.com/mozilla/geckodriver/releases/download/v0.36.0/geckodriver-v0.36.0-win64.zip
+          echo "4c23d54681d431b42575a66c3c89202a40add3ef45e64b94acac620a89774ad2  geckodriver.zip" | sha256sum -c -
+          tar -xf geckodriver.zip
+      - name: Fixture site
+        shell: bash
+        run: |
+          node extension/scripts/fixtures-server.mjs > fixtures.log 2>&1 &
+          sleep 3
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8901/login.html)
+          echo "fixtures HTTP $code"
+          test "$code" = "200"
+      - name: Real Firefox clipboard e2e (geckodriver + Selenium, headed)
+        shell: bash
+        run: |
+          python extension/tests/firefox/clipboard_firefox.py \
+            --dist extension/dist/firefox \
+            --geckodriver ./geckodriver.exe \
+            --firefox "C:/Program Files/Mozilla Firefox/firefox.exe" \
+            --headed \
+            --work ./ff-e2e \
+            --geckolog ./ff-e2e/geckodriver.log
+
   android:
     name: android app shell (ubuntu-latest)
     runs-on: ubuntu-latest
