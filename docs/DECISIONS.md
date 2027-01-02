@@ -1759,6 +1759,25 @@ with the approved SPEC; the founder approves them by merging PR #47.
   countdown end is retried up to 5 times, 300 ms apart (ClearOutcome
   distinguishes retryable failures from NotOurs — a later user copy is
   never wiped, never retried). Code: 7dd2908.
+- **Amended 2027-01-02 (work order 2027-01-02, parts C4/C5):** lock and
+  quit clears changed. `clear_now` no longer takes the guard before
+  knowing the outcome: on a failed read/clear the guard and epoch stay
+  armed so the retry (or a later lock) can still clear; the guard drops
+  and timers invalidate only when the clear worked or the clip no longer
+  holds our copy. The lock clear retries like the countdown (5 x 300 ms,
+  pauses outside any lock); the quit clear is bounded to about one second
+  (`clear_now_on_exit`). `lock()` now drops the session and releases the
+  session lock BEFORE clearing the clipboard — locking never waits for
+  the clipboard; a racing copy still cannot slip in (`copy()` checks the
+  session under the same lock, and anything copied before the drop is
+  armed in the slot and cleared). Really tested, Windows 2027-01-02:
+  fake-clipboard unit tests (guard kept on failed read, retry-then-clear,
+  bounded give-up with guard kept, exit bound ~1 s, lock-drops-session-
+  first with a blocking fake clipboard — the last failed with WouldBlock
+  before the fix) plus the four real-OS-clipboard ignored tests run
+  locally (`cargo test -p studge-desktop --lib real_os_clipboard --
+  --ignored`: countdown clear, lock clear, later-user-copy kept — all
+  pass). No browser is involved on this path (desktop Rust only).
 
 ## D-0625 — Secret clipboard writes are marked so history and cloud sync skip them (S3 C2)
 
@@ -1800,6 +1819,14 @@ with the approved SPEC; the founder approves them by merging PR #47.
   Verified on Windows by a real-clipboard test asserting both registered
   formats are present with the 0 DWORD after a secret write and absent
   after a plain write (clipboard.rs ignored test, run locally).
+- **Amended 2027-01-02 (work order 2027-01-02, part C9):** the Windows
+  verification was re-run this session on the real OS clipboard
+  (`real_os_clipboard_secret_write_marks_history_and_cloud_exclusion`:
+  both formats present with the 0 DWORD after a secret write, absent
+  after a plain write — pass). macOS and Linux marking remain
+  convention-honored only (not OS-enforced) and were NOT re-tested on
+  those platforms in this session. Browser (extension) writes are not
+  OS-marked at all: D-0625 applies to the desktop Rust side only.
 
 ## D-0626 — Every secret copy button clears the OS clipboard, compare-then-clear (S3 C3)
 
@@ -1861,11 +1888,47 @@ with the approved SPEC; the founder approves them by merging PR #47.
   gone in every case; on Chrome < 157 the clip holds one space instead of
   being empty (documented limit). Firefox: the background page uses
   navigator.clipboard directly with the clipboardWrite/clipboardRead
-  permissions (MDN "Interact with the clipboard") — documentation-
-  verified only, no real Firefox run in this environment. The keyed hash
-  is kept in memory only, never in storage;
+  permissions (MDN "Interact with the clipboard"), with `browser.alarms`
+  for the countdown end (Firefox stops the background page after ~30 s
+  without events, which kills plain timers) and the HMAC key, keyed hash
+  and end time in `browser.storage.session` (in-memory, never written to
+  disk; MDN: content scripts cannot read storage.session — approved for
+  the key and hash only, never the plaintext; deleted after the clear;
+  a page restart past the end time clears at once). Really tested in
+  Firefox 162.0.2 (geckodriver + Selenium, CI job `extension-firefox`):
+  before C1/C2 the popup stayed empty and the password was still on the
+  clip after 90 s; after, cleared at +30 s with the popup closed, and a
+  later user copy is never wiped. The keyed hash is kept in memory only
+  (Chrome: offscreen document; Firefox: storage.session), never in
+  persistent extension storage;
   `manifest.base.json` adds `clipboardWrite`, `manifest.chrome.json` adds
   `offscreen` (both pinned by `extension/tests/manifest.test.ts`).
+
+- **Amended 2027-01-02 (work order 2027-01-02, parts C7/C9):** two
+  corrections. (1) The extension's Share acceptance blob and KT payload
+  are secret material after all: since C7 (9649857) both copy buttons
+  route through `copy-secret` (shared `extension/src/lib/copySecret.ts`,
+  CopyButton `copyValue`), so the clear survives the popup closing — they
+  are no longer "no-clear residuals" on the extension. Tested in jsdom
+  (`extension/tests/share-panel.test.tsx`: failed before — popup-direct
+  writes, no copy-secret messages; passes after); the copy-secret path
+  itself was proven in a real Chromium 160
+  (`extension/visual/clipboard.spec.ts`, headed) and a real Firefox
+  162.0.2 (geckodriver + Selenium, CI job `extension-firefox`, script
+  `extension/tests/firefox/clipboard_firefox.py`). (2) "The webview
+  never writes the OS clipboard for secrets" holds only for the buttons
+  routed through `copy_secret_text`: desktop Generator.tsx:52,
+  Recovery.tsx:423 (confirmation code), Recovery.tsx:431 (request seed),
+  Share.tsx:155 (invite code), Share.tsx:255 (safety code). The other
+  desktop CopyButtons still write via the webview's navigator.clipboard
+  with no clear — Recovery.tsx:330/334/340/383/392/427/471/504 (policy,
+  envelope, shares, approval, cancellation, request, finishProof, grant)
+  and Share.tsx:194 (acceptance) and Share.tsx:290 (KT payload). They
+  were classified as ciphertext blobs / not secrets above, but this
+  creates a platform inconsistency: the extension treats acceptance + KT
+  payload as secrets (C7) while the desktop still copies them without a
+  clear. Not changed in C9 (docs-only step); flagged for founder
+  decision.
 
 ## D-0627 — Autofill caller verification checks the CURRENT signing certificate only (A2 fix)
 
