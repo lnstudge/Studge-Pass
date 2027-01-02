@@ -1992,7 +1992,7 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   docs already instruct disabling it while testing.
 - **A5 — docs.** docs/android-setup.md #156 note corrected (save works
   on new origins now, unlocked and locked); D-0628 (DECISIONS.md) and
-  R-1320 (THREAT_MODEL.md) record the decision and the threat row.
+  R-1321 (THREAT_MODEL.md; renumbered from R-1320 per work-order step A5 — #145 keeps R-1320) record the decision and the threat row.
 - **Environment notes.** Two emulator flakes hit during the runs, both
   environmental, not code: (1) a Google-component "default browser"
   role dialog (RequestRoleActivity) popped mid-test and blocked input
@@ -2003,3 +2003,19 @@ deferred to #104, TOTP fill to #105, relay sync to #100.
   test used fixed loopback hosts and was NOT hermetic across reruns
   (a previous run's items matched) — fixed with per-run time-derived
   127.x hosts.
+
+## Work order 2027-01-02, Part A step A1 (session 2027-01-02)
+- **A1 — save-reminder fallback (code + JVM tests).** New `SaveReminder`
+  (process-lifetime watchdog + notification), `SaveRequestRegistry` gained
+  an opened flag (`markOpened`/`isOpened`/`firstPendingUnopened`),
+  `SaveConfirmActivity` marks its draft opened and cancels the reminder,
+  the service arms the watchdog after `callback.onSuccess`, manifest adds
+  POST_NOTIFICATIONS, Settings gained an Autofill section (status, turn-on
+  intent, notification-permission request with a one-sentence rationale),
+  MainActivity shows a "login waiting" banner when no notification could
+  be posted. Test first: `SaveRequestRegistryTest` red (unresolved
+  reference `needsReminder`, log D:/dev/tmp/a1-red.log), green after
+  (log D:/dev/tmp/a1-green.log). Docs: D-0629, R-1322; A5 renumber
+  R-1320 → R-1321 on this branch (#145 keeps R-1320; no other double
+  numbers across open branches — checked main, #117, #145, #148, #153,
+  #157 and all local worktrees).

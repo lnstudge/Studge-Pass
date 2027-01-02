@@ -79,6 +79,10 @@
         no screen that can show secrets appears in recents, screenshots or
         screen shares (R-1303).
     -->
+    <!-- A1 (work order 2027-01-02): the save-reminder notification needs this
+         on Android 13+; requested at runtime in Settings → Autofill. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"

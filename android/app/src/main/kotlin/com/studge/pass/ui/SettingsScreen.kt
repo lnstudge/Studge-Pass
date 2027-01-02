@@ -1,5 +1,15 @@
 package com.studge.pass.ui
 
+import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,7 +31,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.studge.pass.R
+import com.studge.pass.autofill.StudgeAutofillService
 import com.studge.pass.design.StudgeColors
 import com.studge.pass.design.StudgeType
 import com.studge.pass.ui.theme.PrimaryButton
@@ -45,6 +59,20 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     var config by remember { mutableStateOf(AutoLockPrefs.read(context)) }
+
+    // ── Autofill + notification permission state (A1, work order
+    // 2027-01-02) ── refreshed on every resume: the user may have changed
+    // either in the system dialog this screen opened.
+    var autofillEnabled by remember { mutableStateOf(isOurAutofillService(context)) }
+    var notificationsGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
+    val notificationPermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            notificationsGranted = granted
+        }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        autofillEnabled = isOurAutofillService(context)
+        notificationsGranted = hasNotificationPermission(context)
+    }
 
     Column(
         modifier = Modifier
@@ -128,6 +156,65 @@ fun SettingsScreen(
         )
         HorizontalDivider(Modifier.padding(vertical = StudgeColors.space3))
 
+        // ── Autofill (A1, work order 2027-01-02) ──
+        Text(
+            text = stringResource(R.string.settings_autofill_title),
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Spacer(Modifier.height(StudgeColors.space2))
+        Text(
+            text = stringResource(
+                if (autofillEnabled) R.string.settings_autofill_status_on
+                else R.string.settings_autofill_status_off,
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (!autofillEnabled) {
+            Spacer(Modifier.height(StudgeColors.space2))
+            OutlinedButton(
+                onClick = { turnOnAutofill(context) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.settings_autofill_turn_on))
+            }
+        }
+        Spacer(Modifier.height(StudgeColors.space3))
+
+        // Notification permission (Android 13+): asked here, where autofill
+        // is turned on, with one sentence that says why (A1).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Text(
+                text = stringResource(R.string.settings_notifications_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(StudgeColors.space2))
+            if (notificationsGranted) {
+                Text(
+                    text = stringResource(R.string.settings_notifications_granted),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    text = stringResource(R.string.settings_notifications_why),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(StudgeColors.space2))
+                OutlinedButton(
+                    onClick = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.settings_notifications_allow))
+                }
+            }
+            Spacer(Modifier.height(StudgeColors.space3))
+        }
+        HorizontalDivider(Modifier.padding(vertical = StudgeColors.space3))
+
         SettingsRow(
             label = stringResource(R.string.settings_sync),
             value = stringResource(R.string.settings_sync_later),
@@ -181,5 +268,40 @@ private fun SettingsRow(label: String, value: String) {
         )
         Spacer(Modifier.height(StudgeColors.space1))
         Text(text = value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** True when Studge Pass is the device's enabled autofill service (A1). */
+private fun isOurAutofillService(context: Context): Boolean {
+    val current = Settings.Secure.getString(context.contentResolver, "autofill_service")
+        ?: return false
+    val ours = ComponentName(context, StudgeAutofillService::class.java).flattenToString()
+    return current == ours
+}
+
+/** Notification permission state; always true below Android 13 (A1). */
+private fun hasNotificationPermission(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+
+/**
+ * Open the system flow that lets the user approve Studge Pass as the
+ * autofill service (A1). API 29+ has the official request-set action; on
+ * API 28 the AOSP settings action string is used with a safe fallback.
+ */
+private fun turnOnAutofill(context: Context) {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        Intent(
+            Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE,
+            Uri.parse("package:${context.packageName}"),
+        )
+    } else {
+        Intent("android.settings.AUTOFILL_SETTINGS")
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
     }
 }

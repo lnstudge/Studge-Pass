@@ -1799,3 +1799,47 @@ with the approved SPEC; the founder approves them by merging PR #47.
   new site saves through the unlock-to-save screen — logcat evidence
   `decision=SaveOnly` / `decision=AuthRequired`), plus the real-Firefox
   run on studge-p3 (see docs/android-setup.md).
+
+## D-0629 — A blocked save-confirmation screen must not lose the login silently (work order 2027-01-02, A1)
+
+- **Decision:** when the autofill service hands the system a
+  SaveConfirmActivity IntentSender (`SaveCallback.onSuccess`), a
+  process-lifetime watchdog checks ~3 s later whether the draft was
+  opened. `SaveConfirmActivity` marks its draft opened the moment it
+  really shows it (`SaveRequestRegistry.markOpened`). If the draft is
+  still valid and unopened, a notification says "Login not saved yet.
+  Tap to finish." — no website, username or password in it — and
+  tapping it (a user action, so background activity start is allowed)
+  opens the same confirmation screen. The check runs in a
+  process-lifetime `CoroutineScope` (`SaveReminder`), NOT the service's:
+  the system unbinds the autofill service right after the callback.
+- **Why:** on the first Android 14 releases
+  `AutofillManager.startIntentSender` starts the confirmation activity
+  from the browser's context WITHOUT background-activity-start
+  permission (AOSP android-14.0.0_r1); later releases pass
+  MODE_BACKGROUND_ACTIVITY_START_ALLOWED (android-14.0.0_r29,
+  android-15.0.0_r1). Observed on the studge-p3 API 34 emulator
+  (earlier session, PROGRESS.md): logcat "Background activity launch
+  blocked ... BAL_BLOCK" while the app process was CACHED_EMPTY; the
+  start succeeded with the process warm. We cannot repair Android, so
+  the login must not be lost without a word.
+- **Notification permission (Android 13+):** POST_NOTIFICATIONS is
+  requested in Settings → Autofill, with one sentence that says why.
+  Without it no notification is posted; the waiting login is shown in
+  the app instead the next time it is opened, while the draft is still
+  valid (MainActivity banner + `SaveRequestRegistry.firstPendingUnopened`).
+- **Draft lifetime unchanged:** memory only, 5-minute TTL, single-use,
+  at most 4 entries. It is LOST if Android stops the process — the user
+  re-submits the form (safe failure mode). Never in Intent extras,
+  never persisted, never logged.
+- **Options considered:** WorkManager (rejected: persists state to disk —
+  the draft must stay memory-only, and process death loses the draft
+  anyway); retrying the activity start ourselves (rejected: an app
+  cannot grant itself background-activity-start permission); accepting
+  the silent loss (rejected by the founder, work-order answer 3).
+- **Status:** Proposed (work-order Part A step A1, 2027-01-02); founder
+  review via draft PR #157.
+- **Tests:** `SaveRequestRegistryTest` (JVM: opened-flag semantics,
+  pending-unopened selection, TTL boundary, `needsReminder` truth
+  table — red first: unresolved reference, log D:/dev/tmp/a1-red.log);
+  instrumented coverage in `AutofillFlowsSmokeTest` (A2/A4 steps).

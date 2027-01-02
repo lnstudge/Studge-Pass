@@ -171,6 +171,14 @@ class StudgeAutofillService : AutofillService() {
                         // autofilled app's context; the activity performs the
                         // save itself and returns RESULT_OK (API 28 contract).
                         callback.onSuccess(pending.intentSender)
+                        // A1 (work order 2027-01-02): early Android 14 can
+                        // block that activity start from the browser context,
+                        // which would lose the login silently. The watchdog
+                        // runs in a process-lifetime scope (the system unbinds
+                        // this service right after the callback) and posts a
+                        // reminder notification ~3 s later if the draft was
+                        // never opened.
+                        SaveReminder.watch(this@StudgeAutofillService, id)
                     }
                 }
             } catch (e: CancellationException) {

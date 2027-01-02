@@ -63,6 +63,16 @@ class SaveConfirmActivity : FragmentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         val saveId = intent.getLongExtra(EXTRA_SAVE_ID, -1L)
+        // A1 (work order 2027-01-02): the screen really opened — mark the
+        // draft so the ~3 s watchdog does not post a reminder, and cancel any
+        // reminder notification for this draft (whether we were launched by
+        // the system or by a notification tap).
+        if (saveId != -1L) {
+            if (SaveRequestRegistry.peek(saveId) != null) {
+                SaveRequestRegistry.markOpened(saveId)
+            }
+            SaveReminder.cancel(this, saveId)
+        }
         setContent {
             StudgeTheme {
                 SaveConfirmRoot(saveId = saveId)
